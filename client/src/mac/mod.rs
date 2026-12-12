@@ -340,14 +340,30 @@ extern "C" fn host_event(_ctx: *mut c_void, json: *const c_char) {
             }
         }
         Some("file_pull") => {
-            let Some(link) = host_file_link(token) else { return };
             let paths: Vec<PathBuf> =
                 v["paths"].as_array().map(|a| a.iter().filter_map(|p| p.as_str()).map(PathBuf::from).collect()).unwrap_or_default();
-            if paths.is_empty() {
-                link.notice("对方 Mac 的剪贴板里没有文件：先在那台 Mac 的访达里选中文件，按 ⌘C 复制");
-            } else {
-                link.send(paths);
-            }
+            let own = v["viewers"].as_bool().unwrap_or(false);
+            // The viewer asks as soon as its file connection is answered, which can be just before
+            // it is in HOST_FILES: wait for it, off the main thread.
+            let _ = std::thread::Builder::new().name("host-file-pull".into()).spawn(move || {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let link = loop {
+                    if let Some(l) = host_file_link(token) {
+                        break l;
+                    }
+                    if std::time::Instant::now() >= until {
+                        return eprintln!("file pull without a file connection");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                };
+                if own {
+                    link.notice("对方剪贴板里现在是你这台电脑刚复制的文件：要传给对方，直接在对方 Mac 里按 ⌘V 粘贴；要接收对方的文件，先在对方访达里选中它按 ⌘C");
+                } else if paths.is_empty() {
+                    link.notice("对方 Mac 的剪贴板里没有文件：先在那台 Mac 的访达里选中文件，按 ⌘C 复制");
+                } else {
+                    link.send(paths);
+                }
+            });
         }
         Some("session_end") => {
             end_host_file_session(token);

@@ -43,7 +43,8 @@ final class ControlServer {
     /// A checked file connection: the handler owns `fd` from then on and answers FILE_HELLO.
     var onFileConnection: ((_ fd: Int32, _ token: UInt32) -> Void)?
     /// The viewer asked for the files copied on this Mac (`paths` may be empty).
-    var onFilePull: ((_ token: UInt32, _ paths: [String]) -> Void)?
+    /// `paths` nil: what is on the pasteboard are the files the viewer itself copied.
+    var onFilePull: ((_ token: UInt32, _ paths: [String]?) -> Void)?
     /// The viewer announced copied files (CLIP_FILES); optional hook for tests (when set,
     /// the host does not touch NSPasteboard.general).
     var onClipboardFiles: ((_ token: UInt32, _ clip: [String: Any]) -> Void)?
@@ -196,7 +197,7 @@ final class ControlServer {
         onSessionEnd?(s.token)
     }
 
-    fileprivate func filePull(_ s: Session, _ paths: [String]) {
+    fileprivate func filePull(_ s: Session, _ paths: [String]?) {
         onFilePull?(s.token, paths)
     }
 
@@ -1280,7 +1281,7 @@ final class Session {
                 guard let self else { return }
                 // Do not pull back virtual files offered by the viewer itself.
                 if self.remoteFilesChange >= 0 && NSPasteboard.general.changeCount == self.remoteFilesChange {
-                    self.server?.filePull(self, [])
+                    self.server?.filePull(self, nil)
                     return
                 }
                 let urls = NSPasteboard.general.readObjects(forClasses: [NSURL.self],

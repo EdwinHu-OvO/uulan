@@ -536,7 +536,11 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
                 c.send(T_CLIPBOARD, &w.0);
             }
             Copied::Files(paths) => {
-                let clip = shelf.offer(paths);
+                let clip = {
+                    // Counted as the user who copied them (the files are sent that way too).
+                    let _user = super::as_user();
+                    shelf.offer(paths)
+                };
                 log(format!("copied here: {} ({:?} files, {:?} bytes), clip {}", clip.label(), clip.files, clip.total, clip.id));
                 c.send(T_CLIPBOARD, &clip.encode());
             }
@@ -651,17 +655,21 @@ fn dispatch(s: &Arc<Session>, inj: &Injector, ty: u8, body: &[u8]) {
         }
         T_RELEASE_ALL => inj.release_all(),
         T_FILE_PULL => {
-            let link = s.files.lock().unwrap().clone().filter(|l| !l.is_closed());
-            let Some(link) = link else {
-                return log("file pull without a file connection");
-            };
-            // Off this thread: it injects input, and the clipboard may be busy for a moment.
-            let _ = std::thread::Builder::new().name("host-file-pull".into()).spawn(move || match super::copied_files() {
-                Ok(paths) => {
-                    log(format!("sending {} copied item(s) to the viewer", paths.len()));
-                    link.send(paths);
+            // Off this thread: it injects input, and the clipboard may be busy for a moment. The
+            // viewer asks as soon as its file connection is answered, which can be just before
+            // `files_connect` has put it in place: the request was dropped then, without a word.
+            let weak = Arc::downgrade(s);
+            let _ = std::thread::Builder::new().name("host-file-pull".into()).spawn(move || {
+                let Some(link) = weak.upgrade().and_then(|s| s.wait_file_link(Duration::from_secs(5))) else {
+                    return log("file pull without a file connection");
+                };
+                match super::copied_files() {
+                    Ok(paths) => {
+                        log(format!("sending {} copied item(s) to the viewer", paths.len()));
+                        link.send(paths);
+                    }
+                    Err(why) => link.notice(&why),
                 }
-                Err(why) => link.notice(&why),
             });
         }
         T_PRIVACY => privacy_request(s, r.u8().unwrap_or(PRIVACY_MODE_OFF)),

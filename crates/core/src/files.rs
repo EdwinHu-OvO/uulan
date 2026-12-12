@@ -371,11 +371,13 @@ impl Meter {
 
 /// What the sending thread has to do.
 enum Job {
-    Batch { paths: Vec<PathBuf>, purpose: Purpose },
+    /// `ours`: a file this program keeps itself (a copied picture), read as this process;
+    /// anything else with the `Browse` access, if the host has one.
+    Batch { paths: Vec<PathBuf>, purpose: Purpose, ours: bool },
     /// What the viewer picked while browsing (FILE_FETCH `req`), read with the `Browse` access.
     Download { paths: Vec<PathBuf>, req: u32 },
     /// One file of the copied ones, from `offset` (at most `max_len` bytes when Some), for a FILE_GET stream request.
-    Stream { req: u32, abs: PathBuf, rel: String, offset: u64, max_len: Option<u64> },
+    Stream { req: u32, abs: PathBuf, rel: String, offset: u64, max_len: Option<u64>, ours: bool },
 }
 
 /// Jobs waiting to be sent, in order.
@@ -556,7 +558,7 @@ impl Inner {
             }
             Some(Want::Repaste { paths, key }) => {
                 // The host no longer has them: send them again.
-                if let Some(id) = self.push(Job::Batch { paths, purpose: Purpose::Paste }) {
+                if let Some(id) = self.push(Job::Batch { paths, purpose: Purpose::Paste, ours: false }) {
                     *self.paste_memo.lock().unwrap() = Some(PasteMemo { key, id, arrived: false });
                 }
             }
@@ -596,6 +598,13 @@ impl Inner {
 
     fn browse(&self) -> Option<Arc<Browse>> {
         self.browse.lock().unwrap().clone()
+    }
+
+    /// Before this thread reads files copied here: as whoever copied them where the host runs as
+    /// someone else (Windows service: SYSTEM, which could read what the user may not, and
+    /// doesn't have their network drives). Lasts while the value lives.
+    fn access(&self) -> Result<Option<Box<dyn std::any::Any>>, String> {
+        self.browse().map(|b| (b.access)()).transpose()
     }
 }
 
@@ -685,7 +694,7 @@ impl FileLink {
 
     /// Queues files / folders to send (one batch).
     pub fn send(&self, paths: Vec<PathBuf>) -> bool {
-        !paths.is_empty() && !self.is_closed() && self.0.push(Job::Batch { paths, purpose: Purpose::Save }).is_some()
+        !paths.is_empty() && !self.is_closed() && self.0.push(Job::Batch { paths, purpose: Purpose::Save, ours: false }).is_some()
     }
 
     /// Viewer: paste `paths` on the host (copied here, the person pressed paste in the session).
@@ -710,7 +719,7 @@ impl FileLink {
             self.0.post(FILE_PASTE, w.0);
             return PasteStart::Again;
         }
-        match self.0.push(Job::Batch { paths, purpose: Purpose::Paste }) {
+        match self.0.push(Job::Batch { paths, purpose: Purpose::Paste, ours: false }) {
             Some(id) => {
                 *memo = Some(PasteMemo { key, id, arrived: false });
                 PasteStart::Sending
@@ -945,12 +954,21 @@ enum Stop {
 fn send_loop(link: &Inner, ev: EventFn) {
     while let Some((id, job)) = link.next_job() {
         match job {
-            Job::Batch { paths, purpose } => {
+            Job::Batch { paths, purpose, ours } => {
                 let req = match purpose {
                     Purpose::Fetch(r) => Some(r),
                     _ => None,
                 };
-                let arrived = send_batch(link, id, &paths, purpose, req, &ev);
+                let arrived = match if ours { Ok(None) } else { link.access() } {
+                    Ok(_access) => send_batch(link, id, &paths, purpose, req, &ev),
+                    Err(why) => {
+                        if let Some(r) = req {
+                            refuse(link, r, &why);
+                        }
+                        ev(FileEvent::Failed { dir: Dir::Send, id, label: label(&paths, None), why });
+                        false
+                    }
+                };
                 if purpose == Purpose::Paste {
                     let mut memo = link.paste_memo.lock().unwrap();
                     if memo.as_ref().is_some_and(|m| m.id == id) {
@@ -962,7 +980,10 @@ fn send_loop(link: &Inner, ev: EventFn) {
                     }
                 }
             }
-            Job::Stream { req, abs, rel, offset, max_len } => send_stream(link, id, req, &abs, &rel, offset, max_len, &ev),
+            Job::Stream { req, abs, rel, offset, max_len, ours } => match if ours { Ok(None) } else { link.access() } {
+                Ok(_access) => send_stream(link, id, req, &abs, &rel, offset, max_len, &ev),
+                Err(why) => refuse(link, req, &why),
+            },
             Job::Download { paths, req } => {
                 // Read as whoever the host lets the viewer browse as (Windows service: the user).
                 match link.browse().map(|b| (b.access)()) {
@@ -1644,10 +1665,19 @@ fn req_failed(link: &Arc<Inner>, req: u32, why: &str) {
 
 const CLIP_GONE: &str = "对方电脑上复制的内容已经变了，请在那里重新复制";
 
+/// What is in `clip`, looked up with the host's access (Inner::access).
+fn listing(link: &Inner, shelf: &Shelf, clip: u32) -> Result<Arc<Vec<Entry>>, String> {
+    let _access = link.access()?;
+    shelf.listing(clip).ok_or_else(|| CLIP_GONE.into())
+}
+
 /// FILE_LIST: the listing of a copied clip, in parts of at most ~900 KB.
 fn serve_list(link: &Arc<Inner>, req: u32, clip: u32) {
     let Some(shelf) = link.shelf() else { return req_failed(link, req, "对方电脑不支持复制粘贴文件") };
-    let Some(entries) = shelf.listing(clip) else { return req_failed(link, req, CLIP_GONE) };
+    let entries = match listing(link, &shelf, clip) {
+        Ok(entries) => entries,
+        Err(why) => return req_failed(link, req, &why),
+    };
     if entries.is_empty() {
         return req_failed(link, req, "复制的文件已不存在或无法读取");
     }
@@ -1675,13 +1705,17 @@ fn serve_get(link: &Arc<Inner>, req: u32, clip: u32, index: u32, offset: u64, ma
     let Some(shelf) = link.shelf() else { return req_failed(link, req, "对方电脑不支持复制粘贴文件") };
     let job = if index == FILE_GET_ALL {
         match shelf.paths(clip) {
-            Some(paths) => Job::Batch { paths, purpose: Purpose::Fetch(req) },
+            Some((paths, ours)) => Job::Batch { paths, purpose: Purpose::Fetch(req), ours },
             None => return req_failed(link, req, CLIP_GONE),
         }
     } else {
-        let Some(entries) = shelf.listing(clip) else { return req_failed(link, req, CLIP_GONE) };
+        let ours = shelf.paths(clip).is_some_and(|(_, ours)| ours);
+        let entries = match listing(link, &shelf, clip) {
+            Ok(entries) => entries,
+            Err(why) => return req_failed(link, req, &why),
+        };
         match entries.get(index as usize).filter(|e| !e.dir) {
-            Some(e) => Job::Stream { req, abs: e.abs.clone(), rel: e.rel.clone(), offset, max_len },
+            Some(e) => Job::Stream { req, abs: e.abs.clone(), rel: e.rel.clone(), offset, max_len, ours },
             None => return req_failed(link, req, "要读取的文件不在复制的内容里"),
         }
     };
@@ -2128,6 +2162,8 @@ struct Clip {
     id: u32,
     paths: Vec<PathBuf>,
     listing: Option<Arc<Vec<Entry>>>,
+    /// A picture kept as a file of ours (offer_image).
+    ours: bool,
 }
 
 /// How many copies back the peer can still paste (one being pasted while another is copied).
@@ -2168,7 +2204,7 @@ impl Shelf {
         let files = entries.iter().filter(|e| !e.dir).count() as u32;
         let total = entries.iter().map(|e| e.size).sum();
         let mut clips = self.clips.lock().unwrap();
-        clips.push_back(Clip { id, paths, listing: complete.then(|| Arc::new(entries)) });
+        clips.push_back(Clip { id, paths, listing: complete.then(|| Arc::new(entries)), ours: false });
         while clips.len() > SHELF_KEEP {
             clips.pop_front();
         }
@@ -2189,7 +2225,7 @@ impl Shelf {
         fs::write(&path, png).ok()?;
         let entries = collect(std::slice::from_ref(&path), &|| false);
         let mut clips = self.clips.lock().unwrap();
-        clips.push_back(Clip { id, paths: vec![path], listing: Some(Arc::new(entries)) });
+        clips.push_back(Clip { id, paths: vec![path], listing: Some(Arc::new(entries)), ours: true });
         while clips.len() > SHELF_KEEP {
             if let Some(old) = clips.pop_front() {
                 drop_image(&old);
@@ -2205,8 +2241,9 @@ impl Shelf {
         }
     }
 
-    fn paths(&self, id: u32) -> Option<Vec<PathBuf>> {
-        self.clips.lock().unwrap().iter().find(|c| c.id == id).map(|c| c.paths.clone())
+    /// The files of clip `id`, and whether they are ours (a picture).
+    fn paths(&self, id: u32) -> Option<(Vec<PathBuf>, bool)> {
+        self.clips.lock().unwrap().iter().find(|c| c.id == id).map(|c| (c.paths.clone(), c.ours))
     }
 
     /// The full listing of clip `id` (made once, then kept: FILE_GET indexes into it).
@@ -3207,6 +3244,40 @@ mod tests {
         // The kept PNG goes with its clip.
         shelf.clear();
         assert!(!kept.exists() && !kept.parent().unwrap().exists());
+        for d in [src, viewer_dir] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    /// The Windows system host: what the user copied is read as the user (`Browse::access`), a
+    /// copied picture, kept in a file of the host's own, is not.
+    #[test]
+    fn copied_files_are_read_as_the_user() {
+        let (src, viewer_dir) = (tmpdir("src"), tmpdir("viewer"));
+        fs::write(src.join("a.txt"), b"copied").unwrap();
+        let (viewer, _vrx, host, _hrx) = pair(to(&src), to(&viewer_dir));
+        let (asked, signed_in) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicBool::new(true)));
+        let (a, s) = (asked.clone(), signed_in.clone());
+        host.set_browse(Arc::new(Browse {
+            places: Box::new(Vec::new),
+            access: Box::new(move || {
+                a.fetch_add(1, Relaxed);
+                if s.load(Relaxed) { Ok(Box::new(())) } else { Err("对方电脑还没有用户登录".into()) }
+            }),
+        }));
+        let shelf = Arc::new(Shelf::default());
+        host.set_shelf(shelf.clone());
+        let files = shelf.offer(vec![src.join("a.txt")]);
+        let picture = shelf.offer_image(b"png").unwrap();
+        let fetch = |c: u32| viewer.fetch_clip(c).recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(fs::read(&fetch(files.id).unwrap()[0]).unwrap(), b"copied");
+        assert_eq!(asked.load(Relaxed), 1);
+        signed_in.store(false, Relaxed);
+        assert_eq!(fetch(files.id).unwrap_err(), "对方电脑还没有用户登录");
+        assert_eq!(asked.load(Relaxed), 2);
+        assert_eq!(fs::read(&fetch(picture.id).unwrap()[0]).unwrap(), b"png");
+        assert_eq!(asked.load(Relaxed), 2);
+        shelf.clear();
         for d in [src, viewer_dir] {
             let _ = fs::remove_dir_all(d);
         }

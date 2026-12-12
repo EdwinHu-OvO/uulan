@@ -138,6 +138,18 @@ pub fn has_files() -> bool {
     unsafe { IsClipboardFormatAvailable(15).is_ok() }
 }
 
+pub fn has_text() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() }
+}
+
+/// Put there by a program through OLE (Explorer does).
+pub fn has_ole_data() -> bool {
+    unsafe {
+        let f = RegisterClipboardFormatW(windows::core::w!("DataObject"));
+        f != 0 && IsClipboardFormatAvailable(f).is_ok()
+    }
+}
+
 pub fn sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }

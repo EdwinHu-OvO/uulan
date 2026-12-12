@@ -605,6 +605,24 @@ impl Drop for UserToken {
     }
 }
 
+impl UserToken {
+    /// This thread acts as that user (files, folders) until the result is dropped.
+    pub fn impersonate(&self) -> windows::core::Result<Impersonating> {
+        unsafe { windows::Win32::Security::ImpersonateLoggedOnUser(self.0) }?;
+        Ok(Impersonating)
+    }
+}
+
+pub struct Impersonating;
+
+impl Drop for Impersonating {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Security::RevertToSelf();
+        }
+    }
+}
+
 pub fn user_token() -> Option<UserToken> {
     let mut t = HANDLE::default();
     unsafe {
@@ -664,6 +682,103 @@ pub fn run_as_user(cmdline: &str) -> Result<()> {
         let _ = CloseHandle(pi.hProcess);
     }
     Ok(())
+}
+
+/// Runs this program with `args` as the console user, without a window, and returns what it
+/// prints; it is ended after `patience`.
+pub fn output_as_user(args: &[&str], patience: Duration) -> Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::windows::io::FromRawHandle;
+    use windows::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    use windows::Win32::System::Pipes::CreatePipe;
+    use windows::Win32::System::Threading::{
+        DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, UpdateProcThreadAttribute,
+        EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    };
+    /// Far more than any list of copied files.
+    const MAX: u64 = 64 << 20;
+    let t = user_token().ok_or_else(|| anyhow!("nobody signed in"))?;
+    let exe = std::env::current_exe()?;
+    let mut cmd = wide(&format!("\"{}\" {}", exe.display(), args.join(" ")));
+    let mut desk = wide("winsta0\\default");
+    unsafe {
+        let (mut rd, mut wr) = (HANDLE::default(), HANDLE::default());
+        CreatePipe(&mut rd, &mut wr, None, 0)?;
+        // Closes the reading end on every way out.
+        let rd = std::fs::File::from_raw_handle(rd.0);
+        let started = (|| -> Result<PROCESS_INFORMATION> {
+            SetHandleInformation(wr, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)?;
+            // Only the pipe: the user's process must not get any other handle of this one.
+            let inherit = [wr];
+            let mut size = 0;
+            let _ = InitializeProcThreadAttributeList(LPPROC_THREAD_ATTRIBUTE_LIST::default(), 1, 0, &mut size);
+            let mut list = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+            let attrs = LPPROC_THREAD_ATTRIBUTE_LIST(list.as_mut_ptr() as *mut _);
+            InitializeProcThreadAttributeList(attrs, 1, 0, &mut size)?;
+            let mut env: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut pi = PROCESS_INFORMATION::default();
+            let r = UpdateProcThreadAttribute(
+                attrs,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                Some(inherit.as_ptr() as *const _),
+                std::mem::size_of_val(&inherit),
+                None,
+                None,
+            )
+            .and_then(|()| CreateEnvironmentBlock(&mut env, t.0, false))
+            .and_then(|()| {
+                let si = STARTUPINFOEXW {
+                    StartupInfo: STARTUPINFOW {
+                        cb: std::mem::size_of::<STARTUPINFOEXW>() as u32,
+                        lpDesktop: PWSTR(desk.as_mut_ptr()),
+                        dwFlags: STARTF_USESTDHANDLES,
+                        hStdOutput: wr,
+                        ..Default::default()
+                    },
+                    lpAttributeList: attrs,
+                };
+                let r = CreateProcessAsUserW(
+                    t.0,
+                    PCWSTR::null(),
+                    PWSTR(cmd.as_mut_ptr()),
+                    None,
+                    None,
+                    true,
+                    CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                    Some(env),
+                    PCWSTR::null(),
+                    &si.StartupInfo,
+                    &mut pi,
+                );
+                let _ = DestroyEnvironmentBlock(env);
+                r
+            });
+            DeleteProcThreadAttributeList(attrs);
+            r?;
+            Ok(pi)
+        })();
+        // Ours must go, or the reading never ends.
+        let _ = CloseHandle(wr);
+        let pi = started?;
+        let _ = CloseHandle(pi.hThread);
+        // Read aside: a long list fills the pipe before the process can end.
+        let reader = std::thread::Builder::new().name("user-output".into()).spawn(move || {
+            let mut out = Vec::new();
+            rd.take(MAX).read_to_end(&mut out).map(|_| out)
+        });
+        let in_time = WaitForSingleObject(pi.hProcess, patience.as_millis() as u32) == WAIT_OBJECT_0;
+        if !in_time {
+            let _ = TerminateProcess(pi.hProcess, 1);
+        }
+        let _ = CloseHandle(pi.hProcess);
+        let out = reader?.join().map_err(|_| anyhow!("reading its output"))?;
+        if !in_time {
+            bail!("no answer within {} ms", patience.as_millis());
+        }
+        Ok(out?)
+    }
 }
 
 // ---- the system host --------------------------------------------------------------

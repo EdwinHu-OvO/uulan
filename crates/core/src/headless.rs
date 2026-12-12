@@ -62,6 +62,13 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                 }
                 Event::ClipboardFiles(c) => {
                     eprintln!("files copied on host: clip {} {} ({:?} files, {:?} bytes)", c.id, c.label(), c.files, c.total);
+                    // Test hook: UULAN_TEST_FETCH=1 fetches them (as 粘贴 does).
+                    if let Some(Some(link)) = files.as_ref().filter(|_| c.id != 0 && std::env::var("UULAN_TEST_FETCH").is_ok_and(|v| v == "1")) {
+                        match link.fetch_clip(c.id).recv_timeout(Duration::from_secs(10)) {
+                            Ok(r) => eprintln!("fetched clip {}: {r:?}", c.id),
+                            Err(_) => eprintln!("fetched clip {}: no answer", c.id),
+                        }
+                    }
                 }
                 Event::StreamTargets { reason, fps, kbps, revision } => {
                     if ctl.is_none() {
@@ -124,13 +131,16 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
         }
         // Test hooks: UULAN_TEST_SEND=path[;path...] sends those files / folders 1 s in
         // (UULAN_TEST_PASTE=path[;path...]: pastes them on the host instead);
-        // UULAN_TEST_PULL=1 asks for the host's copied files. Received files go to
-        // UULAN_TEST_DEST (default: Downloads).
+        // UULAN_TEST_PULL=1 asks for the host's copied files; UULAN_TEST_COPY=path: that file was
+        // copied here (a .png: as a picture). Received files go to UULAN_TEST_DEST (default:
+        // Downloads).
         if files.is_none() && started.elapsed() >= Duration::from_secs(1) {
             let send = std::env::var("UULAN_TEST_SEND").ok().filter(|v| !v.is_empty());
             let paste = std::env::var("UULAN_TEST_PASTE").ok().filter(|v| !v.is_empty());
             let pull = std::env::var("UULAN_TEST_PULL").is_ok_and(|v| v == "1");
-            if send.is_some() || paste.is_some() || pull {
+            let copy = std::env::var_os("UULAN_TEST_COPY").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+            let fetch = std::env::var("UULAN_TEST_FETCH").is_ok_and(|v| v == "1");
+            if send.is_some() || paste.is_some() || pull || copy.is_some() || fetch {
                 let dest = std::env::var_os("UULAN_TEST_DEST").map(std::path::PathBuf::from);
                 let dest = dest.unwrap_or_else(crate::files::default_downloads);
                 let ev: crate::files::EventFn = std::sync::Arc::new(|e| match e.message() {
@@ -151,6 +161,19 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                         }
                         if pull {
                             client.input.file_pull();
+                        }
+                        if let Some(p) = copy {
+                            let shelf = std::sync::Arc::new(crate::files::Shelf::default());
+                            link.set_shelf(shelf.clone());
+                            let clip = if p.extension().is_some_and(|e| e == "png") {
+                                std::fs::read(&p).ok().and_then(|b| shelf.offer_image(&b))
+                            } else {
+                                Some(shelf.offer(vec![p]))
+                            };
+                            if let Some(c) = clip {
+                                eprintln!("copied here: clip {} {}", c.id, c.label());
+                                client.input.clipboard_files(&c);
+                            }
                         }
                         files = Some(Some(link));
                     }

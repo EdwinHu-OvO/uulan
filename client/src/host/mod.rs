@@ -207,29 +207,24 @@ pub(crate) fn user_stage() -> std::path::PathBuf {
 /// What the viewer may browse on this PC: the signed-in user's folders and the drives, read as
 /// that user (the system host impersonates them; at the sign-in screen, nothing).
 pub(crate) fn browse() -> std::sync::Arc<crate::files::Browse> {
-    struct Impersonating;
-    impl Drop for Impersonating {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = windows::Win32::Security::RevertToSelf();
-            }
-        }
-    }
     std::sync::Arc::new(crate::files::Browse {
         places: Box::new(|| match system_mode() {
             false => crate::win::shell::browse_places(None),
             true => service::user_token().map(|t| crate::win::shell::browse_places(Some(t.0))).unwrap_or_default(),
         }),
-        access: Box::new(|| {
-            if !system_mode() {
-                return Ok(Box::new(()));
-            }
-            let t = service::user_token().ok_or("对方电脑还没有用户登录，不能浏览文件")?;
-            unsafe { windows::Win32::Security::ImpersonateLoggedOnUser(t.0) }
-                .map_err(|e| format!("无法以登录用户的身份读取文件：{e}"))?;
-            Ok(Box::new(Impersonating))
-        }),
+        access: Box::new(as_user),
     })
+}
+
+/// This thread reads files as the signed-in user while the result lives (the app's own host is
+/// that user already). Err: what to tell the viewer.
+pub(crate) fn as_user() -> Result<Box<dyn std::any::Any>, String> {
+    if !system_mode() {
+        return Ok(Box::new(()));
+    }
+    let t = service::user_token().ok_or("对方电脑还没有用户登录，不能读取文件")?;
+    let user = t.impersonate().map_err(|e| format!("无法以登录用户的身份读取文件：{e}"))?;
+    Ok(Box::new(user))
 }
 
 /// Shows a received file in Explorer, on this PC's screen (the viewer sees it there).
@@ -243,13 +238,60 @@ pub(crate) fn reveal(p: &std::path::Path) {
     }
 }
 
+/// The files on the clipboard. Windows doesn't show a SYSTEM process that files were copied
+/// (only text and pictures; acting as the user doesn't help), so the system host has a process
+/// of the signed-in user read them.
+fn read_copied_files(patience: std::time::Duration) -> Result<Vec<std::path::PathBuf>, crate::win::shell::ClipRead> {
+    use crate::win::shell::{read_clipboard_files, ClipRead};
+    if !system_mode() {
+        return read_clipboard_files(patience);
+    }
+    let ms = patience.as_millis().to_string();
+    match service::output_as_user(&[CLIP_FILES_ARG, &ms], patience + std::time::Duration::from_secs(3)) {
+        Ok(out) => ClipRead::parse(&out),
+        Err(e) => {
+            log(format!("clipboard: can't ask for the copied files as the signed-in user: {e:#}"));
+            // At least what this process is shown.
+            read_clipboard_files(patience)
+        }
+    }
+}
+
+/// `uulan.exe --clipboard-files <patience ms>`: prints the files on the clipboard
+/// (read_copied_files).
+pub const CLIP_FILES_ARG: &str = "--clipboard-files";
+
+pub fn print_clipboard_files(args: &[String]) {
+    use std::io::Write;
+    let ms = args.first().and_then(|a| a.parse().ok()).unwrap_or(0).min(5000);
+    let r = crate::win::shell::read_clipboard_files(std::time::Duration::from_millis(ms));
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(&crate::win::shell::ClipRead::print(&r)).and_then(|()| out.flush());
+}
+
+/// The clipboard changed: the files copied, if it was files.
+fn newly_copied_files() -> Vec<std::path::PathBuf> {
+    use crate::win::clipboard::{has_files, has_ole_data, has_text};
+    // As SYSTEM, files look like an OLE copy of nothing in particular, or like nothing: only then
+    // is it worth a process.
+    let maybe = if system_mode() { has_ole_data() || !has_text() } else { has_files() };
+    if !maybe {
+        return Vec::new();
+    }
+    read_copied_files(std::time::Duration::from_millis(50)).unwrap_or_default()
+}
+
 /// Files and folders copied in Explorer, for 接收对方复制的文件 (waits up to a second while
 /// another program has the clipboard open). Err: what to tell the viewer.
 pub(crate) fn copied_files() -> Result<Vec<std::path::PathBuf>, String> {
-    use crate::win::shell::{read_clipboard_files, ClipRead};
-    read_clipboard_files(std::time::Duration::from_secs(1)).map_err(|e| {
+    use crate::win::shell::ClipRead;
+    read_copied_files(std::time::Duration::from_secs(1)).map_err(|e| {
         log(format!("file pull: no files taken off the clipboard: {e:?}"));
         match e {
+            // What the viewer itself copied last, offered here as virtual files.
+            ClipRead::NotOnDisk if crate::win::clipfiles::is_our_seq(crate::win::clipboard::sequence()) => {
+                "对方剪贴板里现在是你这台电脑刚复制的文件：要传给对方，直接在对方电脑里按 Ctrl+V 粘贴；要接收对方的文件，先在对方电脑里选中它按 Ctrl+C".into()
+            }
             ClipRead::NoFiles => "对方电脑的剪贴板里没有文件：先在那台电脑上选中文件，按 Ctrl+C 复制".into(),
             ClipRead::NotOnDisk => {
                 "对方复制的不是磁盘上的文件（比如压缩包里或手机里的文件）：先在那台电脑上把它们粘贴到某个文件夹，再从那里复制".into()

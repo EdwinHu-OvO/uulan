@@ -5,7 +5,7 @@
 //! or staged `CF_HDROP` for older viewers).
 
 use crate::files::ClipFiles;
-use crate::win::clipboard::{clear, get_image, get_text, has_files, sequence, set_files, set_image, set_text};
+use crate::win::clipboard::{clear, get_image, get_text, sequence, set_files, set_image, set_text};
 use crate::win::clipfiles::{is_our_seq, is_writing, ClipLink, OleClip};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -225,7 +225,7 @@ unsafe fn handle_clipboard_update(hwnd: HWND) {
         }
         s.last_seen_seq = seq;
         s.own_files = false;
-        let files = if s.files && has_files() { crate::win::shell::clipboard_files() } else { Vec::new() };
+        let files = if s.files { super::newly_copied_files() } else { Vec::new() };
         if !files.is_empty() {
             s.announced_files = true;
             (s.send)(Copied::Files(files));

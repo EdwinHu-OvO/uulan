@@ -242,6 +242,11 @@ fn main() {
         let seconds = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(5);
         std::process::exit(mac::selftest(seconds));
     }
+    // Prints to a pipe (the system host asked).
+    #[cfg(windows)]
+    if args.first().is_some_and(|a| a == host::CLIP_FILES_ARG) {
+        return host::print_clipboard_files(&args[1..]);
+    }
     #[cfg(windows)]
     if !args.is_empty() {
         win::attach_console();
