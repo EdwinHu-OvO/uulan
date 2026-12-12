@@ -76,7 +76,16 @@ final class InputInjector {
     /// into Globe shortcuts (Globe+D dictation, Globe+E emoji, Globe+M menu bar) and made system
     /// hotkeys such as Cmd+Space or Ctrl+Space stop matching.
     private func applyModifiersLocked(to ev: CGEvent) {
-        ev.flags = ev.flags.intersection(.maskNonCoalesced).union(modifiers)
+        ev.flags = ev.flags.intersection(.maskNonCoalesced).union(heldFlagsLocked(inherited: ev.flags))
+    }
+
+    /// The held modifiers as a real keyboard reports them: with Caps Lock while it is on. The lock
+    /// is the Mac's own state (its light), not a key we hold: without it every letter typed from the
+    /// viewer stayed lowercase.
+    private func heldFlagsLocked(inherited: CGEventFlags) -> CGEventFlags {
+        var f = modifiers
+        if capsLockOn() ?? inherited.contains(.maskAlphaShift) { f.insert(.maskAlphaShift) }
+        return f
     }
 
     private var flagDiag = 0
@@ -90,7 +99,7 @@ final class InputInjector {
             flagDiag += 1
             log("key flags: dropped inherited 0x\(String(extra.rawValue, radix: 16)) on mac key 0x\(String(kc, radix: 16))")
         }
-        ev.flags = ev.flags.intersection(.maskNonCoalesced).union(modifiers).union(auto)
+        ev.flags = ev.flags.intersection(.maskNonCoalesced).union(heldFlagsLocked(inherited: ev.flags)).union(auto)
     }
 
     private func activeDragLocked() -> (button: UInt8, type: CGEventType, cgButton: CGMouseButton, press: ActivePress)? {
@@ -307,16 +316,32 @@ final class InputInjector {
         }
     }
 
-    private func toggleCapsLock() {
+    /// The HID system, kept open: Caps Lock is asked for with every event (about 1.5 us).
+    private lazy var hid: io_connect_t = {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
-        guard service != 0 else { return }
+        guard service != 0 else { return 0 }
         defer { IOObjectRelease(service) }
         var connect: io_connect_t = 0
-        guard IOServiceOpen(service, mach_task_self_, 1 /* kIOHIDParamConnectType */, &connect) == KERN_SUCCESS else { return }
-        defer { IOServiceClose(connect) }
-        var state = false
-        IOHIDGetModifierLockState(connect, 1 /* kIOHIDCapsLockState */, &state)
-        IOHIDSetModifierLockState(connect, 1, !state)
+        guard IOServiceOpen(service, mach_task_self_, 1 /* kIOHIDParamConnectType */, &connect) == KERN_SUCCESS else {
+            log("Caps Lock state: can't open IOHIDSystem")
+            return 0
+        }
+        return connect
+    }()
+
+    deinit {
+        if hid != 0 { IOServiceClose(hid) }
+    }
+
+    private func capsLockOn() -> Bool? {
+        var on = false
+        guard hid != 0, IOHIDGetModifierLockState(hid, 1 /* kIOHIDCapsLockState */, &on) == KERN_SUCCESS else { return nil }
+        return on
+    }
+
+    private func toggleCapsLock() {
+        guard let on = capsLockOn() else { return }
+        IOHIDSetModifierLockState(hid, 1, !on)
     }
 }
 
