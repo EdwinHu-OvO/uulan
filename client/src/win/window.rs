@@ -1920,7 +1920,9 @@ impl Ui {
                     return false;
                 }
             }
-            if ext {
+            // The hook marks the right Shift as extended, which as a scancode (E0 36) is no key: a
+            // Mac host dropped it, so the right Shift did nothing there.
+            if ext && sc != SC_RSHIFT {
                 sc |= 0xE000;
             }
         }
