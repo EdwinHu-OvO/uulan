@@ -19,22 +19,27 @@ final class CursorMonitor {
         self.send = send
     }
 
-    private var isStopped: Bool {
+    private func state() -> (stopped: Bool, scale: Double) {
         lock.lock()
         defer { lock.unlock() }
-        return stopped
+        return (stopped, scale)
     }
 
-    /// The stream changed size: the pointer is drawn again for it with the next poll.
-    func setScale(_ s: Double) {
+    /// Updates stream pixels per display point after a stream resize and pushes a re-scaled cursor.
+    func updateScale(_ newScale: Double) {
+        guard newScale.isFinite, newScale > 0 else { return }
         lock.lock()
-        scale = s
+        let shouldPoll = !stopped && newScale != scale
+        if shouldPoll { scale = newScale }
         lock.unlock()
+        if shouldPoll {
+            DispatchQueue.main.async { [weak self] in self?.poll() }
+        }
     }
 
     func start() {
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, !self.isStopped else { return }
+            guard let self = self, !self.state().stopped else { return }
             let t = Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in self?.poll() }
             RunLoop.main.add(t, forMode: .common)
             self.timer = t
@@ -53,16 +58,14 @@ final class CursorMonitor {
     }
 
     private func poll() {
-        guard !isStopped else { return }
+        let (stopped, scale) = state()
+        guard !stopped else { return }
         guard let cursor = NSCursor.currentSystem else { return }
         let image = cursor.image
         let size = image.size
         guard size.width > 0, size.height > 0,
               let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
 
-        lock.lock()
-        let scale = self.scale
-        lock.unlock()
         let w = max(8, min(128, Int((size.width * scale).rounded())))
         let h = max(8, min(128, Int((size.height * scale).rounded())))
         var pixels = [UInt8](repeating: 0, count: w * h * 4)

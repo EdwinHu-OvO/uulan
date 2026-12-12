@@ -293,8 +293,9 @@ final class Session {
     // stream shrinks to the client's window (`viewport`) and, on a congested link, by
     // `congestScales[congestLevel]` — always keeping the display's aspect ratio.
     private var nativeW = 0, nativeH = 0, baseW = 0, baseH = 0, curW = 0, curH = 0
-    /// The display's width in points: the pointer is drawn at stream pixels per point.
-    private var pointsW = 0
+    private var displayWidthPts = 0
+    /// Stream pixels per display point at the stream's current size: how big the pointer is drawn.
+    private var cursorScale: Double { Double(curW) / Double(max(1, displayWidthPts)) }
     private var viewportW = 0, viewportH = 0
     private static let congestScales: [Double] = [1.0, 0.75, 0.5]
     private var congestLevel = 0
@@ -439,7 +440,7 @@ final class Session {
         }
 
         let want444 = (flags & P.flagChroma444) != 0
-        let result: (width: Int, height: Int, activeFps: Int, activeKbps: Int, chroma444: Bool, revision: UInt32, cursorScale: Double)
+        let result: (width: Int, height: Int, activeFps: Int, activeKbps: Int, chroma444: Bool, revision: UInt32)
         do {
             result = try startPipeline(
                 display: chosen, reqW: Int(reqW), reqH: Int(reqH),
@@ -484,7 +485,7 @@ final class Session {
         }
         // Start TCP-producing background monitors only after HelloAck is on the wire,
         // so CursorShape (0x07) / Clipboard / StreamTargets can never overtake HelloAck.
-        startSessionServices(cursorScale: result.cursorScale, flags: granted)
+        startSessionServices(flags: granted)
 
         log("session started for \(peerStr): \(chosen.name) \(result.width)x\(result.height)@\(result.activeFps)fps " +
             "(cap \(negotiatedFps)) \(result.activeKbps)kbps (cap \(negotiatedKbps)) " +
@@ -518,7 +519,7 @@ final class Session {
         display info: DisplayInfo, reqW: Int, reqH: Int,
         reqFps: Int, negotiatedFps: Int, negotiatedKbps: Int,
         hevc: Bool, chroma444: Bool, flags: UInt8, telemetryEnabled: Bool
-    ) throws -> (width: Int, height: Int, activeFps: Int, activeKbps: Int, chroma444: Bool, revision: UInt32, cursorScale: Double) {
+    ) throws -> (width: Int, height: Int, activeFps: Int, activeKbps: Int, chroma444: Bool, revision: UInt32) {
         // Right after a wake ScreenCaptureKit can take a moment to list the display again.
         var displays = try ScreenCapture.shareableDisplays()
         for _ in 0..<15 where !displays.contains(where: { $0.displayID == info.id }) {
@@ -553,7 +554,7 @@ final class Session {
         self.sessionWidth = w
         self.sessionHeight = h
         self.nativeW = pw; self.nativeH = ph
-        self.pointsW = display.width
+        self.displayWidthPts = display.width
         self.baseW = w; self.baseH = h
         self.curW = w; self.curH = h
         self.sessionHevc = hevc
@@ -633,11 +634,10 @@ final class Session {
             throw HostError.capture("session stopped during startup")
         }
 
-        let cursorScale = Double(w) / Double(display.width)
-        return (w, h, activeFps, activeKbps, actual444, ctrl.revision, cursorScale)
+        return (w, h, activeFps, activeKbps, actual444, ctrl.revision)
     }
 
-    private func startSessionServices(cursorScale: Double, flags: UInt8) {
+    private func startSessionServices(flags: UInt8) {
         let cursorInVideo = flags & P.flagCursorInVideo != 0
         let cm: CursorMonitor? = cursorInVideo ? nil : CursorMonitor(scale: cursorScale) { [weak self] t, p in
             self?.send(t, p)
@@ -724,18 +724,6 @@ final class Session {
         cm?.start()
         cb?.start()
         timer.resume()
-        // The viewer's window size may have changed the stream while this was being set up.
-        metricsQueue.async { [weak self] in self?.updateCursorScale() }
-    }
-
-    /// The pointer pictures follow the stream's size (metricsQueue). They kept the first one: after
-    /// the stream shrank to the viewer's window, the viewer drew the pointer that much too big.
-    private func updateCursorScale() {
-        guard pointsW > 0, curW > 0 else { return }
-        stateLock.lock()
-        let cm = cursor
-        stateLock.unlock()
-        cm?.setScale(Double(curW) / Double(pointsW))
     }
 
     private func triggerKeyframe() {
@@ -1182,12 +1170,13 @@ final class Session {
         stateLock.lock()
         if stopped { stateLock.unlock(); enc.invalidate(); return }
         encoder = enc
+        let cm = cursor
         stateLock.unlock()
         // Tell the client before the first frame of the new size can arrive.
         var wr = Writer(capacity: 8)
         wr.u16(UInt16(w)); wr.u16(UInt16(h)); wr.u32(firstId)
         send(P.streamSize, wr.bytes)
-        updateCursorScale()
+        cm?.updateScale(cursorScale)
         // Default for 4:2:0: capture keeps the base size and the sink area-averages it (crisp, ~+4 ms).
         // For 4:4:4, 32BGRA fallback, --fast-scale, or if Metal Downscaler is unavailable: let WindowServer scale during capture.
         if Downscaler.fastScale || sessionChroma444 || !hasDownscaler || cap.pixelFormat != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
