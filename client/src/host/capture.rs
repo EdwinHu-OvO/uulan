@@ -215,6 +215,8 @@ pub struct Capture {
     gdi_name: String,
     /// FP16 -> SDR for an HDR monitor, made when its first FP16 frame comes.
     tonemap: Option<super::hdr::Tonemap>,
+    /// Times the desktop changed so far, also the changes we were too slow to take one by one.
+    pub updates: u64,
 }
 
 impl Capture {
@@ -269,6 +271,7 @@ impl Capture {
                 setup: String::new(),
                 gdi_name: String::from_utf16_lossy(&od.DeviceName).trim_end_matches('\0').to_string(),
                 tonemap: None,
+                updates: 0,
             };
             super::desktop::follow();
             if let Err(e) = c.duplicate() {
@@ -379,6 +382,7 @@ impl Capture {
         if info.LastPresentTime == 0 {
             return Ok(None);
         }
+        self.updates += info.AccumulatedFrames.max(1) as u64;
         let tex: ID3D11Texture2D = res.ok_or_else(|| anyhow!("no desktop surface"))?.cast()?;
         let mut d = D3D11_TEXTURE2D_DESC::default();
         tex.GetDesc(&mut d);

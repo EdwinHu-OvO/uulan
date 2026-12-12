@@ -1101,7 +1101,7 @@ fn video_loop(
     let mut last_resize: Option<Instant> = None;
     let mut was_hidden = false;
     let mut last_log = Instant::now();
-    let mut prev = [0u64; 9];
+    let mut prev = [0u64; 10];
     let mut cold_snapshot_tried = false;
     let mut secure_desktop = false;
     while !ctl.stop.load(Relaxed) {
@@ -1287,12 +1287,14 @@ fn video_loop(
                 u.cap_to_tx_sum_us.load(Relaxed),
                 u.frames.load(Relaxed),
                 u.retx_deduped.load(Relaxed),
+                cap.updates,
             ];
             let d: Vec<u64> = now.iter().zip(prev.iter()).map(|(a, b)| a.wrapping_sub(*b)).collect();
             log(format!(
-                "{}x{} capture {:.0} fps | encode {:.0} fps avg {:.1} ms (key {}) | capture→send {:.1} ms | send {:.1} Mbit/s, retx {} (dup {}), target {} Mbit/s",
+                "{}x{} desktop {:.0}/s, capture {:.0} fps | encode {:.0} fps avg {:.1} ms (key {}) | capture→send {:.1} ms | send {:.1} Mbit/s, retx {} (dup {}), target {} Mbit/s",
                 cur.0,
                 cur.1,
+                d[9] as f64 / dt,
                 d[0] as f64 / dt,
                 d[1] as f64 / dt,
                 d[2] as f64 / d[1].max(1) as f64 / 1000.0,
