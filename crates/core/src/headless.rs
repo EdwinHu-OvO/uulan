@@ -80,6 +80,7 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                 }
                 Event::SecureDesktop(on) => eprintln!("host secure desktop (lock screen / UAC) uncapturable: {on}"),
                 Event::InputBlocked(app) => eprintln!("host drops input to an elevated window: {app:?}"),
+                Event::Notice(text) => eprintln!("notice: {text}"),
                 Event::Chroma(is_444) => {
                     eprintln!("host chroma subsampling: {}", if is_444 { "4:4:4" } else { "4:2:0" })
                 }

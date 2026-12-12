@@ -533,6 +533,7 @@ where
                         Event::InputBlocked(Some(app)) => {
                             on_event(EV_NOTICE, 0, 0, 0, 0, 0, uulan_core::session::input_blocked_notice(&app).as_bytes())
                         }
+                        Event::Notice(text) => on_event(EV_NOTICE, 0, 0, 0, 0, 0, text.as_bytes()),
                         Event::SecureDesktop(false) | Event::InputBlocked(None) | Event::StreamTargets { .. } => {}
                     },
                     CombinedEvent::FileTransfer(json) => on_event(EV_TRANSFER, 0, 0, 0, 0, 0, json.as_bytes()),

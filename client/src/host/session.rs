@@ -642,6 +642,12 @@ fn dispatch(s: &Arc<Session>, inj: &Injector, ty: u8, body: &[u8]) {
             }
         }
         T_REQUEST_KEYFRAME => s.ctl.request_keyframe(),
+        T_SMALL_PACKETS => {
+            let on = r.u8() == Some(1);
+            log(format!("viewer asked for {} video packets", if on { "small" } else { "full-size" }));
+            s.udp.set_small_packets(s.token, on);
+            s.ctl.request_keyframe();
+        }
         T_VIEWPORT => {
             if let (Some(w), Some(h)) = (r.u16(), r.u16()) {
                 *s.ctl.viewport.lock().unwrap() = Some((w as u32, h as u32));

@@ -1246,6 +1246,11 @@ final class Session {
                 self.viewportW = Int(vw); self.viewportH = Int(vh)
                 self.updateStreamSize(reason: "window")
             }
+        case P.smallPackets:
+            let on = r.u8() == 1
+            log("viewer asked for \(on ? "small" : "full-size") video packets")
+            udp.setSmallPackets(token: token, on: on)
+            triggerKeyframe()
         case P.visibility:
             guard let v = r.u8() else { return }
             metricsQueue.async { [weak self] in self?.setHidden(v == 0) }

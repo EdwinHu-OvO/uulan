@@ -980,6 +980,7 @@ impl Ui {
                         self.set_notice(n);
                     }
                 }
+                Event::Notice(text) => self.set_notice(&text),
                 Event::Chroma(chroma_444) => {
                     if let Some(c) = self.conn.borrow_mut().as_mut() {
                         c.info.chroma_444 = chroma_444;

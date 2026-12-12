@@ -3,6 +3,12 @@
 pub const VERSION: u16 = 2;
 pub const MAGIC: u16 = 0x4C53;
 pub const MAX_PAYLOAD: usize = 1376;
+/// Video bytes per fragment once the viewer asked for small packets (T_SMALL_PACKETS): 1200 bytes
+/// of UDP payload, which fits a path with an MTU of 1280.
+pub const SMALL_PAYLOAD: usize = 1176;
+/// U_VIDEO flags: the frame is a keyframe; its fragments carry SMALL_PAYLOAD bytes each.
+pub const VIDEO_F_KEY: u8 = 1 << 0;
+pub const VIDEO_F_SMALL: u8 = 1 << 1;
 
 // TCP
 pub const T_HELLO: u8 = 0x01;
@@ -64,6 +70,11 @@ pub const PRIVACY_IMAGE_CHUNK: usize = 256 * 1024;
 /// Host -> client: chroma subsampling changed mid-session (u8 0 = 4:2:0, 1 = 4:4:4), e.g. when the
 /// host falls back from 4:4:4 to 4:2:0. Older viewers ignore it.
 pub const T_CHROMA: u8 = 0x26;
+/// Client -> host: u8 1 = send video in small packets (SMALL_PAYLOAD, VIDEO_F_SMALL) from the next
+/// frame on, 0 = full-size ones again. The viewer asks when full-size packets never get through but
+/// small ones do (a VPN or tunnel with a small MTU that drops them without a word). Older hosts
+/// ignore it.
+pub const T_SMALL_PACKETS: u8 = 0x27;
 pub const BYE_REPLACED: u8 = 1;
 pub const BYE_CLOSED_ON_HOST: u8 = 2;
 
