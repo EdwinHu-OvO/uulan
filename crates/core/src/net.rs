@@ -799,12 +799,18 @@ impl InputSender {
     }
 
     /// Privacy screen on the host (PRIVACY_MODE_*): its own displays go black (or show the
-    /// viewer's picture) or go dark; the stream doesn't.
-    pub fn privacy(&self, mode: u8) {
+    /// viewer's picture) or go dark; the stream doesn't. `screen`: for PRIVACY_MODE_DISPLAYS_OFF,
+    /// the virtual monitor a Windows host shows meanwhile (超级屏); None: this viewer's screen.
+    pub fn privacy(&self, mode: u8, screen: Option<crate::session::Screen>) {
         if mode != PRIVACY_MODE_OFF {
             self.sync_privacy_image();
         }
-        self.tcp_send(T_PRIVACY, &[mode]);
+        let mut w = Writer::with_capacity(8);
+        w.u8(mode);
+        if let Some((width, height, scale)) = screen.filter(|_| mode == PRIVACY_MODE_DISPLAYS_OFF) {
+            w.u16(width).u16(height).u16(scale);
+        }
+        self.tcp_send(T_PRIVACY, &w.0);
     }
 
     /// Ask the host to send the files on its clipboard (over the file connection).

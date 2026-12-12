@@ -124,7 +124,7 @@ pub struct Session {
     /// Picture sent by the viewer for this session's privacy screen (T_PRIVACY_IMAGE).
     privacy_image: Mutex<PrivacyImageState>,
     /// Requests for the privacy thread (privacy_request), once there was one.
-    privacy_tx: Mutex<Option<std::sync::mpsc::Sender<u8>>>,
+    privacy_tx: Mutex<Option<std::sync::mpsc::Sender<PrivacyReq>>>,
     /// The monitor picked at Hello, streamed again when 熄屏 ends.
     home: Display,
     /// The virtual monitor 熄屏 streams: the viewer's screen.
@@ -245,6 +245,9 @@ fn window_size(native: (u32, u32), base: (u32, u32), viewport: Option<(u32, u32)
     let h = ((w as f64 * ph / pw).floor() as u32) & !1;
     (w.min(base.0), h.min(base.1))
 }
+
+/// Hardware H.264 encoders and decoders stop at 4096 pixels a side (HEVC: 8192).
+const H264_MAX_SIDE: u32 = 4096;
 
 /// At most about 1920×1080 worth of pixels, same shape (for `fit`): what the CPU path can keep up with.
 fn software_cap(size: (u32, u32)) -> (u32, u32) {
@@ -678,7 +681,16 @@ fn dispatch(s: &Arc<Session>, inj: &Injector, ty: u8, body: &[u8]) {
                 }
             });
         }
-        T_PRIVACY => privacy_request(s, r.u8().unwrap_or(PRIVACY_MODE_OFF)),
+        T_PRIVACY => {
+            let mode = r.u8().unwrap_or(PRIVACY_MODE_OFF);
+            let screen = match (r.u16(), r.u16(), r.u16()) {
+                (Some(w), Some(h), Some(scale)) if w > 0 && h > 0 => {
+                    Some(super::vdisplay::Spec::new(Some((w, h, scale)), (0, 0), s.dark_spec.hz))
+                }
+                _ => None,
+            };
+            privacy_request(s, (mode, screen));
+        }
         T_PRIVACY_IMAGE => privacy_image_chunk(s, &mut r),
         T_CLIPBOARD => match r.u8() {
             Some(CLIP_TEXT) => {
@@ -734,7 +746,12 @@ fn dispatch(s: &Arc<Session>, inj: &Injector, ty: u8, body: &[u8]) {
 struct Privacy {
     overlay: Option<super::privacy::Overlay>,
     dark: Option<super::display_off::Dark>,
+    /// The virtual monitor `dark` asked for.
+    dark_spec: Option<super::vdisplay::Spec>,
 }
+
+/// A privacy mode, with the virtual monitor for 熄屏 if the viewer chose one (超级屏).
+type PrivacyReq = (u8, Option<super::vdisplay::Spec>);
 
 /// privacy_request: Ctrl+Alt+P typed at this PC (the viewer is told PRIVACY_OFF_AT_HOST).
 const PRIVACY_REQ_OFF_AT_HOST: u8 = 0x80;
@@ -742,10 +759,10 @@ const PRIVACY_REQ_OFF_AT_HOST: u8 = 0x80;
 /// A privacy mode asked for (PRIVACY_MODE_*, or PRIVACY_REQ_OFF_AT_HOST), done on a thread of the
 /// session's own: 熄屏 takes seconds, and the viewer's input must not wait for it. Done in order,
 /// the newest only when several are waiting; each answered with the state it left.
-fn privacy_request(s: &Arc<Session>, req: u8) {
+fn privacy_request(s: &Arc<Session>, req: PrivacyReq) {
     let mut tx = s.privacy_tx.lock().unwrap();
     if tx.is_none() {
-        let (t, rx) = std::sync::mpsc::channel::<u8>();
+        let (t, rx) = std::sync::mpsc::channel::<PrivacyReq>();
         let weak = Arc::downgrade(s);
         let spawned = std::thread::Builder::new().name("host-privacy-ctl".into()).spawn(move || {
             while let Ok(mut req) = rx.recv() {
@@ -824,14 +841,16 @@ fn privacy_image_chunk(s: &Session, r: &mut Reader) {
 
 /// Puts the privacy screen in the state `req` asks for. The state to tell the viewer (None: the
 /// session has ended).
-fn privacy_apply(s: &Arc<Session>, req: u8) -> Option<u8> {
+fn privacy_apply(s: &Arc<Session>, (req, screen): PrivacyReq) -> Option<u8> {
     let image = s.privacy_image.lock().unwrap().image.clone();
     let mut p = s.privacy.lock().unwrap();
     if s.stopped.load(Relaxed) {
         return None;
     }
     let mut was_dark = false;
-    if req != PRIVACY_MODE_DISPLAYS_OFF {
+    let spec = screen.unwrap_or(s.dark_spec);
+    // Another size: the real monitors come back in between (there must always be one).
+    if req != PRIVACY_MODE_DISPLAYS_OFF || p.dark_spec.is_some_and(|d| d != spec) {
         was_dark = end_dark(s, &mut p);
     }
     if req != PRIVACY_MODE_COVER && req != PRIVACY_MODE_DISPLAYS_OFF {
@@ -847,7 +866,7 @@ fn privacy_apply(s: &Arc<Session>, req: u8) -> Option<u8> {
             image,
             on_hotkey: Box::new(move || {
                 if let Some(s) = weak.upgrade() {
-                    privacy_request(&s, PRIVACY_REQ_OFF_AT_HOST);
+                    privacy_request(&s, (PRIVACY_REQ_OFF_AT_HOST, None));
                 }
             }),
         };
@@ -866,13 +885,14 @@ fn privacy_apply(s: &Arc<Session>, req: u8) -> Option<u8> {
     if req == PRIVACY_MODE_COVER || p.dark.is_some() {
         return Some(if p.dark.is_some() { PRIVACY_DISPLAYS_OFF } else { PRIVACY_ON });
     }
-    match super::display_off::Dark::start(s.dark_spec) {
+    match super::display_off::Dark::start(spec) {
         Ok((d, virt)) => {
             if s.stopped.load(Relaxed) {
                 drop(d);
                 return None;
             }
             p.dark = Some(d);
+            p.dark_spec = Some(spec);
             switch_display(s, virt);
             Some(PRIVACY_DISPLAYS_OFF)
         }
@@ -886,6 +906,7 @@ fn privacy_apply(s: &Arc<Session>, req: u8) -> Option<u8> {
 
 /// 熄屏 off: the real monitors back, and the session on the one it started on.
 fn end_dark(s: &Session, p: &mut Privacy) -> bool {
+    p.dark_spec = None;
     if let Some(d) = p.dark.take() {
         if let Some(back) = d.end(&s.home) {
             switch_display(s, back);
@@ -960,6 +981,10 @@ fn video_main(
         let mut software = cap.software;
         loop {
             let mut base = fit(cap.native, req);
+            if !hevc && base.0.max(base.1) > H264_MAX_SIDE {
+                // An ultrawide (超级屏 may become one in mid-session, with the codec settled).
+                base = fit(cap.native, (base.0.min(H264_MAX_SIDE), base.1.min(H264_MAX_SIDE)));
+            }
             if software {
                 // The CPU converts and encodes every picture: keep it to about 1080p.
                 base = fit(cap.native, software_cap(base));

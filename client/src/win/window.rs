@@ -732,7 +732,7 @@ impl Ui {
         *self.host_error.borrow_mut() = None;
         self.last_mouse.set(None);
         if let Some(mode) = self.privacy.get().reapply() {
-            input.privacy(mode); // the host turned it off with the old session
+            input.privacy(mode, self.privacy.get().screen); // the host turned it off with the old session
         }
         *self.ctl.host_os.lock().unwrap() = Some(info.host_os);
         self.ctl.notify();
@@ -974,7 +974,7 @@ impl Ui {
                     let (note, resend) = p.on_state(state);
                     self.privacy.set(p);
                     if let (Some(mode), Some(i)) = (resend, self.input()) {
-                        i.privacy(mode);
+                        i.privacy(mode, p.screen);
                     }
                     if let Some(n) = note {
                         self.set_notice(n);
@@ -1841,7 +1841,16 @@ impl Ui {
                     let (send, note) = p.toggle(mode);
                     self.privacy.set(p);
                     self.set_notice(note);
-                    i.privacy(send);
+                    i.privacy(send, p.screen);
+                }
+            }
+            Cmd::SuperScreen(k) => {
+                if let (Some(i), Some((_, screen))) = (self.input(), crate::session::SUPER_SCREENS.get(k)) {
+                    let mut p = self.privacy.get();
+                    let (send, note) = p.super_screen(*screen);
+                    self.privacy.set(p);
+                    self.set_notice(note);
+                    i.privacy(send, p.screen);
                 }
             }
             Cmd::PickPrivacyImage => self.pick_privacy_image(),

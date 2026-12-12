@@ -504,7 +504,7 @@ where
                         Event::Privacy(state) => {
                             let (note, resend) = privacy.lock().unwrap().on_state(state);
                             if let Some(mode) = resend {
-                                input.privacy(mode);
+                                input.privacy(mode, None);
                             }
                             on_event(EV_PRIVACY, state as u32, 0, 0, 0, 0, note.unwrap_or("").as_bytes())
                         }
@@ -740,7 +740,20 @@ pub extern "C" fn uulan_has_privacy_image() -> bool {
 
 pub(crate) fn privacy_ask(s: &NetSession, mode: u8) {
     s.privacy.lock().unwrap().ask(mode);
-    s.input.privacy(mode);
+    s.input.privacy(mode, None);
+}
+
+/// 超级屏: mode 2 of uulan_net_privacy_mode with the size of the virtual monitor a Windows host
+/// shows meanwhile (pixels, scale in percent) instead of this viewer's screen.
+#[no_mangle]
+pub unsafe extern "C" fn uulan_net_super_screen(h: *const NetSession, w: u16, hgt: u16, scale: u16) {
+    if !h.is_null() {
+        let (mut p, screen) = ((*h).privacy.lock().unwrap(), (w, hgt, scale));
+        p.ask(uulan_core::proto::PRIVACY_MODE_DISPLAYS_OFF);
+        p.screen = Some(screen);
+        drop(p);
+        (*h).input.privacy(uulan_core::proto::PRIVACY_MODE_DISPLAYS_OFF, Some(screen));
+    }
 }
 
 #[no_mangle]

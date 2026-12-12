@@ -28,6 +28,15 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
     let mut viewport_sent = false;
     let mut privacy_sent = (false, false);
     let mut privacy_swapped = false;
+    // Test hook: UULAN_TEST_SUPER_SCREEN=WxH[;WxH…]: 超级屏 at that size 2 s in, the next one every
+    // 10 s, then off.
+    let mut super_screens: Vec<Option<crate::session::Screen>> = std::env::var("UULAN_TEST_SUPER_SCREEN")
+        .map(|v| {
+            let size = |t: &str| t.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?, 100)));
+            v.split(';').map(size).chain([None]).rev().collect()
+        })
+        .unwrap_or_default();
+    let mut super_at = Duration::from_secs(2);
     let mut files: Option<Option<crate::files::FileLink>> = None;
     let mut total_frames = 0u64;
     let mut keyframes = 0u64;
@@ -106,7 +115,7 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
             if !privacy_sent.0 && t >= Duration::from_secs(1) {
                 privacy_sent.0 = true;
                 eprintln!("privacy on (mode {mode})");
-                client.input.privacy(mode);
+                client.input.privacy(mode, None);
                 if let Ok(spec) = std::env::var("UULAN_TEST_PRIVACY_IMAGE") {
                     let first = spec.split(';').next().unwrap_or("");
                     if let Ok(b) = std::fs::read(first) {
@@ -127,8 +136,15 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
             if off.is_some_and(|n| !privacy_sent.1 && t >= Duration::from_secs(n)) {
                 privacy_sent.1 = true;
                 eprintln!("privacy off");
-                client.input.privacy(crate::proto::PRIVACY_MODE_OFF);
+                client.input.privacy(crate::proto::PRIVACY_MODE_OFF, None);
             }
+        }
+        if !super_screens.is_empty() && started.elapsed() >= super_at {
+            super_at += Duration::from_secs(10);
+            let screen = super_screens.pop().unwrap();
+            eprintln!("[{:.1} s] super screen: {screen:?}", started.elapsed().as_secs_f64());
+            let mode = if screen.is_some() { crate::proto::PRIVACY_MODE_DISPLAYS_OFF } else { crate::proto::PRIVACY_MODE_OFF };
+            client.input.privacy(mode, screen);
         }
         // Test hooks: UULAN_TEST_SEND=path[;path...] sends those files / folders 1 s in
         // (UULAN_TEST_PASTE=path[;path...]: pastes them on the host instead);

@@ -621,6 +621,9 @@ public func ls_viewer_command(_ id: UInt64, _ cmd: UnsafePointer<CChar>) {
         case "privacy_on": v.session.privacy(P.privacyModeCover)
         case "privacy_off": v.session.privacy(P.privacyModeOff)
         case "privacy_dark": v.session.privacy(P.privacyModeDisplaysOff)
+        case _ where c.hasPrefix("super_screen "): // "super_screen 3440 1440 100"
+            let n = c.split(separator: " ").dropFirst().compactMap { UInt16($0) }
+            if n.count == 3 { v.session.superScreen(n[0], n[1], scale: n[2]) }
         case "sync_privacy_image": v.session.syncPrivacyImage()
         case "pick_privacy_image": v.pickPrivacyImage()
         case "file_pull": v.session.filePull()

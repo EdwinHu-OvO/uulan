@@ -605,12 +605,13 @@ enum FileJob {
 /// very long wait): bigger copies are not offered on the pasteboard; 文件 › 接收对方复制的文件 takes them.
 const MAC_PASTE_LIMIT: u64 = 1 << 30;
 
-/// The viewer window's command for privacy mode `mode` (PRIVACY_MODE_*).
-fn privacy_cmd(mode: u8) -> &'static str {
-    match mode {
-        proto::PRIVACY_MODE_COVER => "privacy_on",
-        proto::PRIVACY_MODE_DISPLAYS_OFF => "privacy_dark",
-        _ => "privacy_off",
+/// The viewer window's command for privacy mode `mode` (PRIVACY_MODE_*), with the size of 超级屏.
+fn privacy_cmd(mode: u8, screen: Option<crate::session::Screen>) -> String {
+    match (mode, screen) {
+        (proto::PRIVACY_MODE_COVER, _) => "privacy_on".into(),
+        (proto::PRIVACY_MODE_DISPLAYS_OFF, Some((w, h, scale))) => format!("super_screen {w} {h} {scale}"),
+        (proto::PRIVACY_MODE_DISPLAYS_OFF, None) => "privacy_dark".into(),
+        _ => "privacy_off".into(),
     }
 }
 
@@ -793,7 +794,7 @@ impl MacSession {
             self.ensure_file_link();
         }
         if let Some(mode) = self.privacy.reapply() {
-            self.viewer_cmd(privacy_cmd(mode)); // the host turned it off with the old session
+            self.viewer_cmd(&privacy_cmd(mode, self.privacy.screen)); // the host turned it off with the old session
         }
 
         self.req.display_id = display_id;
@@ -956,7 +957,14 @@ impl MacSession {
                 let mode = if cmd == Cmd::DisplayOff { PRIVACY_MODE_DISPLAYS_OFF } else { PRIVACY_MODE_COVER };
                 let (send, note) = self.privacy.toggle(mode);
                 self.toast(note);
-                self.viewer_cmd(privacy_cmd(send));
+                self.viewer_cmd(&privacy_cmd(send, self.privacy.screen));
+            }
+            Cmd::SuperScreen(k) => {
+                if let Some((_, screen)) = crate::session::SUPER_SCREENS.get(k) {
+                    let (send, note) = self.privacy.super_screen(*screen);
+                    self.toast(note);
+                    self.viewer_cmd(&privacy_cmd(send, self.privacy.screen));
+                }
             }
             Cmd::PickPrivacyImage => self.viewer_cmd("pick_privacy_image"),
             Cmd::ClearPrivacyImage => match crate::config::set_privacy_image(None) {
