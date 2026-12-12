@@ -168,6 +168,10 @@ pub struct AppState {
     pub session_epoch: u64,
     pub log_export: LogExport,
     pub update: UpdateState,
+    /// 开机启动 as the system has it (None: not offered), being changed, and why that failed.
+    pub autostart: Option<bool>,
+    pub autostart_busy: bool,
+    pub autostart_error: Option<String>,
     tx: mpsc::UnboundedSender<Msg>,
     _rx: Task<()>,
 }
@@ -259,6 +263,7 @@ impl AppState {
         let scanner = Scanner::spawn(DEFAULT_PORT, tx.clone());
         *scanner.saved.lock().unwrap() = cfg.hosts.iter().map(|h| (h.addr.clone(), h.port)).collect();
         crate::update::spawn(crate::view::app_version(), tx.clone());
+        let autostart = platform.host.as_ref().and_then(|h| h.autostart());
         AppState {
             platform,
             cfg,
@@ -278,6 +283,9 @@ impl AppState {
             session_epoch: 0,
             log_export: LogExport::Idle,
             update: UpdateState::default(),
+            autostart,
+            autostart_busy: false,
+            autostart_error: None,
             tx,
             _rx: rx_task,
         }
@@ -306,6 +314,9 @@ impl AppState {
             session_epoch: 0,
             log_export: LogExport::Idle,
             update: UpdateState::default(),
+            autostart: None,
+            autostart_busy: false,
+            autostart_error: None,
             tx,
             _rx: rx_task,
         }
@@ -723,6 +734,37 @@ impl AppState {
 
     fn host(&self) -> Option<Arc<dyn HostBackend>> {
         self.platform.host.clone()
+    }
+
+    /// Reads 开机启动 again (it can be changed in Task Manager or System Settings too).
+    pub fn refresh_autostart(&mut self) {
+        if !self.autostart_busy {
+            self.autostart = self.host().and_then(|h| h.autostart());
+        }
+    }
+
+    /// 开机启动 switched in 设置: may wait for a UAC prompt or System Settings.
+    pub fn set_autostart(&mut self, on: bool, cx: &mut Context<Self>) {
+        let Some(h) = self.host() else { return };
+        self.autostart_busy = true;
+        self.autostart_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let r = cx
+                .background_executor()
+                .spawn(async move {
+                    let r = h.set_autostart(on);
+                    (r, h.autostart())
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.autostart_busy = false;
+                s.autostart = r.1;
+                s.autostart_error = r.0.err();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 允许被控 is on but a system permission it needs (macOS: Screen Recording, Accessibility)

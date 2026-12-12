@@ -383,11 +383,17 @@ pub fn uninstall() -> Result<()> {
 
 /// The app's "安装服务" button: --install-service through a UAC prompt. True when it worked.
 pub fn install_elevated() -> bool {
+    run_elevated("--install-service") == Some(0)
+}
+
+/// This exe with `params` through a UAC prompt: its exit code, None when declined (or it could
+/// not start or did not finish within a minute).
+pub fn run_elevated(params: &str) -> Option<u32> {
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-    let Ok(me) = std::env::current_exe() else { return false };
+    let me = std::env::current_exe().ok()?;
     let file = wide(&me.display().to_string());
-    let params = wide("--install-service");
+    let params = wide(params);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
@@ -399,13 +405,13 @@ pub fn install_elevated() -> bool {
     };
     unsafe {
         if ShellExecuteExW(&mut info).is_err() || info.hProcess.is_invalid() {
-            return false; // declined at the UAC prompt
+            return None; // declined at the UAC prompt
         }
-        WaitForSingleObject(info.hProcess, 60_000);
+        let done = WaitForSingleObject(info.hProcess, 60_000) == WAIT_OBJECT_0;
         let mut code = 1u32;
         let _ = GetExitCodeProcess(info.hProcess, &mut code);
         let _ = CloseHandle(info.hProcess);
-        code == 0
+        done.then_some(code)
     }
 }
 

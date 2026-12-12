@@ -32,6 +32,8 @@ extern "C" {
     fn ls_hevc_444_supported() -> bool;
     fn ls_monitors_json() -> *mut c_char;
     fn ls_permissions() -> u32;
+    fn ls_autostart() -> i32;
+    fn ls_set_autostart(on: bool) -> *mut c_char;
     fn ls_open_permission_settings(kind: i32);
     fn ls_host_start(port: u16, password: *const c_char, cb: EventCb, ctx: *mut c_void) -> *mut c_char;
     fn ls_host_stop();
@@ -350,6 +352,18 @@ pub fn run_host_cli(port: u16, password: &str) -> anyhow::Result<()> {
 }
 
 impl HostBackend for MacHost {
+    fn autostart(&self) -> Option<bool> {
+        match unsafe { ls_autostart() } {
+            1 => Some(true),
+            0 | 2 => Some(false),
+            _ => None,
+        }
+    }
+
+    fn set_autostart(&self, on: bool) -> Result<(), String> {
+        take(unsafe { ls_set_autostart(on) }).map_or(Ok(()), Err)
+    }
+
     fn start(&self, port: u16, password: &str, on_status: Box<dyn Fn(Option<String>) + Send + Sync>) -> anyhow::Result<()> {
         *HOST_STATUS.lock().unwrap() = Some(on_status);
         let pw = cstr(password);

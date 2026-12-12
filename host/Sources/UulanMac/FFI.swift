@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ServiceManagement
 import SystemConfiguration
 import UulanAppleCore
 import VideoToolbox
@@ -187,6 +188,48 @@ public func ls_request_permissions() { onMain { HostPermissions.request() } }
 /// 0 Screen Recording, 1 Accessibility.
 @_cdecl("ls_open_permission_settings")
 public func ls_open_permission_settings(_ kind: Int32) { onMain { HostPermissions.openSettings(kind) } }
+
+// MARK: 开机启动
+
+/// The login agent in Contents/Library/LaunchAgents (tools/package-mac.sh): `uulan --background`.
+private var loginAgent: SMAppService { SMAppService.agent(plistName: "io.github.jizizr.uulan.login.plist") }
+
+/// 开机启动: 1 on, 0 off, 2 turned off in System Settings (needs the user there), -1 not offered
+/// (not an app bundle with the agent).
+@_cdecl("ls_autostart")
+public func ls_autostart() -> Int32 {
+    switch loginAgent.status {
+    case .enabled: return 1
+    case .notRegistered: return 0
+    case .requiresApproval: return 2
+    case .notFound: return -1
+    @unknown default: return -1
+    }
+}
+
+/// Turns 开机启动 on or off. NULL when done, else what to tell the user (free with ls_free).
+@_cdecl("ls_set_autostart")
+public func ls_set_autostart(_ on: Bool) -> UnsafeMutablePointer<CChar>? {
+    let agent = loginAgent
+    let approve = "请在「系统设置 › 通用 › 登录项与扩展」里打开 uulan，开机启动才会生效"
+    do {
+        if on {
+            if agent.status != .enabled { try agent.register() }
+        } else if agent.status != .notRegistered {
+            try agent.unregister()
+        }
+    } catch {
+        if !(on && agent.status == .requiresApproval) {
+            log("autostart: \(on ? "register" : "unregister") failed: \(error)")
+            return cString("开机启动没有改成：\(error.localizedDescription)")
+        }
+    }
+    if on && agent.status == .requiresApproval {
+        SMAppService.openSystemSettingsLoginItems()
+        return cString(approve)
+    }
+    return nil
+}
 
 // MARK: host
 

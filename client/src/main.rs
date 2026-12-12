@@ -9,6 +9,8 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 #[cfg(windows)]
+mod autostart;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod host_backend;
@@ -66,6 +68,8 @@ usage: uulan                      open the main window
                       (Windows, as administrator) the system service that lets the viewer
                       see and use the lock screen, the sign-in screen and UAC prompts
                       (--quiet: errors only on stderr, no message box; the setup program)
+       uulan --set-autostart on|off
+                      (Windows, as administrator) start in the tray when anyone signs in
        uulan --host-probe
                       list displays and hardware encoders, then exit
        uulan --decode-test FILE.h265 [--drop N,N...]
@@ -410,6 +414,7 @@ fn service_command(args: &[String]) -> Option<Result<()>> {
             setup::log_line(false, &format!("uulan 系统服务已安装并启动：{}", service::installed_exe().display()));
         }),
         "--uninstall-service" => service::uninstall().map(|()| setup::log_line(false, "uulan 系统服务已卸载")),
+        "--set-autostart" => autostart::set_machine(args.get(1).is_some_and(|a| a == "on")),
         "--service" => service::run_service(),
         "--system-host" => service::run_system_host(),
         _ => return None,

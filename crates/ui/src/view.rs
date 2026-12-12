@@ -471,6 +471,9 @@ impl MainView {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.state.update(cx, |s, cx| {
                         s.page = p;
+                        if p == Page::Settings {
+                            s.refresh_autostart();
+                        }
                         cx.notify();
                     });
                 }))
@@ -1238,6 +1241,7 @@ impl MainView {
         let st = s.cfg.settings.clone();
         let ui = s.cfg.ui.clone();
         let busy = s.running.is_some();
+        let (autostart_on, autostart_busy, autostart_error) = (s.autostart, s.autostart_busy, s.autostart_error.clone());
         type Set = fn(&mut uulan_core::config::Config, bool);
         let toggle = |id: &'static str, label: &'static str, tip: &'static str, value: bool, set: Set, first: bool, cx: &mut Context<Self>| {
             setting_row(
@@ -1294,6 +1298,25 @@ impl MainView {
             "全屏时屏幕顶部的小按钮，点一下打开菜单（Ctrl+Alt+Shift+T）"
         };
         let privacy_img = self.privacy_image_row(false, &theme, cx);
+        let autostart = autostart_on.map(|on| {
+            let tip = match &autostart_error {
+                Some(e) => e.clone(),
+                None if cfg!(target_os = "macos") => "登录 Mac 后在菜单栏里启动 uulan，不打开主窗口".to_string(),
+                None => "登录 Windows 后在托盘里启动 uulan，不打开主窗口；改动时 Windows 可能请求管理员授权".to_string(),
+            };
+            setting_row(
+                "开机启动",
+                Some(tip.into()),
+                Switch::new("autostart").checked(on).small().disabled(autostart_busy).on_click(cx.listener(
+                    |this, c: &bool, _, cx| {
+                        let c = *c;
+                        this.state.update(cx, |s, cx| s.set_autostart(c, cx));
+                    },
+                )),
+                false,
+                &theme,
+            )
+        });
         v_flex()
             .gap_5()
             .child(page_header("设置", "保存在本机，下次启动沿用", None, &theme))
@@ -1384,7 +1407,8 @@ impl MainView {
                             |c, v| c.ui.hide_during_session = v,
                             false,
                             cx,
-                        )),
+                        ))
+                        .children(autostart),
                 ),
             )
             .into_any_element()
