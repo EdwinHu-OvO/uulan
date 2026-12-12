@@ -1332,13 +1332,13 @@ class SessionEngine private constructor(context: Context) {
         }
     }
 
-    fun pullRemoteClipboardFiles() {
+    fun pullRemoteClipboardFiles(quiet: Boolean = false) {
         val h = handleRef.get()
         if (h == 0L) return
         scope.launch {
             if (!ensureFileConnection()) return@launch
             UulanNative.netFilePull(h)
-            showNotice("正在接收对方复制的文件…")
+            if (!quiet) showNotice("正在接收对方复制的文件…")
         }
     }
 
@@ -1365,7 +1365,7 @@ class SessionEngine private constructor(context: Context) {
 
     /**
      * Something was copied on the host (files or a picture; no items: withdrawn). A picture is
-     * fetched and put on this phone's clipboard.
+     * fetched and put on this phone's clipboard; files not too big are received right away.
      */
     private fun onHostCopied(o: JSONObject) {
         val gen = hostClipGen.incrementAndGet()
@@ -1401,8 +1401,12 @@ class SessionEngine private constructor(context: Context) {
             }
             return
         }
-        if (label.isNotEmpty()) {
-            showNotice("对方复制了$label，可在「文件 › 接收对方复制的文件」中接收")
+        val total = if (o.isNull("total")) -1L else o.optLong("total", -1L)
+        if (total in 0..AUTO_RECEIVE_LIMIT) {
+            pullRemoteClipboardFiles(quiet = true)
+            showNotice("正在接收对方复制的$label…")
+        } else {
+            showNotice("对方复制了$label（较大），可在「文件 › 接收对方复制的文件」中接收")
         }
     }
 
@@ -1559,6 +1563,9 @@ class SessionEngine private constructor(context: Context) {
 
     companion object {
         @Volatile private var instance: SessionEngine? = null
+
+        /** Files copied on the host up to this size are received without asking. */
+        private const val AUTO_RECEIVE_LIMIT = 100L shl 20
 
         fun get(context: Context): SessionEngine =
             instance ?: synchronized(this) {

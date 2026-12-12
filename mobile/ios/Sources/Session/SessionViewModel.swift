@@ -850,7 +850,7 @@ final class SessionViewModel: ObservableObject {
     }
 
     /// Something was copied on the host (files or a picture; empty: withdrawn). A picture is
-    /// fetched and put on this phone's pasteboard.
+    /// fetched and put on this phone's pasteboard; files not too big are received right away.
     private func onHostCopied(_ clip: [String: Any]) {
         hostClipGen &+= 1
         guard settings.clipboard, let tops = clip["tops"] as? [[Any]], !tops.isEmpty,
@@ -878,8 +878,17 @@ final class SessionViewModel: ObservableObject {
             }
             return
         }
-        showToast("对方复制了\(label)，可在菜单「文件 › 接收对方复制的文件」中接收", duration: 4.5)
+        let total = (clip["total"] as? NSNumber)?.uint64Value
+        if let total, total <= Self.autoReceiveLimit {
+            pullRemoteCopiedFiles(quiet: true)
+            showToast("正在接收对方复制的\(label)…")
+        } else {
+            showToast("对方复制了\(label)（较大），可在菜单「文件 › 接收对方复制的文件」中接收", duration: 4.5)
+        }
     }
+
+    /// Files copied on the host up to this size are received without asking.
+    private static let autoReceiveLimit: UInt64 = 100 << 20
 
     private func applyRemoteClipboard(_ text: String) {
         guard settings.clipboard else { return }
@@ -985,7 +994,7 @@ final class SessionViewModel: ObservableObject {
         }
     }
 
-    func pullRemoteCopiedFiles() {
+    func pullRemoteCopiedFiles(quiet: Bool = false) {
         ensureFileLinkAsync { [weak self] ok in
             guard let self else { return }
             guard ok else {
@@ -993,7 +1002,7 @@ final class SessionViewModel: ObservableObject {
                 return
             }
             self.session.filePull()
-            self.showToast("正在请求对方发送复制的文件…")
+            if !quiet { self.showToast("正在请求对方发送复制的文件…") }
         }
     }
 
