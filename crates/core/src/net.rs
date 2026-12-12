@@ -2080,20 +2080,19 @@ mod tests {
     }
 
     /// The path drops what doesn't fit a 1280-byte MTU, for `ms`: keyframes of `data` come, only
-    /// their last fragment gets through, and a heartbeat follows each.
-    fn black_hole(rx: &mut UdpRx, data: &[u8], first: u32, ms: u64) -> u32 {
+    /// their last fragment gets through, and a heartbeat follows each. One every 16 ms by a clock
+    /// of its own, from `start` at frame 0: a busy computer's sleeps took too long to count on.
+    fn black_hole(rx: &mut UdpRx, data: &[u8], start: u64, first: u32, ms: u64) -> u32 {
         rx.mtu = 1280;
-        let (until, mut fid) = (now_us() + ms * 1000, first);
-        while now_us() < until {
+        let end = first + (ms / 16) as u32;
+        for fid in first..end {
             for i in 0..data.len().div_ceil(MAX_PAYLOAD) {
                 recv(rx, &fragment(fid, i, data, MAX_PAYLOAD));
             }
             recv(rx, &heartbeat(fid));
-            rx.tick(now_us());
-            fid += 1;
-            std::thread::sleep(Duration::from_millis(16));
+            rx.tick(start + fid as u64 * 16_000);
         }
-        fid
+        end
     }
 
     fn asked_for_small(control: &Receiver<Vec<u8>>) -> bool {
@@ -2104,9 +2103,10 @@ mod tests {
     fn small_mtu_path_gets_small_packets() {
         let data: Vec<u8> = (0..5000u32).map(|i| (i * 7) as u8).collect();
         let (mut rx, _host, frames, control, events) = receiver_with_control();
-        let fid = black_hole(&mut rx, &data, 1, 600);
+        let start = now_us();
+        let fid = black_hole(&mut rx, &data, start, 1, 600);
         assert!(!asked_for_small(&control), "too early");
-        let fid = black_hole(&mut rx, &data, fid, 400);
+        let fid = black_hole(&mut rx, &data, start, fid, 400);
         assert!(asked_for_small(&control));
         assert!(frames.try_recv().is_err());
         // The host does as asked: the whole picture arrives, byte for byte (last fragment first).
@@ -2123,7 +2123,7 @@ mod tests {
     fn old_host_without_small_packets_is_reported_once() {
         let data = vec![9u8; 5000];
         let (mut rx, _host, _frames, control, events) = receiver_with_control();
-        let fid = black_hole(&mut rx, &data, 1, 950);
+        black_hole(&mut rx, &data, now_us(), 1, 1000);
         assert!(asked_for_small(&control));
         rx.small_asked_us = 1; // three seconds ago and more
         rx.big_lost_us = 1;
@@ -2133,7 +2133,6 @@ mod tests {
         rx.check_packet_size(late);
         assert!(matches!(events.try_recv(), Ok(Event::Notice(t)) if t.contains("更新")));
         assert!(events.try_recv().is_err());
-        assert!(fid > 1);
     }
 
     #[test]
