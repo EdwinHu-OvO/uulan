@@ -5,7 +5,8 @@
 //! or staged `CF_HDROP` for older viewers).
 
 use crate::files::ClipFiles;
-use crate::win::clipboard::{clear, get_image, get_text, sequence, set_files, set_image, set_text};
+use crate::wetype::LastPicture;
+use crate::win::clipboard::{self as clip, clear, get_image, get_text, sequence, set_files, set_image, set_text};
 use crate::win::clipfiles::{is_our_seq, is_writing, ClipLink, OleClip};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -54,6 +55,7 @@ struct State {
     own_files: bool,
     /// Last clipboard change we sent to the viewer was a file list.
     announced_files: bool,
+    picture: LastPicture,
     shared: Arc<Clipboard>,
 }
 
@@ -190,6 +192,7 @@ pub fn start(files: bool, send: impl Fn(Copied) + Send + 'static) -> Arc<Clipboa
                 last_seen_seq: seq,
                 own_files: false,
                 announced_files: false,
+                picture: LastPicture::default(),
                 shared: s2.clone(),
             })
         });
@@ -220,16 +223,44 @@ unsafe fn handle_clipboard_update(hwnd: HWND) {
         let mut st = st.borrow_mut();
         let Some(s) = st.as_mut() else { return };
         let seq = sequence();
-        if seq == s.own_seq || seq == s.last_seen_seq || is_our_seq(seq) {
+        if is_our_seq(seq) {
+            s.picture.other_copied(); // files copied on the viewer
+            return;
+        }
+        if seq == s.own_seq || seq == s.last_seen_seq {
             return;
         }
         s.last_seen_seq = seq;
         s.own_files = false;
         let files = if s.files { super::newly_copied_files() } else { Vec::new() };
-        if !files.is_empty() {
+        let picture = match files.is_empty() {
+            true => clip::Copied::Files,
+            false => {
+                let _user = super::as_user();
+                clip::look_at_files(&files, &mut s.picture)
+            }
+        };
+        if let clip::Copied::PutBack(png) = picture {
+            if let Some(png) = png {
+                match set_image(hwnd, &png) {
+                    Ok(seq) => {
+                        s.own_seq = seq;
+                        s.last_seen_seq = seq;
+                        super::log(format!("clipboard: 微信输入法 made the picture a file: put back ({} bytes)", png.len()));
+                    }
+                    Err(e) => super::log(format!("clipboard: 微信输入法 made the picture a file: {e}")),
+                }
+            }
+        } else if let clip::Copied::Picture(png) = picture {
+            s.picture.copied(&png);
+            s.announced_files = true;
+            (s.send)(Copied::Image(png));
+        } else if !files.is_empty() {
+            s.picture.other_copied();
             s.announced_files = true;
             (s.send)(Copied::Files(files));
         } else if let Some(t) = get_text(hwnd).filter(|t| !t.is_empty() && t.len() <= MAX_BYTES) {
+            s.picture.other_copied();
             s.announced_files = false;
             (s.send)(Copied::Text(t));
         } else if let Some(png) = s.files.then(|| get_image(hwnd, crate::files::MAX_CLIP_IMAGE as usize)).and_then(|r| {
@@ -238,12 +269,15 @@ unsafe fn handle_clipboard_update(hwnd: HWND) {
                 None
             })
         }) {
+            s.picture.copied(&png);
             // Announced like files: the viewer drops what it offered before.
             s.announced_files = true;
             (s.send)(Copied::Image(png));
-        } else if s.announced_files {
-            s.announced_files = false;
-            (s.send)(Copied::ClearFiles);
+        } else {
+            s.picture.other_copied();
+            if std::mem::take(&mut s.announced_files) {
+                (s.send)(Copied::ClearFiles);
+            }
         }
     });
 }
@@ -294,6 +328,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         if gen == s.shared.write_gen.load(SeqCst) {
                             match set_image(hwnd, &png) {
                                 Ok(seq) => {
+                                    s.picture.copied(&png);
                                     s.own_seq = seq;
                                     s.last_seen_seq = seq;
                                     s.own_files = false;
@@ -314,6 +349,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let item = s.shared.pending.lock().unwrap().take();
                     if let Some((gen, text)) = item {
                         if gen == s.shared.write_gen.load(SeqCst) {
+                            s.picture.other_copied();
                             if let Some(seq) = set_text(hwnd, &text) {
                                 s.own_seq = seq;
                                 s.last_seen_seq = seq;

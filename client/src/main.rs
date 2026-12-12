@@ -26,6 +26,8 @@ mod win;
 use uulan_core::{config, discovery, headless, net, proto, session};
 #[cfg(windows)]
 use uulan_core::files;
+#[cfg(windows)]
+use uulan_core::wetype;
 
 use anyhow::{bail, Context, Result};
 use config::{CodecPref, Config, Resolution};
