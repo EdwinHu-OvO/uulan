@@ -271,6 +271,17 @@ fn main() {
         return;
     }
     #[cfg(windows)]
+    if args.first().is_some_and(|a| a == "--clipboard-image-test") {
+        match win::clipboard::image_self_test() {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                println!("error: {e:#}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    #[cfg(windows)]
     if args.first().is_some_and(|a| a == "--decode-test") {
         if let Err(e) = win::decode_test(&args[1..]) {
             eprintln!("error: {e:#}");

@@ -93,6 +93,8 @@ bool uulan_files_cancel_recv(uint64_t viewer);
 /// Viewer, off the main thread: registers local copied files on viewer `viewer`'s ClipShelf and
 /// returns clip JSON {id, label, files, total, tops} (or NULL on empty/error). Free with uulan_free_string.
 char *uulan_viewer_offer_files(uint64_t viewer, const char *paths_json);
+/// A picture copied here (PNG bytes): clip JSON with "image": true, or NULL when too big.
+char *uulan_viewer_offer_image(uint64_t viewer, const uint8_t *png, size_t len);
 /// Clears viewer `viewer`'s ClipShelf.
 void uulan_viewer_clear_files(uint64_t viewer);
 /// Opens (or replaces) viewer `viewer`'s file connection directly (for standalone sessions / selftest).
@@ -112,6 +114,8 @@ bool uulan_files_download(uint64_t viewer, const char *paths_json);
 /// Keeps them for the viewer and returns the Clipboard message payload that announces them
 /// (*len bytes; free with uulan_free_bytes).
 uint8_t *uulan_host_offer_files(const char *paths_json, size_t *len);
+/// A picture copied on this Mac (PNG bytes): the Clipboard message announcing it, or NULL.
+uint8_t *uulan_host_offer_image(const uint8_t *png, size_t png_len, size_t *len);
 void uulan_free_bytes(uint8_t *p, size_t len);
 /// Clears the host's ClipShelf.
 void uulan_host_clear_files(void);

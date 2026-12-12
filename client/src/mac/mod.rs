@@ -169,6 +169,23 @@ pub unsafe extern "C" fn uulan_host_offer_files(paths_json: *const c_char, len: 
     Box::into_raw(b) as *mut u8
 }
 
+/// Swift (host session, off the main thread): a picture was copied on this Mac (`png`: PNG
+/// bytes). Keeps it for the viewer and returns the Clipboard message that announces it (free with
+/// uulan_free_bytes); null when it is too big to sync.
+#[no_mangle]
+pub unsafe extern "C" fn uulan_host_offer_image(png: *const u8, png_len: usize, len: *mut usize) -> *mut u8 {
+    if png.is_null() || png_len == 0 {
+        return std::ptr::null_mut();
+    }
+    let Some(clip) = HOST_SHELF.offer_image(std::slice::from_raw_parts(png, png_len)) else {
+        return std::ptr::null_mut();
+    };
+    eprintln!("copied here: a picture ({png_len} bytes), clip {}", clip.id);
+    let b = clip.encode().into_boxed_slice();
+    *len = b.len();
+    Box::into_raw(b) as *mut u8
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn uulan_host_clear_files() {
     HOST_SHELF.clear();

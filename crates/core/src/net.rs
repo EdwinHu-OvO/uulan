@@ -1176,7 +1176,9 @@ fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
         }
         T_CLIPBOARD => match r.u8()? {
             CLIP_TEXT => Some(Event::Clipboard(String::from_utf8_lossy(r.rest()).into_owned())),
-            CLIP_FILES => crate::files::ClipFiles::decode(r.rest()).map(Event::ClipboardFiles),
+            f @ (CLIP_FILES | CLIP_IMAGE) => {
+                crate::files::ClipFiles::decode_msg(&[&[f][..], r.rest()].concat()).map(Event::ClipboardFiles)
+            }
             _ => None,
         },
         T_PRIVACY => Some(Event::Privacy(r.u8()?)),
@@ -2095,12 +2097,23 @@ mod tests {
             tops: vec![("报告.pdf".into(), false), ("目录".into(), true)],
             files: Some(3),
             total: Some(5u64 << 30),
+            image: false,
         };
         let encoded = clip.encode();
         match parse_event(T_CLIPBOARD, &encoded) {
             Some(Event::ClipboardFiles(c)) => assert_eq!(c, clip),
             other => panic!("unexpected event: {}", other.is_some()),
         }
+        let shelf = crate::files::Shelf::default();
+        let png = b"\x89PNG\r\n\x1a\nnot really";
+        let image = shelf.offer_image(png).expect("offered");
+        assert!(image.image && image.total == Some(png.len() as u64));
+        assert_eq!(image.encode()[0], CLIP_IMAGE);
+        match parse_event(T_CLIPBOARD, &image.encode()) {
+            Some(Event::ClipboardFiles(c)) => assert_eq!(c, image),
+            other => panic!("unexpected event: {}", other.is_some()),
+        }
+        shelf.clear();
         let empty = crate::files::ClipFiles::empty();
         match parse_event(T_CLIPBOARD, &empty.encode()) {
             Some(Event::ClipboardFiles(c)) => assert!(c.tops.is_empty() && c.id == 0),

@@ -673,6 +673,26 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
                     sess.clipboardFiles(clipJson)
                 }
             } : nil,
+            sendImage: bidir ? { [weak self] png in
+                guard let self, !self.closed else { return }
+                self.hostClipGen &+= 1
+                self.hostFiles?.withdraw()
+                self.hostFiles = nil
+                self.hostFilesChange = -1
+                self.announcedLocalFiles = true
+                self.onEnsureFileLink?()
+                let vid = self.viewerId
+                let sess = self.session
+                self.clipQueue.async {
+                    ViewerSession.clearViewerFiles(viewerId: vid)
+                    guard let clipJson = ViewerSession.offerViewerImage(viewerId: vid, png: png) else {
+                        log("viewer: the copied picture is too big to sync (\(png.count) bytes)")
+                        sess.withdrawClipboardFiles()
+                        return
+                    }
+                    sess.clipboardFiles(clipJson)
+                }
+            } : nil,
             onWithdrawLocalFiles: bidir ? { [weak self] in
                 guard let self, !self.closed else { return }
                 self.hostClipGen &+= 1
@@ -999,6 +1019,28 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         else { return }
         hostFiles?.withdraw()
         let vid = viewerId
+        if o["image"] as? Bool == true {
+            // A picture: fetched now and put on the pasteboard as one, like a local copy.
+            hostFiles = nil
+            hostFilesChange = -1
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let r = ViewerSession.fetchViewerClip(viewerId: vid, clip: clip)
+                DispatchQueue.main.async {
+                    guard let self, !self.closed, gen == self.hostClipGen else { return }
+                    switch r {
+                    case let .success(paths) where !paths.isEmpty:
+                        if self.clipboard?.applyImage(pngPath: paths[0]) == true {
+                            log("viewer: put the picture copied on the host on the pasteboard")
+                        }
+                    case let .failure(err):
+                        self.showToast("没有拿到对方复制的图片：\(err)")
+                    default:
+                        break
+                    }
+                }
+            }
+            return
+        }
         let offer = RemoteClipFilesOffer(
             clipId: clip,
             count: tops.count,

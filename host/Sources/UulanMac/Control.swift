@@ -658,6 +658,12 @@ final class Session {
                 self.setAnnouncedLocalFiles(true)
                 self.clipQueue.async { [weak self] in self?.announceFiles(paths) }
             },
+            sendImage: flags & P.flagFileClip == 0 ? nil : { [weak self] png in
+                guard let self else { return }
+                self.withdrawRemoteFiles(clearPasteboard: false)
+                self.setAnnouncedLocalFiles(true)
+                self.clipQueue.async { [weak self] in self?.announceImage(png) }
+            },
             onWithdrawLocalFiles: flags & P.flagFileClip == 0 ? nil : { [weak self] in
                 guard let self else { return }
                 self.withdrawRemoteFiles(clearPasteboard: false)
@@ -1258,6 +1264,12 @@ final class Session {
                 let bytes = r.bytes(r.remaining) ?? []
                 guard let clip = ViewerSession.decodeClip(bytes) else { return }
                 handleRemoteClipFiles(clip)
+            } else if fmt == P.clipImage {
+                guard fileClipBidir else { return }
+                let bytes = r.bytes(r.remaining) ?? []
+                guard let clip = ViewerSession.decodeClip(bytes),
+                      let id = (clip["id"] as? NSNumber)?.uint32Value, id != 0 else { return }
+                handleRemoteImage(id)
             }
         case P.privacy:
             setPrivacy(r.u8() ?? P.privacyModeOff)
@@ -1293,6 +1305,59 @@ final class Session {
         let bytes = Array(UnsafeBufferPointer(start: p, count: len))
         uulan_free_bytes(p, len)
         send(P.clipboard, bytes)
+    }
+
+    /// A picture copied on this Mac (clipQueue): Rust keeps its PNG for the viewer to fetch.
+    fileprivate func announceImage(_ png: Data) {
+        guard isLive else { return }
+        uulan_host_clear_files()
+        var len = 0
+        let p = png.withUnsafeBytes { buf in
+            uulan_host_offer_image(buf.bindMemory(to: UInt8.self).baseAddress, buf.count, &len)
+        }
+        guard let p else {
+            log("host: the copied picture is too big to sync (\(png.count) bytes)")
+            announceFiles([])  // the viewer drops what it offered before
+            return
+        }
+        let bytes = Array(UnsafeBufferPointer(start: p, count: len))
+        uulan_free_bytes(p, len)
+        send(P.clipboard, bytes)
+    }
+
+    /// A picture copied on the viewer: fetched right away and put on this Mac's pasteboard, so it
+    /// pastes like one copied here.
+    private func handleRemoteImage(_ clipId: UInt32) {
+        withdrawRemoteFiles(clearPasteboard: false)
+        if takeAnnouncedLocalFiles() {
+            clipQueue.async { uulan_host_clear_files() }
+        }
+        let gen = bumpRemoteClipGen()
+        let sessionToken = token
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            // The viewer announces it as soon as its file connection is up: it may not be
+            // registered here yet.
+            var r = ViewerSession.fetchHostClip(token: sessionToken, clip: clipId)
+            for _ in 0..<10 {
+                guard case .failure = r, let s = self, s.isLive, gen == s.currentRemoteClipGen() else { break }
+                Thread.sleep(forTimeInterval: 0.3)
+                r = ViewerSession.fetchHostClip(token: sessionToken, clip: clipId)
+            }
+            guard let self, self.isLive, gen == self.currentRemoteClipGen() else { return }
+            switch r {
+            case let .success(paths) where !paths.isEmpty:
+                self.stateLock.lock()
+                let cb = self.clipboard
+                self.stateLock.unlock()
+                if cb?.applyImage(pngPath: paths[0]) == true {
+                    log("host: put the picture copied on the viewer on the pasteboard (clip \(clipId))")
+                }
+            case let .failure(err):
+                log("host: picture copied on the viewer: fetch failed: \(err)")
+            default:
+                break
+            }
+        }
     }
 
     /// Files the viewer pasted (legacy fallback), staged here: onto the pasteboard (not announced back), then ⌘V.

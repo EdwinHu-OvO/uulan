@@ -90,6 +90,11 @@ pub const CLIP_TEXT: u8 = 0;
 /// Bidirectional (H -> C under F_FILE_CLIP; C -> H under F_FILE_CLIP_BIDIR): files on the
 /// sender's clipboard (ids for FILE_LIST / FILE_GET), see files::ClipFiles. Empty tops = withdraw.
 pub const CLIP_FILES: u8 = 1;
+/// Both ways, under F_FILE_CLIP_BIDIR: a picture (a screenshot, "Copy image") on the sender's
+/// clipboard, as a PNG kept like copied files: the same payload as CLIP_FILES with one entry,
+/// fetched over the file connection right away and put on the receiver's clipboard as a picture.
+/// Older peers ignore the format.
+pub const CLIP_IMAGE: u8 = 2;
 
 // Telemetry / StreamTargets schema & flag bits
 /// 2 = schema 1 + u32 pkts_expected_big, u32 pkts_missing_big (frames > BIG_FRAME_PKTS fragments).

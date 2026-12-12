@@ -540,6 +540,15 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
                 log(format!("copied here: {} ({:?} files, {:?} bytes), clip {}", clip.label(), clip.files, clip.total, clip.id));
                 c.send(T_CLIPBOARD, &clip.encode());
             }
+            Copied::Image(png) => match shelf.offer_image(&png) {
+                Some(clip) => {
+                    log(format!("copied here: a picture ({} bytes), clip {}", png.len(), clip.id));
+                    c.send(T_CLIPBOARD, &clip.encode());
+                }
+                None => {
+                    c.send(T_CLIPBOARD, &crate::files::ClipFiles::empty().encode());
+                }
+            },
             Copied::ClearFiles => {
                 c.send(T_CLIPBOARD, &crate::files::ClipFiles::empty().encode());
             }
@@ -675,6 +684,29 @@ fn dispatch(s: &Arc<Session>, inj: &Injector, ty: u8, body: &[u8]) {
                         cb.offer_files(clip, link);
                     }
                 }
+            }
+            Some(f @ CLIP_IMAGE) if s.file_clip_bidir => {
+                let Some(clip) = crate::files::ClipFiles::decode_msg(&[&[f][..], r.rest()].concat()) else { return };
+                let Some(cb) = s.clipboard.lock().unwrap().clone() else { return };
+                let gen = cb.begin_image();
+                let weak = Arc::downgrade(s);
+                let _ = std::thread::Builder::new().name("host-clip-image".into()).spawn(move || {
+                    let png = weak
+                        .upgrade()
+                        .and_then(|s| s.wait_file_link(std::time::Duration::from_secs(5)))
+                        .ok_or_else(|| "no file connection".to_string())
+                        .and_then(|link| link.fetch_clip(clip.id).recv().unwrap_or_else(|_| Err("connection closed".into())))
+                        .and_then(|paths| {
+                            let p = paths.first().ok_or("nothing came")?;
+                            let b = std::fs::read(p).map_err(|e| e.to_string());
+                            let _ = std::fs::remove_file(p);
+                            b
+                        });
+                    match png {
+                        Ok(png) => cb.apply_image(gen, png),
+                        Err(e) => log(format!("picture copied on the viewer: {e}")),
+                    }
+                });
             }
             _ => {}
         },

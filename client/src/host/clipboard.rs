@@ -5,7 +5,7 @@
 //! or staged `CF_HDROP` for older viewers).
 
 use crate::files::ClipFiles;
-use crate::win::clipboard::{clear, get_text, has_files, sequence, set_files, set_text};
+use crate::win::clipboard::{clear, get_image, get_text, has_files, sequence, set_files, set_image, set_text};
 use crate::win::clipfiles::{is_our_seq, is_writing, ClipLink, OleClip};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -19,6 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_SET_TEXT: u32 = WM_APP + 1;
 const WM_SET_FILES: u32 = WM_APP + 2;
+const WM_SET_IMAGE: u32 = WM_APP + 3;
 const TIMER_CLIP_RETRY: usize = 1;
 /// Larger texts are not synced (a TCP message is capped at 1 MiB).
 const MAX_BYTES: usize = 900 * 1024;
@@ -30,6 +31,7 @@ pub struct Clipboard {
     write_gen: AtomicU64,
     pending: Mutex<Option<(u64, String)>>,
     pending_files: Mutex<Option<(u64, Vec<PathBuf>, Then)>>,
+    pending_image: Mutex<Option<(u64, Vec<u8>)>>,
     ole: OleClip,
 }
 
@@ -37,6 +39,8 @@ pub struct Clipboard {
 pub enum Copied {
     Text(String),
     Files(Vec<PathBuf>),
+    /// A picture (PNG), copied with no text.
+    Image(Vec<u8>),
     ClearFiles,
 }
 
@@ -68,6 +72,32 @@ impl Clipboard {
         if h != 0 {
             unsafe {
                 let _ = PostMessageW(HWND(h as *mut _), WM_SET_TEXT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    /// A picture is coming from the viewer (being fetched): what the clipboard got meanwhile is
+    /// dropped. Returns the write to pass to `apply_image`.
+    pub fn begin_image(&self) -> u64 {
+        let gen = self.write_gen.fetch_add(1, SeqCst) + 1;
+        *self.pending.lock().unwrap() = None;
+        *self.pending_files.lock().unwrap() = None;
+        *self.pending_image.lock().unwrap() = None;
+        self.ole.withdraw();
+        gen
+    }
+
+    /// The picture copied on the viewer (PNG), fetched: onto this PC's clipboard, unless something
+    /// else arrived since `begin_image`.
+    pub fn apply_image(&self, gen: u64, png: Vec<u8>) {
+        if gen != self.write_gen.load(SeqCst) {
+            return;
+        }
+        *self.pending_image.lock().unwrap() = Some((gen, png));
+        let h = self.hwnd.load(Relaxed);
+        if h != 0 {
+            unsafe {
+                let _ = PostMessageW(HWND(h as *mut _), WM_SET_IMAGE, WPARAM(0), LPARAM(0));
             }
         }
     }
@@ -125,6 +155,7 @@ pub fn start(files: bool, send: impl Fn(Copied) + Send + 'static) -> Arc<Clipboa
         write_gen: AtomicU64::new(0),
         pending: Mutex::new(None),
         pending_files: Mutex::new(None),
+        pending_image: Mutex::new(None),
         ole,
     });
     let s2 = shared.clone();
@@ -201,6 +232,15 @@ unsafe fn handle_clipboard_update(hwnd: HWND) {
         } else if let Some(t) = get_text(hwnd).filter(|t| !t.is_empty() && t.len() <= MAX_BYTES) {
             s.announced_files = false;
             (s.send)(Copied::Text(t));
+        } else if let Some(png) = s.files.then(|| get_image(hwnd, crate::files::MAX_CLIP_IMAGE as usize)).and_then(|r| {
+            r.unwrap_or_else(|e| {
+                super::log(format!("clipboard: the copied picture is not synced: {e}"));
+                None
+            })
+        }) {
+            // Announced like files: the viewer drops what it offered before.
+            s.announced_files = true;
+            (s.send)(Copied::Image(png));
         } else if s.announced_files {
             s.announced_files = false;
             (s.send)(Copied::ClearFiles);
@@ -244,6 +284,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if let Some(then) = job {
                 then();
             }
+            LRESULT(0)
+        }
+        WM_SET_IMAGE => {
+            STATE.with(|st| {
+                if let Some(s) = st.borrow_mut().as_mut() {
+                    let item = s.shared.pending_image.lock().unwrap().take();
+                    if let Some((gen, png)) = item {
+                        if gen == s.shared.write_gen.load(SeqCst) {
+                            match set_image(hwnd, &png) {
+                                Ok(seq) => {
+                                    s.own_seq = seq;
+                                    s.last_seen_seq = seq;
+                                    s.own_files = false;
+                                    s.announced_files = false;
+                                    super::log(format!("clipboard: picture copied on the viewer ({} bytes)", png.len()));
+                                }
+                                Err(e) => super::log(format!("clipboard: picture copied on the viewer: {e}")),
+                            }
+                        }
+                    }
+                }
+            });
             LRESULT(0)
         }
         WM_SET_TEXT => {

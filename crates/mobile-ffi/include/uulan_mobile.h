@@ -143,6 +143,7 @@ bool uulan_files_cancel_all(uint64_t viewer);
 char *uulan_files_transfer_status(uint64_t viewer);
 
 char *uulan_viewer_offer_files(uint64_t viewer, const char *paths_json);
+char *uulan_viewer_offer_image(uint64_t viewer, const uint8_t *png, size_t len);
 void uulan_viewer_clear_files(uint64_t viewer);
 bool uulan_viewer_file_connect(uint64_t viewer, const char *host, uint16_t port, uint32_t token, char **err);
 void uulan_viewer_file_close(uint64_t viewer);

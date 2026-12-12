@@ -86,6 +86,8 @@ public enum P {
     /// Clipboard message formats (the payload's first byte; a payload without one is text).
     public static let clipText: UInt8 = 0
     public static let clipFiles: UInt8 = 1
+    /// A copied picture: the clipFiles payload with one PNG, fetched and put on the pasteboard.
+    public static let clipImage: UInt8 = 2
 
     // UDP
     public static let video: UInt8 = 0x10

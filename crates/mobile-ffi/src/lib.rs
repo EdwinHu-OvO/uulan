@@ -859,7 +859,7 @@ pub unsafe extern "C" fn uulan_net_audio_pop(h: *const NetSession, out: *mut i16
 /// unknown), tops: [[name, is_folder]]}.
 pub fn clip_json(c: &ClipFiles) -> Value {
     let tops: Vec<Value> = c.tops.iter().map(|(n, d)| json!([n, d])).collect();
-    json!({ "id": c.id, "label": c.label(), "files": c.files, "total": c.total, "tops": tops })
+    json!({ "id": c.id, "label": c.label(), "files": c.files, "total": c.total, "tops": tops, "image": c.image })
 }
 
 pub fn clip_from_json(v: &Value) -> Option<ClipFiles> {
@@ -869,6 +869,7 @@ pub fn clip_from_json(v: &Value) -> Option<ClipFiles> {
         tops,
         files: v["files"].as_u64().map(|n| n as u32),
         total: v["total"].as_u64(),
+        image: v["image"].as_bool().unwrap_or(false),
     })
 }
 
@@ -994,6 +995,29 @@ pub unsafe extern "C" fn uulan_viewer_offer_files(viewer: u64, paths_json: *cons
         return std::ptr::null_mut();
     }
     match viewer_offer_files_impl(viewer, &str_arg(paths_json)) {
+        Some(s) => c_string(&s),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// A picture was copied on this device (`png`: PNG bytes): kept for the host and returned as the
+/// clip JSON to announce with uulan_net_clipboard_files (its "image" is true). None: too big.
+pub(crate) fn viewer_offer_image_impl(viewer: u64, png: &[u8]) -> Option<String> {
+    let shelf = viewer_shelf(viewer);
+    if let Some(link) = viewer_link(viewer) {
+        link.set_shelf(shelf.clone());
+    }
+    let clip = shelf.offer_image(png)?;
+    log(&format!("viewer {viewer}: copied here: a picture ({} bytes), clip {}", png.len(), clip.id));
+    Some(clip_json(&clip).to_string())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_viewer_offer_image(viewer: u64, png: *const u8, len: usize) -> *mut c_char {
+    if png.is_null() || len == 0 {
+        return std::ptr::null_mut();
+    }
+    match viewer_offer_image_impl(viewer, std::slice::from_raw_parts(png, len)) {
         Some(s) => c_string(&s),
         None => std::ptr::null_mut(),
     }

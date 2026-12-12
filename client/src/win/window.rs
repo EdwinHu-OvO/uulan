@@ -17,7 +17,7 @@ use super::renderer::fit;
 use super::{
     clipboard, post, shell, CbGuard, Shared, Stream, WM_APP_CONNECTED, WM_APP_EVENTS, WM_APP_FATAL,
     WM_APP_CLIP_NOTICE, WM_APP_FILES, WM_APP_FILE_EVENTS, WM_APP_NO_444, WM_APP_HOTKEY, WM_APP_MENU, WM_APP_PASTE, WM_APP_PING,
-    WM_APP_STREAM_SIZE,
+    WM_APP_CLIP_IMAGE, WM_APP_STREAM_SIZE,
 };
 use crate::files::{Dir, FileEvent, FileLink, PasteStart, Purpose};
 use std::path::PathBuf;
@@ -106,6 +106,8 @@ enum FileJob {
     Announce(crate::files::ClipFiles),
     /// Copied on the host: offered on this PC's clipboard.
     Offer(crate::files::ClipFiles),
+    /// A picture copied on the host (its clip, host_clip_gen): fetched and put on the clipboard.
+    Image(u32, u64),
     Pull,
     /// 从对方下载…: the window that browses the host's files.
     Browse,
@@ -200,6 +202,10 @@ struct Ui {
     /// Virtual file clipboard owner for files copied on the host.
     ole_clip: super::clipfiles::OleClip,
     clip_notices: Arc<Mutex<VecDeque<String>>>,
+    /// Counts what the host copied: a picture still being fetched is dropped when it changes.
+    host_clip_gen: Cell<u64>,
+    /// A picture copied on the host, fetched: (host_clip_gen, PNG).
+    host_image: Arc<Mutex<Option<(u64, Vec<u8>)>>>,
     bar_label: RefCell<String>,
     bar_size: Cell<(i32, i32)>,
     stats_short: RefCell<String>,
@@ -473,6 +479,8 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             no_444: Cell::new(false),
             ole_clip,
             clip_notices,
+            host_clip_gen: Cell::new(0),
+            host_image: Arc::new(Mutex::new(None)),
             bar_label: RefCell::new(String::new()),
             bar_size: Cell::new((0, 0)),
             stats_short: RefCell::new(String::new()),
@@ -938,7 +946,8 @@ impl Ui {
                     }
                 }
                 Event::Clipboard(text) => {
-                    self.file_jobs.borrow_mut().retain(|j| !matches!(j, FileJob::Offer(_)));
+                    self.host_clip_gen.set(self.host_clip_gen.get() + 1);
+                    self.file_jobs.borrow_mut().retain(|j| !matches!(j, FileJob::Offer(_) | FileJob::Image(..)));
                     self.ole_clip.invalidate();
                     if let Some(seq) = clipboard::set_text(self.hwnd, &text) {
                         self.clip_seq.set(seq);
@@ -1070,6 +1079,24 @@ impl Ui {
             FileJob::Offer(clip) => {
                 self.ole_clip.offer(clip, super::clipfiles::ClipLink::Ready(link.clone()));
             }
+            FileJob::Image(clip, gen) => {
+                let (link, slot, hwnd) = (link.clone(), self.host_image.clone(), self.hwnd.0 as isize);
+                let _ = std::thread::Builder::new().name("clip-image".into()).spawn(move || {
+                    let png = link.fetch_clip(clip).recv().unwrap_or_else(|_| Err("连接已断开".into())).and_then(|paths| {
+                        let p = paths.first().ok_or("没有收到")?;
+                        let b = std::fs::read(p).map_err(|e| e.to_string());
+                        let _ = std::fs::remove_file(p);
+                        b
+                    });
+                    match png {
+                        Ok(png) => {
+                            *slot.lock().unwrap() = Some((gen, png));
+                            post(hwnd, WM_APP_CLIP_IMAGE, 0);
+                        }
+                        Err(e) => super::log_crumb(&format!("picture copied on the host: {e}")),
+                    }
+                });
+            }
             FileJob::Pull => {
                 if let Some(i) = self.input() {
                     self.set_notice("正在接收对方复制的文件…");
@@ -1109,11 +1136,34 @@ impl Ui {
         if !on {
             return;
         }
-        self.file_jobs.borrow_mut().retain(|j| !matches!(j, FileJob::Offer(_)));
+        self.host_clip_gen.set(self.host_clip_gen.get() + 1);
+        self.file_jobs.borrow_mut().retain(|j| !matches!(j, FileJob::Offer(_) | FileJob::Image(..)));
         if clip.tops.is_empty() {
             self.ole_clip.withdraw();
+        } else if clip.image {
+            // A picture: fetched now and put on the clipboard as one, like a local copy.
+            self.ole_clip.withdraw();
+            self.file_job(FileJob::Image(clip.id, self.host_clip_gen.get()));
         } else {
             self.file_job(FileJob::Offer(clip));
+        }
+    }
+
+    /// WM_APP_CLIP_IMAGE: the picture copied on the host, fetched.
+    fn on_host_image(&self) {
+        let Some((gen, png)) = self.host_image.lock().unwrap().take() else { return };
+        if gen != self.host_clip_gen.get() || !self.req.borrow().settings.clipboard {
+            return;
+        }
+        self.ole_clip.invalidate();
+        match clipboard::set_image(self.hwnd, &png) {
+            Ok(seq) => {
+                self.clip_seq.set(seq);
+                self.announced_file_seq.set(None);
+                self.announced_files.set(false);
+                super::log_crumb(&format!("picture copied on the host: on the clipboard ({} bytes)", png.len()));
+            }
+            Err(e) => super::log_crumb(&format!("picture copied on the host: {e}")),
         }
     }
 
@@ -1285,6 +1335,22 @@ impl Ui {
                 self.announced_files.set(false);
                 input.clipboard(&text);
                 return;
+            }
+        }
+        if bidir && clipboard::has_image() {
+            match clipboard::get_image(self.hwnd, crate::files::MAX_CLIP_IMAGE as usize) {
+                Ok(Some(png)) => {
+                    if let Some(clip) = self.local_shelf.offer_image(&png) {
+                        super::log_crumb(&format!("local clip picture: {} bytes, clip {}, seq={seq}", png.len(), clip.id));
+                        self.announced_file_seq.set(None);
+                        self.announced_files.set(true);
+                        self.latest_local_clip_id.set(clip.id);
+                        self.file_job(FileJob::Announce(clip));
+                        return;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => super::log_crumb(&format!("local clip picture not synced: {e}")),
             }
         }
         if bidir && self.announced_files.replace(false) {
@@ -2393,6 +2459,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     ui.refresh_cursor();
                 }
             }
+            LRESULT(0)
+        }
+        WM_APP_CLIP_IMAGE => {
+            ui.on_host_image();
             LRESULT(0)
         }
         WM_APP_CLIP_NOTICE => {

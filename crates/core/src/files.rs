@@ -155,6 +155,19 @@ impl FileEvent {
         })
     }
 
+    /// About a picture copied to the clipboard (Shelf::offer_image), not files.
+    pub fn is_clip_image(&self) -> bool {
+        let label = match self {
+            FileEvent::Preparing { label, .. }
+            | FileEvent::Progress { label, .. }
+            | FileEvent::Done { label, .. }
+            | FileEvent::Failed { label, .. }
+            | FileEvent::Cancelled { label, .. } => label,
+            _ => return false,
+        };
+        label.strip_prefix('「').and_then(|l| l.strip_suffix('」')) == Some(CLIP_IMAGE_NAME)
+    }
+
     /// A batch under way (shown in the transfer bar rather than as a toast).
     pub fn is_progress(&self) -> bool {
         matches!(self, FileEvent::Preparing { .. } | FileEvent::Progress { .. })
@@ -634,6 +647,12 @@ impl FileLink {
     }
 
     fn start(s: TcpStream, dest: DestFn, ev: EventFn) -> io::Result<FileLink> {
+        // A copied picture moves like a file, but as part of copy-paste: nothing to show for it.
+        let ev: EventFn = Arc::new(move |e: FileEvent| {
+            if !e.is_clip_image() {
+                ev(e)
+            }
+        });
         // Both ends send (files go both ways), so both cap what is on its way.
         let _ = socket2::SockRef::from(&s).set_send_buffer_size(FILE_SNDBUF);
         let (rd, sock) = (s.try_clone()?, s.try_clone()?);
@@ -2123,6 +2142,13 @@ impl Default for Shelf {
     }
 }
 
+/// Pictures kept as files (offer_image) go with the shelf (the session ended).
+impl Drop for Shelf {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 impl Shelf {
     /// `paths` were copied: keeps them and returns what to announce to the peer (counting the
     /// files takes at most COUNT_BUDGET; top-level items are always complete).
@@ -2146,12 +2172,37 @@ impl Shelf {
         while clips.len() > SHELF_KEEP {
             clips.pop_front();
         }
-        ClipFiles { id, tops, files: complete.then_some(files), total: complete.then_some(total) }
+        ClipFiles { id, tops, files: complete.then_some(files), total: complete.then_some(total), image: false }
+    }
+
+    /// A picture was copied (`png`: its PNG encoding): kept as a file for the peer to fetch, and
+    /// announced as one (Clipboard format 2). None when it is too big to sync (MAX_CLIP_IMAGE)
+    /// or can't be written.
+    pub fn offer_image(&self, png: &[u8]) -> Option<ClipFiles> {
+        if png.is_empty() || png.len() as u64 > MAX_CLIP_IMAGE {
+            return None;
+        }
+        let id = self.next.fetch_add(1, Relaxed).wrapping_add(1).max(1);
+        let dir = std::env::temp_dir().join(format!("uulan-clip-{}", std::process::id())).join(id.to_string());
+        fs::create_dir_all(&dir).ok()?;
+        let path = dir.join(CLIP_IMAGE_NAME);
+        fs::write(&path, png).ok()?;
+        let entries = collect(std::slice::from_ref(&path), &|| false);
+        let mut clips = self.clips.lock().unwrap();
+        clips.push_back(Clip { id, paths: vec![path], listing: Some(Arc::new(entries)) });
+        while clips.len() > SHELF_KEEP {
+            if let Some(old) = clips.pop_front() {
+                drop_image(&old);
+            }
+        }
+        Some(ClipFiles { id, tops: vec![(CLIP_IMAGE_NAME.into(), false)], files: Some(1), total: Some(png.len() as u64), image: true })
     }
 
     /// Drops all remembered clips (e.g. when clipboard is cleared or session ends).
     pub fn clear(&self) {
-        self.clips.lock().unwrap().clear();
+        for c in self.clips.lock().unwrap().drain(..) {
+            drop_image(&c);
+        }
     }
 
     fn paths(&self, id: u32) -> Option<Vec<PathBuf>> {
@@ -2175,6 +2226,26 @@ impl Shelf {
     }
 }
 
+/// Pictures copied here are kept as files of ours (offer_image): gone with their clip.
+fn drop_image(c: &Clip) {
+    for p in &c.paths {
+        let ours = p.file_name().is_some_and(|n| n == CLIP_IMAGE_NAME)
+            && p.ancestors().nth(2).and_then(|d| d.file_name()).is_some_and(|n| n.to_string_lossy().starts_with("uulan-clip-"));
+        if ours {
+            let _ = fs::remove_file(p);
+            if let Some(d) = p.parent() {
+                let _ = fs::remove_dir(d);
+            }
+        }
+    }
+}
+
+/// The name a copied picture goes by as a file (its transfer shows nothing: FileEvent::is_clip_image).
+pub const CLIP_IMAGE_NAME: &str = "uulan-clipboard-image.png";
+
+/// Pictures bigger than this (as PNG) are not synced through the clipboard.
+pub const MAX_CLIP_IMAGE: u64 = 64 << 20;
+
 /// Files on the host's clipboard, as announced to the viewer (Clipboard format 1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipFiles {
@@ -2184,19 +2255,21 @@ pub struct ClipFiles {
     /// Files in all (None: too many to count quickly).
     pub files: Option<u32>,
     pub total: Option<u64>,
+    /// A copied picture (Clipboard format 2: one PNG file), not files.
+    pub image: bool,
 }
 
 impl ClipFiles {
     /// Empty announcement (withdraws any remote virtual file offer on the peer).
     pub fn empty() -> ClipFiles {
-        ClipFiles { id: 0, tops: Vec::new(), files: None, total: None }
+        ClipFiles { id: 0, tops: Vec::new(), files: None, total: None, image: false }
     }
 
-    /// The Clipboard (0x0A) payload: u8 format (1), u32 id, u32 files, u64 total (u32::MAX /
-    /// u64::MAX: unknown), u16 n, n x (u8 is_folder, str16 name).
+    /// The Clipboard (0x0A) payload: u8 format (1, or 2 for a picture), u32 id, u32 files, u64
+    /// total (u32::MAX / u64::MAX: unknown), u16 n, n x (u8 is_folder, str16 name).
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::with_capacity(32);
-        w.u8(CLIP_FILES).u32(self.id).u32(self.files.unwrap_or(u32::MAX)).u64(self.total.unwrap_or(u64::MAX));
+        w.u8(if self.image { CLIP_IMAGE } else { CLIP_FILES }).u32(self.id).u32(self.files.unwrap_or(u32::MAX)).u64(self.total.unwrap_or(u64::MAX));
         let mut n = 0u16;
         let mut names = Writer::default();
         for (name, dir) in &self.tops {
@@ -2219,7 +2292,25 @@ impl ClipFiles {
             let dir = r.u8()? != 0;
             tops.push((r.str16()?, dir));
         }
-        Some(ClipFiles { id, tops, files: (files != u32::MAX).then_some(files), total: (total != u64::MAX).then_some(total) })
+        Some(ClipFiles {
+            id,
+            tops,
+            files: (files != u32::MAX).then_some(files),
+            total: (total != u64::MAX).then_some(total),
+            image: false,
+        })
+    }
+
+    /// From a Clipboard payload: format 1 (files) or 2 (a picture), then the rest.
+    pub fn decode_msg(b: &[u8]) -> Option<ClipFiles> {
+        let (&format, rest) = b.split_first()?;
+        let mut c = match format {
+            CLIP_FILES | CLIP_IMAGE => ClipFiles::decode(rest)?,
+            _ => return None,
+        };
+        c.image = format == CLIP_IMAGE;
+        // A picture is exactly one file.
+        (!c.image || (c.tops.len() == 1 && !c.tops[0].1)).then_some(c)
     }
 
     /// "「a.txt」", "「照片」", "「a.txt」等 3 项"
@@ -3089,6 +3180,33 @@ mod tests {
         let (viewer2, _v, _h, _hh) = pair(to(&src), to(&viewer_dir));
         let r = viewer2.fetch_clip(clip.id).recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(r.unwrap_err(), "对方电脑不支持复制粘贴文件");
+        for d in [src, viewer_dir] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn clip_image_fetch_is_quiet() {
+        let (src, viewer_dir) = (tmpdir("src"), tmpdir("viewer"));
+        let (viewer, vrx, host, hrx) = pair(to(&src), to(&viewer_dir));
+        let shelf = Arc::new(Shelf::default());
+        host.set_shelf(shelf.clone());
+        let png: Vec<u8> = (0..300_000u32).map(|i| (i * 7) as u8).collect();
+        let clip = shelf.offer_image(&png).unwrap();
+        assert!(clip.image && clip.tops == [(CLIP_IMAGE_NAME.to_string(), false)]);
+        let kept = shelf.clips.lock().unwrap()[0].paths[0].clone();
+        assert!(kept.exists());
+        let items = viewer.fetch_clip(clip.id).recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        assert_eq!(fs::read(&items[0]).unwrap(), png);
+        // Neither side shows anything for it.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(vrx.try_recv().is_err(), "viewer events for a copied picture");
+        assert!(hrx.try_recv().is_err(), "host events for a copied picture");
+        // Too big: not offered.
+        assert!(shelf.offer_image(&vec![0; MAX_CLIP_IMAGE as usize + 1]).is_none());
+        // The kept PNG goes with its clip.
+        shelf.clear();
+        assert!(!kept.exists() && !kept.parent().unwrap().exists());
         for d in [src, viewer_dir] {
             let _ = fs::remove_dir_all(d);
         }

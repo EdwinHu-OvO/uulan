@@ -250,6 +250,8 @@ public struct UulanViewerFFI {
 
     public var clipDecode: (_ bytes: [UInt8]) -> String?
     public var offerViewerFiles: (_ viewerId: UInt64, _ pathsJson: String) -> String?
+    /// A picture copied here (PNG bytes) -> the clip JSON to announce ("image": true), nil when too big.
+    public var offerViewerImage: (_ viewerId: UInt64, _ png: [UInt8]) -> String? = { _, _ in nil }
     public var clearViewerFiles: (_ viewerId: UInt64) -> Void
     public var connectViewerFileLink: (_ viewerId: UInt64, _ host: String, _ port: UInt16, _ token: UInt32) -> Result<Void, ViewerError>
     public var closeViewerFileLink: (_ viewerId: UInt64) -> Void
@@ -415,7 +417,11 @@ public struct UulanViewerFFI {
 
     public static var shared: UulanViewerFFI = {
         #if os(macOS)
-        return macOSDefault
+        var f = macOSDefault
+        f.offerViewerImage = { viewerId, png in
+            png.withUnsafeBufferPointer { takeCString(uulan_viewer_offer_image(viewerId, $0.baseAddress, $0.count)) }
+        }
+        return f
         #else
         return unconfigured
         #endif
@@ -714,6 +720,10 @@ public final class ViewerSession {
               let json = String(data: data, encoding: .utf8)
         else { return nil }
         return ffi.offerViewerFiles(viewerId, json)
+    }
+
+    public static func offerViewerImage(viewerId: UInt64, png: Data, ffi: UulanViewerFFI = UulanViewerFFI.shared) -> String? {
+        png.isEmpty ? nil : ffi.offerViewerImage(viewerId, [UInt8](png))
     }
 
     public static func clearViewerFiles(viewerId: UInt64, ffi: UulanViewerFFI = UulanViewerFFI.shared) {
