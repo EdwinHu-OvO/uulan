@@ -292,6 +292,7 @@ final class Session {
     // stream shrinks to the client's window (`viewport`) and, on a congested link, by
     // `congestScales[congestLevel]` — always keeping the display's aspect ratio.
     private var nativeW = 0, nativeH = 0, baseW = 0, baseH = 0, curW = 0, curH = 0
+    private var displayWidthPts = 0
     private var viewportW = 0, viewportH = 0
     private static let congestScales: [Double] = [1.0, 0.75, 0.5]
     private var congestLevel = 0
@@ -550,6 +551,7 @@ final class Session {
         self.sessionWidth = w
         self.sessionHeight = h
         self.nativeW = pw; self.nativeH = ph
+        self.displayWidthPts = display.width
         self.baseW = w; self.baseH = h
         self.curW = w; self.curH = h
         self.sessionHevc = hevc
@@ -1160,11 +1162,15 @@ final class Session {
         stateLock.lock()
         if stopped { stateLock.unlock(); enc.invalidate(); return }
         encoder = enc
+        let cm = cursor
         stateLock.unlock()
         // Tell the client before the first frame of the new size can arrive.
         var wr = Writer(capacity: 8)
         wr.u16(UInt16(w)); wr.u16(UInt16(h)); wr.u32(firstId)
         send(P.streamSize, wr.bytes)
+        if displayWidthPts > 0 {
+            cm?.updateScale(Double(w) / Double(displayWidthPts))
+        }
         // Default for 4:2:0: capture keeps the base size and the sink area-averages it (crisp, ~+4 ms).
         // For 4:4:4, 32BGRA fallback, --fast-scale, or if Metal Downscaler is unavailable: let WindowServer scale during capture.
         if Downscaler.fastScale || sessionChroma444 || !hasDownscaler || cap.pixelFormat != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
