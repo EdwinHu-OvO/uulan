@@ -8,7 +8,7 @@ final class CursorMonitor {
     private var timer: Timer?
     private var lastId: UInt32 = 0
     private var sent: Set<UInt32> = []
-    private let scale: Double
+    private var scale: Double
     private let send: (_ type: UInt8, _ payload: [UInt8]) -> Void
     private let lock = NSLock()
     private var stopped = false
@@ -23,6 +23,13 @@ final class CursorMonitor {
         lock.lock()
         defer { lock.unlock() }
         return stopped
+    }
+
+    /// The stream changed size: the pointer is drawn again for it with the next poll.
+    func setScale(_ s: Double) {
+        lock.lock()
+        scale = s
+        lock.unlock()
     }
 
     func start() {
@@ -53,6 +60,9 @@ final class CursorMonitor {
         guard size.width > 0, size.height > 0,
               let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
 
+        lock.lock()
+        let scale = self.scale
+        lock.unlock()
         let w = max(8, min(128, Int((size.width * scale).rounded())))
         let h = max(8, min(128, Int((size.height * scale).rounded())))
         var pixels = [UInt8](repeating: 0, count: w * h * 4)

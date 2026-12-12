@@ -293,6 +293,8 @@ final class Session {
     // stream shrinks to the client's window (`viewport`) and, on a congested link, by
     // `congestScales[congestLevel]` — always keeping the display's aspect ratio.
     private var nativeW = 0, nativeH = 0, baseW = 0, baseH = 0, curW = 0, curH = 0
+    /// The display's width in points: the pointer is drawn at stream pixels per point.
+    private var pointsW = 0
     private var viewportW = 0, viewportH = 0
     private static let congestScales: [Double] = [1.0, 0.75, 0.5]
     private var congestLevel = 0
@@ -551,6 +553,7 @@ final class Session {
         self.sessionWidth = w
         self.sessionHeight = h
         self.nativeW = pw; self.nativeH = ph
+        self.pointsW = display.width
         self.baseW = w; self.baseH = h
         self.curW = w; self.curH = h
         self.sessionHevc = hevc
@@ -721,6 +724,18 @@ final class Session {
         cm?.start()
         cb?.start()
         timer.resume()
+        // The viewer's window size may have changed the stream while this was being set up.
+        metricsQueue.async { [weak self] in self?.updateCursorScale() }
+    }
+
+    /// The pointer pictures follow the stream's size (metricsQueue). They kept the first one: after
+    /// the stream shrank to the viewer's window, the viewer drew the pointer that much too big.
+    private func updateCursorScale() {
+        guard pointsW > 0, curW > 0 else { return }
+        stateLock.lock()
+        let cm = cursor
+        stateLock.unlock()
+        cm?.setScale(Double(curW) / Double(pointsW))
     }
 
     private func triggerKeyframe() {
@@ -1172,6 +1187,7 @@ final class Session {
         var wr = Writer(capacity: 8)
         wr.u16(UInt16(w)); wr.u16(UInt16(h)); wr.u32(firstId)
         send(P.streamSize, wr.bytes)
+        updateCursorScale()
         // Default for 4:2:0: capture keeps the base size and the sink area-averages it (crisp, ~+4 ms).
         // For 4:4:4, 32BGRA fallback, --fast-scale, or if Metal Downscaler is unavailable: let WindowServer scale during capture.
         if Downscaler.fastScale || sessionChroma444 || !hasDownscaler || cap.pixelFormat != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
