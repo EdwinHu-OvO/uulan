@@ -293,6 +293,8 @@ final class Session {
     // `congestScales[congestLevel]` — always keeping the display's aspect ratio.
     private var nativeW = 0, nativeH = 0, baseW = 0, baseH = 0, curW = 0, curH = 0
     private var displayWidthPts = 0
+    /// Stream pixels per display point at the stream's current size: how big the pointer is drawn.
+    private var cursorScale: Double { Double(curW) / Double(max(1, displayWidthPts)) }
     private var viewportW = 0, viewportH = 0
     private static let congestScales: [Double] = [1.0, 0.75, 0.5]
     private var congestLevel = 0
@@ -437,7 +439,7 @@ final class Session {
         }
 
         let want444 = (flags & P.flagChroma444) != 0
-        let result: (width: Int, height: Int, activeFps: Int, activeKbps: Int, chroma444: Bool, revision: UInt32, cursorScale: Double)
+        let result: (width: Int, height: Int, activeFps: Int, activeKbps: Int, chroma444: Bool, revision: UInt32)
         do {
             result = try startPipeline(
                 display: chosen, reqW: Int(reqW), reqH: Int(reqH),
@@ -482,7 +484,7 @@ final class Session {
         }
         // Start TCP-producing background monitors only after HelloAck is on the wire,
         // so CursorShape (0x07) / Clipboard / StreamTargets can never overtake HelloAck.
-        startSessionServices(cursorScale: result.cursorScale, flags: granted)
+        startSessionServices(flags: granted)
 
         log("session started for \(peerStr): \(chosen.name) \(result.width)x\(result.height)@\(result.activeFps)fps " +
             "(cap \(negotiatedFps)) \(result.activeKbps)kbps (cap \(negotiatedKbps)) " +
@@ -516,7 +518,7 @@ final class Session {
         display info: DisplayInfo, reqW: Int, reqH: Int,
         reqFps: Int, negotiatedFps: Int, negotiatedKbps: Int,
         hevc: Bool, chroma444: Bool, flags: UInt8, telemetryEnabled: Bool
-    ) throws -> (width: Int, height: Int, activeFps: Int, activeKbps: Int, chroma444: Bool, revision: UInt32, cursorScale: Double) {
+    ) throws -> (width: Int, height: Int, activeFps: Int, activeKbps: Int, chroma444: Bool, revision: UInt32) {
         // Right after a wake ScreenCaptureKit can take a moment to list the display again.
         var displays = try ScreenCapture.shareableDisplays()
         for _ in 0..<15 where !displays.contains(where: { $0.displayID == info.id }) {
@@ -631,11 +633,10 @@ final class Session {
             throw HostError.capture("session stopped during startup")
         }
 
-        let cursorScale = Double(w) / Double(display.width)
-        return (w, h, activeFps, activeKbps, actual444, ctrl.revision, cursorScale)
+        return (w, h, activeFps, activeKbps, actual444, ctrl.revision)
     }
 
-    private func startSessionServices(cursorScale: Double, flags: UInt8) {
+    private func startSessionServices(flags: UInt8) {
         let cursorInVideo = flags & P.flagCursorInVideo != 0
         let cm: CursorMonitor? = cursorInVideo ? nil : CursorMonitor(scale: cursorScale) { [weak self] t, p in
             self?.send(t, p)
@@ -1168,9 +1169,7 @@ final class Session {
         var wr = Writer(capacity: 8)
         wr.u16(UInt16(w)); wr.u16(UInt16(h)); wr.u32(firstId)
         send(P.streamSize, wr.bytes)
-        if displayWidthPts > 0 {
-            cm?.updateScale(Double(w) / Double(displayWidthPts))
-        }
+        cm?.updateScale(cursorScale)
         // Default for 4:2:0: capture keeps the base size and the sink area-averages it (crisp, ~+4 ms).
         // For 4:4:4, 32BGRA fallback, --fast-scale, or if Metal Downscaler is unavailable: let WindowServer scale during capture.
         if Downscaler.fastScale || sessionChroma444 || !hasDownscaler || cap.pixelFormat != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
