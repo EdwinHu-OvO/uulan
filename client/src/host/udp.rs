@@ -82,10 +82,24 @@ pub struct Udp {
 /// the viewer's Wi-Fi radio during a stall arrive together): don't send it again.
 const RTX_DEDUPE_US: u64 = 5_000;
 
+/// SO_EXCLUSIVEADDRUSE: nobody else gets this port while we have it, not even with SO_REUSEADDR
+/// (which uulan up to 0.5.0 sets).
+fn exclusive(s: &socket2::Socket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{setsockopt, SOCKET, SOL_SOCKET, SO_EXCLUSIVEADDRUSE};
+    let on = 1i32.to_ne_bytes();
+    if unsafe { setsockopt(SOCKET(s.as_raw_socket() as usize), SOL_SOCKET, SO_EXCLUSIVEADDRUSE, Some(&on)) } != 0 {
+        super::log(format!("udp: SO_EXCLUSIVEADDRUSE: {}", std::io::Error::last_os_error()));
+    }
+}
+
 impl Udp {
     pub fn bind(port: u16) -> Result<Arc<Udp>> {
         let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
-        let _ = s.set_reuse_address(true);
+        // No SO_REUSEADDR: on Windows it lets two sockets hold the same UDP port, and all packets
+        // then go to one of them (the older). A second host must fail here, not stream into
+        // nothing: the viewer's UdpHello never reached it and its picture stayed black.
+        exclusive(&s);
         let _ = s.set_send_buffer_size(4 << 20);
         let _ = s.set_recv_buffer_size(1 << 20);
         let _ = s.set_tos(0xB8);

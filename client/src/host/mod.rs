@@ -374,10 +374,13 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
     privacy::show_pointer();
     // Staged by a session that did not end cleanly.
     crate::files::clean_stage(&user_stage());
-    let udp = udp::Udp::bind(opts.port + 1)?;
-    udp.start();
+    // Both ports before any thread starts: the system host tries again every 2 s while the app
+    // still has the port, and a UDP socket left behind by a failed try (its receive thread kept it
+    // open) took every viewer's packets from then on: connected, but black and 0 Mbit/s.
     let listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], opts.port)))
         .with_context(|| format!("TCP 端口 {} 已被占用：另一个 uulan（或别的程序）正在用它，退出它后再打开「允许被控」", opts.port))?;
+    let udp = udp::Udp::bind(opts.port + 1)?;
+    udp.start();
     let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into());
     let enabled = Arc::new(AtomicBool::new(true));
     let server = Arc::new(Server {
