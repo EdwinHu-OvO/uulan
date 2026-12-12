@@ -83,6 +83,8 @@ pub struct MainView {
     privacy_img: Option<Option<Arc<Image>>>,
     privacy_img_error: Option<String>,
     privacy_img_note: Option<String>,
+    /// Why the folder just picked for received files can't be used.
+    save_dir_error: Option<String>,
     /// Last synced values for SelectState controls so async probe / in-session changes stay in sync.
     seen_hevc: Option<bool>,
     seen_resolution: Resolution,
@@ -236,6 +238,7 @@ impl MainView {
             privacy_img: None,
             privacy_img_error: None,
             privacy_img_note: None,
+            save_dir_error: None,
             seen_hevc: hevc,
             seen_resolution: settings.resolution,
             seen_codec: settings.codec,
@@ -952,6 +955,79 @@ impl MainView {
         .into_any_element()
     }
 
+    fn pick_save_dir(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("放在这里".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else { return };
+            let Some(dir) = paths.into_iter().next() else { return };
+            // May wait for a sleeping drive or for the person (macOS asks about some folders).
+            let (d, r) = cx
+                .background_executor()
+                .spawn(async move {
+                    let r = uulan_core::files::check_save_dir(&dir);
+                    (dir, r)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match (r, d.to_str()) {
+                (Ok(()), Some(path)) => this.set_save_dir(path.to_string(), cx),
+                (Ok(()), None) => {
+                    this.save_dir_error = Some("这个文件夹的名字里有不能识别的字符，请换一个".into());
+                    cx.notify();
+                }
+                (Err(e), _) => {
+                    this.save_dir_error = Some(format!("不能往 {} 里放文件：{e}", d.display()));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Empty: Downloads.
+    fn set_save_dir(&mut self, dir: String, cx: &mut Context<Self>) {
+        self.save_dir_error = None;
+        self.state.update(cx, |s, cx| {
+            s.cfg.save_dir = dir;
+            s.save();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn save_dir_row(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let dir = self.state.read(cx).cfg.save_dir.clone();
+        let chosen = !dir.is_empty();
+        let desc = match &self.save_dir_error {
+            Some(e) => e.clone(),
+            None if chosen => format!("{dir}（这个文件夹用不了时，比如移动硬盘没插，改放「下载」）"),
+            None => "「下载」文件夹".into(),
+        };
+        let buttons = h_flex()
+            .gap_1()
+            .child(
+                Button::new("save-dir-pick")
+                    .outline()
+                    .small()
+                    .label("更改…")
+                    .on_click(cx.listener(|this, _, _, cx| this.pick_save_dir(cx))),
+            )
+            .when(chosen, |d| {
+                d.child(
+                    Button::new("save-dir-clear")
+                        .ghost()
+                        .small()
+                        .label("恢复默认")
+                        .on_click(cx.listener(|this, _, _, cx| this.set_save_dir(String::new(), cx))),
+                )
+            });
+        setting_row("保存位置", Some(desc.into()), buttons, true, theme).into_any_element()
+    }
+
     /// 隐私屏 on the 本机 page: the key that takes it away at this computer.
     fn privacy_block(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
@@ -1298,6 +1374,7 @@ impl MainView {
             "全屏时屏幕顶部的小按钮，点一下打开菜单（Ctrl+Alt+Shift+T）"
         };
         let privacy_img = self.privacy_image_row(false, &theme, cx);
+        let save_dir = self.save_dir_row(&theme, cx);
         let autostart = autostart_on.map(|on| {
             let tip = match &autostart_error {
                 Some(e) => e.clone(),
@@ -1386,6 +1463,12 @@ impl MainView {
                         .child(toggle("toolbar", "全屏时显示悬浮按钮", toolbar_tip, st.show_toolbar, |c, v| c.settings.show_toolbar = v, false, cx))
                         .child(privacy_img),
                 ),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(section_with_hint("收到的文件", "对方发来的和从对方下载的，控制和被控时都放在这里", &theme))
+                    .child(group(&theme).child(save_dir)),
             )
             .child(
                 v_flex().gap_2().child(section("程序", &theme)).child(

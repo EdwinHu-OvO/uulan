@@ -1024,7 +1024,7 @@ impl Ui {
                 post(hwnd, WM_APP_FILE_EVENTS, 0);
             });
             let dest: crate::files::DestFn = Arc::new(|p| match p {
-                crate::files::Purpose::Save => shell::downloads(None),
+                crate::files::Purpose::Save => shell::save_dir(),
                 p => crate::files::default_dest(p),
             });
             let r = FileLink::connect(addr, token, dest, ev).map_err(|e| format!("{e:#}"));

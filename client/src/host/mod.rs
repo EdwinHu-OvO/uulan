@@ -178,14 +178,33 @@ impl Server {
     }
 }
 
-/// Where files from the viewer go: the Downloads folder of the user at this PC (the system
-/// host: of the signed-in user; at the sign-in screen, the public Downloads).
-pub(crate) fn user_downloads() -> std::path::PathBuf {
+/// Where files from the viewer go: the folder chosen in the settings, else the Downloads folder
+/// of the user at this PC (the system host: of the signed-in user; at the sign-in screen, the
+/// public Downloads).
+pub(crate) fn user_save_dir() -> std::path::PathBuf {
     if !system_mode() {
-        return crate::win::shell::downloads(None);
+        return crate::win::shell::save_dir();
     }
     match service::user_token() {
-        Some(t) => crate::win::shell::downloads(Some(t.0)),
+        Some(t) => service::user_config()
+            // The system host may write anywhere, the user whose setting this is may not: only a
+            // folder they can write to themselves. Then once more as this process (their network
+            // drives aren't there for it).
+            .filter(|c| !c.save_dir.trim().is_empty())
+            .and_then(|c| {
+                let dir = {
+                    let user = t.impersonate().ok()?;
+                    let dir = crate::files::chosen_dir(&c);
+                    drop(user);
+                    dir
+                };
+                let dir = dir.filter(|d| crate::files::check_save_dir(d).is_ok());
+                if dir.is_none() {
+                    log(format!("received files go to Downloads: can't use {}", c.save_dir));
+                }
+                dir
+            })
+            .unwrap_or_else(|| crate::win::shell::downloads(Some(t.0))),
         None => std::env::var_os("PUBLIC").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Users\\Public".into()).join("Downloads"),
     }
 }

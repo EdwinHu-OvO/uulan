@@ -69,7 +69,7 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 | 0x4F FILE_FETCH | C→H | u32 req, u16 n, n × str16 完整路径（FILE_DIR_LIST 里的）：把这些文件/文件夹作为一批（用途 0 + req）发到控制端的下载文件夹；做不到回 FILE_REQ_FAILED |
 
 - 两个方向各自独立，可以同时传；同一方向一次一批，后来的批次在发送方排队。
-- 接收方把每个顶层项目放进「下载」文件夹，重名时改成 `名字 (1).扩展名`；文件先写成 `名字.uulanpart`，FILE_END 后改名。
+- 接收方把每个顶层项目放进「下载」文件夹（设置里选了「收到的文件 › 保存位置」就放那里；用不了时退回「下载」。Windows 系统服务先以登录用户的身份试写，那个用户写不了的文件夹不用），重名时改成 `名字 (1).扩展名`；文件先写成 `名字.uulanpart`，FILE_END 后改名。
 - 接收方核对大小：一个文件收到的字节数必须等于 FILE_BEGIN 里的大小，否则这一批出错（FILE_CANCEL reason 0）。发送方只发 FILE_BEGIN 里说的那么多字节：发送途中变大的文件截到那里，变小的让这一批出错。
 - 接收方在 FILE_BATCH 时检查剩余空间，放不下就立刻 FILE_CANCEL（reason 0，原因如「磁盘空间不足：需要 3.2 GB，只剩 1.1 GB」）。
 - 取消：发送方的人取消时，发送方停在下一个数据块之前，发 FILE_BATCH_END status 2，排在后面的批次也不再发；接收方的人取消时发 FILE_CANCEL reason 1，此后收到的这一批数据都丢掉，直到 FILE_BATCH_END。

@@ -30,6 +30,11 @@ pub fn downloads(token: Option<HANDLE>) -> PathBuf {
     }
 }
 
+/// Where files this user receives go: the folder chosen in the settings, else Downloads.
+pub fn save_dir() -> PathBuf {
+    uulan_core::files::chosen_dir(&uulan_core::config::Config::load()).unwrap_or_else(|| downloads(None))
+}
+
 /// This user's Desktop (where 导出日志 puts the zip; it may be redirected, e.g. to OneDrive).
 pub fn desktop() -> PathBuf {
     use windows::Win32::UI::Shell::FOLDERID_Desktop;

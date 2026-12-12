@@ -787,12 +787,15 @@ fn cache_path() -> PathBuf {
     data_dir().join("host.json")
 }
 
+/// The console user's config.json.
+pub(crate) fn user_config() -> Option<Config> {
+    let b = std::fs::read(user_data_dir()?.join("config.json")).ok()?;
+    serde_json::from_slice(&b).ok()
+}
+
 /// The console user's host settings; the cached ones at the sign-in screen.
 fn host_config(cached: &mut Option<HostConfig>) -> HostConfig {
-    let user = user_data_dir()
-        .and_then(|d| std::fs::read(d.join("config.json")).ok())
-        .and_then(|b| serde_json::from_slice::<Config>(&b).ok())
-        .map(|c| c.host);
+    let user = user_config().map(|c| c.host);
     match user {
         Some(h) => {
             let changed = cached.as_ref().is_none_or(|c| c.port != h.port || c.password != h.password || c.enabled != h.enabled);

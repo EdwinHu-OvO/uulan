@@ -604,7 +604,7 @@ fn files_connect(server: &Server, stream: TcpStream, ip: Ipv4Addr, body: &[u8]) 
         }
     });
     let dest: crate::files::DestFn = Arc::new(|p| match p {
-        Purpose::Save => super::user_downloads(),
+        Purpose::Save => super::user_save_dir(),
         _ => super::user_stage(),
     });
     match FileLink::accept(stream, dest, ev) {

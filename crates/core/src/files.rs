@@ -138,8 +138,8 @@ impl FileEvent {
                     let folder = items
                         .first()
                         .and_then(|p| p.parent())
-                        .and_then(|p| p.file_name())
-                        .map(|n| n.to_string_lossy().into_owned())
+                        // A drive itself has no name: D:\
+                        .map(|p| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned()))
                         .unwrap_or_default();
                     format!("已接收{label}（{}），在「{folder}」文件夹", size(*total))
                 }
@@ -322,10 +322,36 @@ pub fn default_downloads() -> PathBuf {
     home.unwrap_or_else(std::env::temp_dir).join("Downloads")
 }
 
-/// Downloads for saved batches, this process's temp folder ("uulan-files") for staged ones.
+/// The folder chosen in the settings for received files, if one is and files can be put there
+/// now (it may be on a drive that isn't plugged in: then they go to Downloads as before).
+pub fn chosen_dir(cfg: &crate::config::Config) -> Option<PathBuf> {
+    let dir = PathBuf::from(&cfg.save_dir);
+    if cfg.save_dir.is_empty() || !dir.is_absolute() {
+        return None;
+    }
+    match check_save_dir(&dir) {
+        Ok(()) => Some(dir),
+        Err(e) => {
+            eprintln!("files: can't save to {}: {e}", dir.display());
+            None
+        }
+    }
+}
+
+/// Whether files can be put into `dir` (made if it is gone): tries with an empty one.
+pub fn check_save_dir(dir: &Path) -> std::io::Result<()> {
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    fs::create_dir_all(dir)?;
+    let probe = dir.join(format!(".uulan-{}-{}.tmp", std::process::id(), SEQ.fetch_add(1, Relaxed)));
+    fs::OpenOptions::new().write(true).create_new(true).open(&probe)?;
+    fs::remove_file(&probe)
+}
+
+/// The folder chosen in the settings, else Downloads, for saved batches; this process's temp
+/// folder ("uulan-files") for staged ones.
 pub fn default_dest(p: Purpose) -> PathBuf {
     match p {
-        Purpose::Save => default_downloads(),
+        Purpose::Save => chosen_dir(&crate::config::Config::load()).unwrap_or_else(default_downloads),
         _ => STAGE_DIR
             .get()
             .and_then(|m| m.lock().unwrap().clone())
@@ -2644,6 +2670,22 @@ mod tests {
         let mut v: Vec<String> = fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn chosen_folder_is_used_only_when_it_works() {
+        let d = tmpdir("chosen");
+        let cfg = |p: &Path| crate::config::Config { save_dir: p.to_str().unwrap().into(), ..Default::default() };
+        assert_eq!(chosen_dir(&Default::default()), None);
+        assert_eq!(chosen_dir(&cfg(Path::new("relative/folder"))), None);
+        // Gone since: made again. The try leaves nothing behind.
+        let dir = d.join("收到的文件");
+        assert_eq!(chosen_dir(&cfg(&dir)), Some(dir.clone()));
+        assert_eq!(listing(&dir), Vec::<String>::new());
+        // Can't be a folder (here: a file is in the way), like a drive that is unplugged.
+        fs::write(d.join("file"), b"x").unwrap();
+        assert_eq!(chosen_dir(&cfg(&d.join("file/sub"))), None);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
