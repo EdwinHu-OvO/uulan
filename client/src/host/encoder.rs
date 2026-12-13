@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use windows::core::{Interface, GUID, PWSTR, VARIANT};
 use windows::Win32::Foundation::BOOL;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 
@@ -131,6 +132,36 @@ fn force_nvenc() -> bool {
 /// CPU conversion and the software encoder even with a GPU (to try what PCs without one get).
 pub fn software_forced() -> bool {
     env_on("UULAN_SOFTWARE_ENCODE")
+}
+
+/// Intel graphics up to the 10th generation Core (Skylake to Comet Lake, UHD 630 and the like)
+/// and older, by PCI device id. Their HEVC encoder runs its motion search as shader kernels on the
+/// same execution units that draw the desktop (Ice Lake brought the fixed-function one), while
+/// H.264 has its own hardware. A user's UHD 630 (#4) took 31–125 ms for a 2304×1440 HEVC picture
+/// against a steady 20 ms for H.264, and the desktop itself refreshed less while HEVC ran.
+fn old_intel_igpu(vendor: u32, device: u32) -> bool {
+    if env_on("UULAN_OLD_IGPU") {
+        return true;
+    }
+    vendor == 0x8086
+        && matches!(
+            device >> 8,
+            // Ivy Bridge, Haswell, Bay Trail, Broadwell, Cherry Trail: no HEVC encoder at all.
+            0x01 | 0x04 | 0x0A | 0x0C | 0x0D | 0x0F | 0x16 | 0x22
+            // Skylake, Apollo Lake, Gemini Lake, Coffee/Whiskey Lake, Kaby Lake, Amber Lake, Comet
+            // Lake (0x9B; Tiger Lake is 0x9A and has the fixed-function encoder).
+            | 0x19 | 0x1A | 0x5A | 0x31 | 0x3E | 0x59 | 0x87 | 0x9B
+        )
+}
+
+/// The PCI device id of the GPU behind `device`.
+unsafe fn device_id(device: &ID3D11Device) -> u32 {
+    device
+        .cast::<IDXGIDevice>()
+        .and_then(|d| d.GetAdapter())
+        .and_then(|a| a.GetDesc())
+        .map(|d| d.DeviceId)
+        .unwrap_or(0)
 }
 
 unsafe fn enum_hw(subtype: GUID) -> Vec<IMFActivate> {
@@ -376,7 +407,17 @@ impl Encoder {
             manager.ResetDevice(device, token)?;
             let vendor_id = format!("VEN_{vendor:04X}");
             let mut errors = Vec::new();
-            let codecs: &[bool] = if want_hevc { &[true, false] } else { &[false] };
+            // HEVC (smaller at the same quality) where the GPU encodes it as fast as H.264; on an
+            // old Intel iGPU H.264 first, HEVC only if H.264 can't open (wider than 4096).
+            let h264_first = want_hevc && old_intel_igpu(vendor, device_id(device));
+            if h264_first {
+                super::log("encoder: older Intel graphics, H.264 first (its HEVC encoder shares the GPU's shaders)");
+            }
+            let codecs: &[bool] = match (want_hevc, h264_first) {
+                (false, _) => &[false],
+                (true, false) => &[true, false],
+                (true, true) => &[false, true],
+            };
             for &hevc in codecs {
                 let mut list = enum_hw(if hevc { MFVideoFormat_HEVC } else { MFVideoFormat_H264 });
                 // The encoder of the GPU that owns the capture device first.
