@@ -158,7 +158,7 @@ struct Ui {
     gen: Cell<u32>,
     pending: Cell<bool>,
     again: Cell<bool>,
-    reverting: Cell<bool>,
+    reverting: RefCell<Option<String>>,
     lost: RefCell<Option<String>>,
     last_auto: Cell<Option<Instant>>,
     bye: Cell<Option<u8>>,
@@ -447,7 +447,7 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             gen: Cell::new(1),
             pending: Cell::new(false),
             again: Cell::new(false),
-            reverting: Cell::new(false),
+            reverting: RefCell::new(None),
             lost: RefCell::new(None),
             last_auto: Cell::new(None),
             bye: Cell::new(None),
@@ -703,7 +703,12 @@ impl Ui {
             self.req.borrow().settings.swap_ctrl_cmd && info.host_os == crate::proto::OS_MAC,
             Relaxed,
         );
+        // Recompute on reconnect too, so leaving benchmark mode restores the preference.
+        self.shared.vsync.store(self.req.borrow().settings.present_vsync(), Relaxed);
         let _ = self.streams.send(Stream {
+            hevc_regions: info.hevc_regions,
+            region_tiers: info.region_tiers,
+            desktop_updates: info.desktop_updates,
             frames,
             video: (info.width, info.height),
             hevc: info.hevc,
@@ -742,7 +747,14 @@ impl Ui {
             self.last_privacy_rev.set(rev);
             input.sync_privacy_image();
         }
+        let regions = info.hevc_regions;
+        let tiered = info.region_tiers;
         *self.conn.borrow_mut() = Some(Conn { gen, info, input, stats, _closer: closer });
+        if tiered {
+            self.set_notice("已启用 HEVC 分块更新 UHR2（实验性）");
+        } else if regions {
+            self.set_notice("当前为 UHR1，升级 Mac 被控端后可启用 UHR2 分块更新");
+        }
         self.sync_local_files_if_needed();
         self.refresh_cursor();
         self.update_title();
@@ -807,14 +819,14 @@ impl Ui {
                 if shared.quit.load(Relaxed) {
                     break;
                 }
-                match crate::net::connect(&req.addr, req.port, &params) {
+                match crate::net::connect_windows(&req.addr, req.port, &params, req.settings.codec) {
                     Ok(c) => {
                         result = Ok(c);
                         break;
                     }
                     Err(e) => {
                         let msg = format!("{e:#}");
-                        let permanent = msg.contains("密码") || msg.contains("版本");
+                        let permanent = msg.contains("不限帧") || msg.contains("密码") || msg.contains("版本") || msg.contains("HEVC 局部更新");
                         result = Err(msg);
                         if permanent {
                             break;
@@ -855,8 +867,8 @@ impl Ui {
                 self.send_viewport();
                 *self.good.borrow_mut() = self.req.borrow().clone();
                 *self.lost.borrow_mut() = None;
-                if self.reverting.replace(false) {
-                    self.set_notice("新设置无法生效，已恢复原设置");
+                if let Some(reason) = self.reverting.take() {
+                    self.set_notice(&format!("已恢复原设置。{reason}"));
                 } else if self.notice.borrow().as_ref().is_some_and(|(n, _)| n.starts_with("正在") || n.starts_with("连接中断")) {
                     self.clear_notice();
                 }
@@ -865,7 +877,7 @@ impl Ui {
                 if let Some(why) = self.lost.borrow_mut().take() {
                     return self.fail(format!("连接已断开：{why}\n重连失败：{e}"));
                 }
-                if self.reverting.get() {
+                if self.reverting.borrow().is_some() {
                     return self.fail(format!("无法重新连接：{e}"));
                 }
                 self.set_notice(&format!("切换失败：{e}"));
@@ -888,7 +900,7 @@ impl Ui {
                     s.clipboard = g.clipboard;
                     s.cursor_in_video = g.cursor_in_video;
                 }
-                self.reverting.set(true);
+                self.reverting.replace(Some(e));
                 self.start_connect(2);
             }
         }
@@ -1664,17 +1676,14 @@ impl Ui {
         let Some(c) = conn.as_ref() else { return };
         let s = c.stats.take();
         let i = &c.info;
-        let codec = match (i.hevc, i.chroma_444) {
-            (true, true) => "HEVC 4:4:4",
-            (true, false) => "HEVC",
-            (false, true) => "H.264 4:4:4",
-            (false, false) => "H.264",
-        };
+        let codec = i.codec_label();
         let ss = self.shared.stream_size.load(Relaxed);
         let (sw, sh) = if ss != 0 { ((ss >> 32) as u32, ss as u32) } else { (i.width, i.height) };
         let mbps = s.bytes as f64 * 8.0 / 1e6;
         let tgt_fps = if s.target_fps > 0 { s.target_fps } else { i.fps };
-        let fps_tag = if tgt_fps != i.fps {
+        let fps_tag = if i.uncapped {
+            format!("{} fps · 不限帧", s.rendered)
+        } else if tgt_fps != i.fps {
             format!("{}/{} fps", s.rendered, tgt_fps)
         } else {
             format!("{} fps", s.rendered)
@@ -1833,7 +1842,7 @@ impl Ui {
                                 .store(r.settings.swap_ctrl_cmd && c.info.host_os == crate::proto::OS_MAC, Relaxed);
                         }
                     }
-                    Cmd::Vsync => self.shared.vsync.store(r.settings.vsync, Relaxed),
+                    Cmd::Vsync => self.shared.vsync.store(r.settings.present_vsync(), Relaxed),
                     _ => {}
                 }
             } else if let Cmd::Display(k) = cmd {

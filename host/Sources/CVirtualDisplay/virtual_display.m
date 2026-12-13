@@ -70,12 +70,12 @@ void *uulan_vd_create(const char *name, uint32_t pixel_w, uint32_t pixel_h, bool
         // Only the mode wanted (macOS adds its scaled variants), so it's the one the display starts
         // in: a process that has used CoreGraphics before may never see this display's modes, so
         // it can't pick one afterwards. With hiDPI the size is in points, backed by twice that.
-        // Fall back from 144 Hz -> 120 Hz -> 60 Hz if a Mac rejects the higher refresh rate.
+        // Fall back from 240 Hz -> 144 Hz -> 120 Hz -> 60 Hz if a Mac rejects the higher refresh rate.
         uint32_t w = hidpi ? pixel_w / 2 : pixel_w, h = hidpi ? pixel_h / 2 : pixel_h;
-        uint32_t rates[3] = { hz, 120, 60 };
+        uint32_t rates[] = { hz, 144, 120, 60 };
         BOOL applied = NO;
         uint32_t applied_hz = hz;
-        for (int i = 0; i < 3 && !applied; i++) {
+        for (int i = 0; i < (int)(sizeof(rates) / sizeof(rates[0])) && !applied; i++) {
             uint32_t r = rates[i];
             if (r > hz) continue;
             BOOL dup = NO;

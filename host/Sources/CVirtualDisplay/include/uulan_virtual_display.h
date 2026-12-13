@@ -9,7 +9,7 @@
 
 /// Makes a display of `pixel_w` x `pixel_h` pixels at `hz`, looking like half that size if
 /// `hidpi`. Returns a handle for uulan_vd_destroy and sets *display_id and *actual_hz (if
-/// non-NULL, the refresh rate that succeeded after 144 -> 120 -> 60 fallback); NULL if it can't
+/// non-NULL, the refresh rate that succeeded after 240 -> 144 -> 120 -> 60 fallback); NULL if it can't
 /// be made. The display comes online asynchronously. macOS remembers a display's arrangement and
 /// resolution by vendor and serial: a different `serial` per size/rate keeps it from bringing back
 /// another mode's.

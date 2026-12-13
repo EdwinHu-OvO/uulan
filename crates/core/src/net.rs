@@ -46,6 +46,11 @@ pub struct Params {
 
 #[derive(Clone, Debug)]
 pub struct SessionInfo {
+    pub hevc_regions: bool,
+    pub region_tiers: bool,
+    pub uncapped: bool,
+    legacy_video_flags: bool,
+    pub desktop_updates: bool,
     /// The host's control address (the file connection goes here too).
     pub addr: SocketAddr,
     pub token: u32,
@@ -78,12 +83,32 @@ pub struct SessionInfo {
 }
 
 impl SessionInfo {
+    pub fn codec_label(&self) -> &'static str {
+        if self.hevc_regions { return region_label(self.region_tiers); }
+        codec_label(false, self.hevc, self.chroma_444)
+    }
+
     pub fn display(&self) -> Option<&DisplayInfo> {
         self.displays.iter().find(|d| d.id == self.display_id)
     }
 }
 
+pub fn region_label(tiered: bool) -> &'static str {
+    if tiered { "HEVC 局部更新 UHR2" } else { "HEVC 局部更新 UHR1" }
+}
+
+pub fn codec_label(hevc_regions: bool, hevc: bool, chroma_444: bool) -> &'static str {
+    if hevc_regions { return "HEVC 局部更新"; }
+    match (hevc, chroma_444) {
+        (true, true) => "HEVC 4:4:4",
+        (true, false) => "HEVC",
+        (false, true) => "H.264 4:4:4",
+        (false, false) => "H.264",
+    }
+}
+
 pub struct Frame {
+    pub desktop: bool,
     pub id: u32,
     pub key: bool,
     pub data: Vec<u8>,
@@ -922,7 +947,12 @@ const HELLO_ACK_CLOSED: &str = "被控端没有回应就断开了连接：对方
 
 /// The Hello message. After the password, optional and in this order (older hosts stop reading
 /// early): the window's video area (0×0 = none), then the screen it is shown on.
+#[cfg(test)]
 fn hello(p: &Params) -> Vec<u8> {
+    hello_capabilities(p, 0)
+}
+
+fn hello_capabilities(p: &Params, capabilities: u32) -> Vec<u8> {
     let pw = p.password.as_bytes();
     let flags = if p.cursor_in_video { F_CURSOR_IN_VIDEO } else { 0 }
         | if p.audio { F_AUDIO } else { 0 }
@@ -934,7 +964,7 @@ fn hello(p: &Params) -> Vec<u8> {
     w.u16(VERSION)
         .u16(p.width)
         .u16(p.height)
-        .u16(p.fps)
+        .u16(if p.fps == crate::config::FPS_UNCAPPED { UNCAP_RATE_HINT } else { p.fps })
         .u32(p.bitrate_kbps)
         .u8(p.hevc as u8)
         .u8(flags)
@@ -943,17 +973,40 @@ fn hello(p: &Params) -> Vec<u8> {
         .bytes(pw);
     let viewport = p.viewport.filter(|v| v.0 > 0 && v.1 > 0);
     let screen = p.screen.filter(|s| s.0 > 0 && s.1 > 0);
-    if viewport.is_some() || screen.is_some() {
+    if viewport.is_some() || screen.is_some() || capabilities != 0 {
         let (vw, vh) = viewport.unwrap_or((0, 0));
         w.u16(vw).u16(vh);
     }
     if let Some((sw, sh, scale)) = screen {
         w.u16(sw).u16(sh).u16(scale);
+    } else if capabilities != 0 {
+        w.u16(0).u16(0).u16(0);
+    }
+    if capabilities != 0 {
+        w.u32(capabilities | CAP_STREAM_TRAILER);
     }
     w.0
 }
 
 pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
+    connect_capabilities(host, port, p, 0)
+}
+
+/// Used by viewers with a persistent BGRA composition surface.
+pub fn connect_desktop(host: &str, port: u16, p: &Params) -> Result<Client> {
+    connect_capabilities(host, port, p, crate::desktop::CAP_DESKTOP)
+}
+
+/// Only request region updates when explicitly selected in the Windows viewer.
+pub fn connect_windows(host: &str, port: u16, p: &Params, codec: crate::config::CodecPref) -> Result<Client> {
+    if codec == crate::config::CodecPref::HevcRegions {
+        connect_capabilities(host, port, p, crate::regions::CAP_REGIONS | crate::regions::CAP_TIERS)
+    } else {
+        connect_desktop(host, port, p)
+    }
+}
+
+fn connect_capabilities(host: &str, port: u16, p: &Params, capabilities: u32) -> Result<Client> {
     let addr = (host, port)
         .to_socket_addrs()
         .ok()
@@ -964,7 +1017,10 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         .map_err(|e| anyhow!(crate::session::connect_failed(addr, &e)))?;
     tcp.set_nodelay(true)?;
 
-    write_msg(&mut tcp, T_HELLO, &hello(p))?;
+    let capabilities = if p.fps == crate::config::FPS_UNCAPPED {
+        capabilities | CAP_UNCAPPED
+    } else { capabilities };
+    write_msg(&mut tcp, T_HELLO, &hello_capabilities(p, capabilities))?;
 
     let (body, early_events) = read_hello_ack(&mut tcp)?;
     let mut r = Reader::new(&body);
@@ -975,6 +1031,11 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     let parse = || -> Option<SessionInfo> {
         let mut r = Reader::new(&body[1..]);
         Some(SessionInfo {
+            hevc_regions: false,
+            region_tiers: false,
+            uncapped: false,
+            legacy_video_flags: false,
+            desktop_updates: false,
             addr,
             token: r.u32()?,
             udp_port: r.u16()?,
@@ -1011,12 +1072,35 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             info.displays = read_displays(&mut r)?;
             info.host_name = r.str8()?;
             info.host_os = r.u8().unwrap_or(OS_MAC);
-            info.caps = r.u32().unwrap_or_else(|| legacy_caps(info.host_os));
+            let host_caps = r.u32();
+            let stream_caps = r.u32();
+            // Before host-core the experimental builds returned a stream-only
+            // word. Only accept known legacy combinations, never intersect
+            // the upstream host feature bitmap with codec or FPS flags.
+            let legacy = stream_caps.is_none() && matches!(host_caps, Some(1 | 8 | 24 | 33 | 40 | 56))
+                && host_caps.is_some_and(|v| v & capabilities != 0);
+            let caps = if legacy {
+                info.caps = legacy_caps(info.host_os);
+                host_caps.unwrap_or(0)
+            } else {
+                info.caps = host_caps.unwrap_or_else(|| legacy_caps(info.host_os));
+                stream_caps.unwrap_or(0)
+            } & capabilities;
+            info.legacy_video_flags = legacy;
+            info.uncapped = caps & CAP_UNCAPPED != 0;
+            info.hevc_regions = caps & crate::regions::CAP_REGIONS != 0 && info.hevc && !info.chroma_444 && info.host_os == OS_MAC;
+            info.region_tiers = info.hevc_regions && caps & crate::regions::CAP_TIERS != 0;
+            info.desktop_updates = info.hevc_regions || caps & crate::desktop::CAP_DESKTOP != 0;
             Some(info)
         })
     };
     let info = parse().ok_or_else(|| anyhow!(SHORT_HELLO_ACK))?;
-
+    if capabilities & CAP_UNCAPPED != 0 && (!info.uncapped || info.fps == 0) {
+        bail!("被控端未确认不限帧。请更新并重启被控端，检查主机帧率限制，或选择固定帧率。");
+    }
+    if capabilities & crate::regions::CAP_REGIONS != 0 && !info.hevc_regions {
+        bail!("HEVC 局部更新需要新版 Mac 被控端。请更新并重启 Mac 上的 uulan，或选择普通 HEVC。");
+    }
     let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     // Big enough for a 4K keyframe burst; macOS caps it at kern.ipc.maxsockbuf (8 MB).
     for mb in [16, 8, 6, 4, 2] {
@@ -1131,7 +1215,9 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     }
 
     let (mut rx, frame_rx) = UdpRx::new(udp, host_udp, info.token, info.telemetry, input.clone(), audio.clone(), stop, notices);
-    if std::env::var_os("UULAN_SMALL_PACKETS").is_some() || SMALL_PACKET_HOSTS.lock().unwrap().contains(&addr.ip()) {
+    rx.desktop_enabled = info.desktop_updates;
+    rx.legacy_video_flags = info.legacy_video_flags;
+    if !rx.legacy_video_flags && (std::env::var_os("UULAN_SMALL_PACKETS").is_some() || SMALL_PACKET_HOSTS.lock().unwrap().contains(&addr.ip())) {
         rx.ask_small_packets(now_us());
     }
     let frame_sink = rx.sink_slot.clone();
@@ -1233,6 +1319,7 @@ fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
 
 /// One frame being reassembled. `count == 0` means "known missing, no packet seen yet".
 struct Asm {
+    desktop: bool,
     count: u16,
     /// Bytes per fragment (all but the last).
     unit: usize,
@@ -1263,6 +1350,7 @@ struct Asm {
 impl Asm {
     fn placeholder(now: u64, alive: u64) -> Self {
         Asm {
+            desktop: false,
             count: 0,
             unit: MAX_PAYLOAD,
             got: 0,
@@ -1319,6 +1407,8 @@ impl Asm {
 }
 
 struct UdpRx {
+    desktop_enabled: bool,
+    legacy_video_flags: bool,
     sock: UdpSocket,
     host: SocketAddr,
     token: u32,
@@ -1395,6 +1485,8 @@ impl UdpRx {
     ) -> (Self, Receiver<Frame>) {
         let (tx, frames) = channel();
         let rx = UdpRx {
+            desktop_enabled: false,
+            legacy_video_flags: false,
             sock,
             host,
             token,
@@ -1464,6 +1556,7 @@ impl UdpRx {
     }
 
     fn ask_small_packets(&mut self, now: u64) {
+        if self.legacy_video_flags { return; }
         self.small_asked_us = now.max(1);
         self.input.small_packets();
     }
@@ -1700,7 +1793,10 @@ impl UdpRx {
 
     fn on_video(&mut self, fid: u32, idx: u16, count: u16, flags: u8, cap: u64, payload: &[u8]) {
         let key = flags & VIDEO_F_KEY != 0;
-        let small = flags & VIDEO_F_SMALL != 0;
+        let small = !self.legacy_video_flags && flags & VIDEO_F_SMALL != 0;
+        let desktop_bit = if self.legacy_video_flags { VIDEO_F_SMALL } else { crate::desktop::VIDEO_DESKTOP };
+        let desktop = flags & desktop_bit != 0;
+        if desktop && (key || !self.desktop_enabled) { return; }
         let unit = if small { SMALL_PAYLOAD } else { MAX_PAYLOAD };
         if count == 0 || idx >= count || payload.len() > unit {
             return;
@@ -1734,13 +1830,16 @@ impl UdpRx {
         let mut repair = None;
         if a.count == 0 {
             a.init(count, unit, &self.stats);
+            a.key = key;
+            a.desktop = desktop;
+            a.cap = cap;
             // First fragment of a frame we NACKed whole: a repair-delay sample.
             if a.last_nack != 0 {
                 repair = Some(alive.saturating_sub(a.last_nack));
             }
         }
         let i = idx as usize;
-        if a.count != count || a.unit != unit || a.have[i] {
+        if a.count != count || a.unit != unit || a.key != key || a.desktop != desktop || a.cap != cap || a.have[i] {
             return;
         }
         if a.nacked_at[i] != 0 {
@@ -1750,8 +1849,6 @@ impl UdpRx {
         a.got += 1;
         a.hi = a.hi.max(idx + 1);
         a.last_rx_alive = alive;
-        a.key = key;
-        a.cap = cap;
         let off = i * unit;
         a.data[off..off + payload.len()].copy_from_slice(payload);
         if idx == count - 1 {
@@ -1837,7 +1934,7 @@ impl UdpRx {
         }
         self.stats.record_frame_rx();
         self.last_delivered = id;
-        let f = Frame { id, key: a.key, data, capture_us, first_pkt_us, assembled_us, had_nack };
+        let f = Frame { desktop: a.desktop, id, key: a.key, data, capture_us, first_pkt_us, assembled_us, had_nack };
         if self.sink.is_none() {
             self.sink = self.sink_slot.take();
         }
@@ -2197,6 +2294,88 @@ mod tests {
         (rx, host, frames)
     }
 
+    fn desktop_packet(fid: u32, idx: u16, count: u16) -> Vec<u8> {
+        let mut packet = video(fid, idx, count, false);
+        packet[3] |= crate::desktop::VIDEO_DESKTOP;
+        packet
+    }
+
+    #[test]
+    fn small_and_desktop_flags_are_independent() {
+        let (mut rx, _host, frames) = streaming();
+        rx.desktop_enabled = true;
+        let data = vec![7; SMALL_PAYLOAD + 12];
+        for (fid, desktop) in [(2, false), (3, true)] {
+            for idx in 0..2 {
+                let mut packet = fragment(fid, idx, &data, SMALL_PAYLOAD);
+                packet[3] = VIDEO_F_SMALL | if desktop { crate::desktop::VIDEO_DESKTOP } else { 0 };
+                recv(&mut rx, &packet);
+            }
+            let frame = frames.try_recv().unwrap();
+            assert_eq!(frame.desktop, desktop);
+            assert_eq!(frame.data, data);
+        }
+        // Pre-host-core builds used bit 1 for desktop data with normal-sized fragments.
+        rx.legacy_video_flags = true;
+        let data = vec![8; MAX_PAYLOAD + 21];
+        for idx in 0..2 {
+            let mut packet = fragment(4, idx, &data, MAX_PAYLOAD);
+            packet[3] = VIDEO_F_SMALL;
+            recv(&mut rx, &packet);
+        }
+        let frame = frames.try_recv().unwrap();
+        assert!(frame.desktop);
+        assert_eq!(frame.data, data);
+    }
+
+    #[test]
+    fn desktop_fragments_require_negotiation_and_consistent_headers() {
+        let (mut rx, _host, frames) = streaming();
+        recv(&mut rx, &desktop_packet(2, 0, 2));
+        assert!(!rx.frames.contains_key(&2));
+        rx.desktop_enabled = true;
+        recv(&mut rx, &desktop_packet(2, 1, 2));
+        recv(&mut rx, &video(2, 0, 2, false));
+        assert!(frames.try_recv().is_err());
+        let mut wrong_time = desktop_packet(2, 0, 2);
+        wrong_time[16] = 1;
+        recv(&mut rx, &wrong_time);
+        assert!(frames.try_recv().is_err());
+        recv(&mut rx, &desktop_packet(2, 0, 2));
+        let frame = frames.try_recv().unwrap();
+        assert!(frame.desktop && !frame.key);
+        assert_eq!(frame.id, 2);
+        assert_eq!(frame.data.len(), MAX_PAYLOAD + 100);
+        let mut invalid = desktop_packet(3, 0, 1);
+        invalid[3] |= 1;
+        recv(&mut rx, &invalid);
+        assert!(!rx.frames.contains_key(&3));
+    }
+
+    #[test]
+    fn desktop_loss_repairs_in_order_and_recovers_at_a_keyframe() {
+        let (mut rx, host, frames) = streaming();
+        rx.desktop_enabled = true;
+        recv(&mut rx, &desktop_packet(2, 1, 2));
+        recv(&mut rx, &heartbeat(2));
+        assert_eq!(nacks(&host), vec![(2, vec![0])]);
+        recv(&mut rx, &desktop_packet(3, 0, 1));
+        assert!(frames.try_recv().is_err());
+        recv(&mut rx, &desktop_packet(2, 0, 2));
+        assert_eq!(frames.try_recv().unwrap().id, 2);
+        assert_eq!(frames.try_recv().unwrap().id, 3);
+        recv(&mut rx, &desktop_packet(4, 0, 2));
+        recv(&mut rx, &desktop_packet(5, 0, 1));
+        rx.tick(now_us() + 500_000);
+        assert!(rx.waiting_key);
+        assert!(frames.try_recv().is_err());
+        recv(&mut rx, &video(6, 0, 1, true));
+        let recovered = frames.try_recv().unwrap();
+        assert_eq!(recovered.id, 6);
+        assert!(recovered.key && !recovered.desktop);
+        assert!(!rx.waiting_key);
+    }
+
     #[test]
     fn frame_end_heartbeat_nacks_a_lost_last_fragment_at_once() {
         let (mut rx, host, _frames) = streaming();
@@ -2378,6 +2557,16 @@ mod tests {
         assert!(tail(&p).is_empty());
     }
 
+    #[test]
+    fn desktop_capability_follows_both_optional_hello_fields() {
+        let p = test_params();
+        let base = hello(&p).len();
+        let h = hello_capabilities(&p, crate::desktop::CAP_DESKTOP);
+        assert_eq!(h.len(), base + 14);
+        assert_eq!(&h[base..base + 10], &[0; 10]);
+        assert_eq!(&h[base + 10..], &(CAP_STREAM_TRAILER | crate::desktop::CAP_DESKTOP).to_le_bytes());
+    }
+
     fn hello_ack_payload() -> Vec<u8> {
         let mut w = Writer::default();
         w.u8(0) // status ok
@@ -2396,6 +2585,126 @@ mod tests {
         );
         w.str8("MacBook Pro").u8(OS_MAC);
         w.0
+    }
+
+    #[test]
+    fn desktop_connect_requires_capability_on_both_ends() {
+        let capability = crate::desktop::CAP_DESKTOP;
+        for (requested, granted) in [(0, 0), (capability, 0), (0, capability), (capability, capability),
+            (3, 1), (3, 2), (1, 2), (3, 0)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (ty, body) = read_msg(&mut stream).unwrap();
+                assert_eq!(ty, T_HELLO);
+                assert_eq!(body, hello_capabilities(&test_params(), requested));
+                let mut ack = hello_ack_payload();
+                if granted != 0 {
+                    ack.extend_from_slice(&granted.to_le_bytes());
+                }
+                write_msg(&mut stream, T_HELLO_ACK, &ack).unwrap();
+                let _ = read_msg(&mut stream);
+            });
+            let client = connect_capabilities("127.0.0.1", port, &test_params(), requested).unwrap();
+            assert_eq!(client.info.desktop_updates, requested & granted & capability != 0);
+            drop(client);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn uncapped_requires_ack_and_preserves_region_bits() {
+        use crate::config::{CodecPref, FPS_UNCAPPED};
+        for granted in [0x18u32, 0x38] {
+            let mut p = test_params();
+            p.fps = FPS_UNCAPPED;
+            p.hevc = true;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (ty, body) = read_msg(&mut stream).unwrap();
+                assert_eq!(ty, T_HELLO);
+                assert_eq!(&body[6..8], &UNCAP_RATE_HINT.to_le_bytes());
+                assert_eq!(&body[36..], &(CAP_STREAM_TRAILER | 0x38).to_le_bytes());
+                let mut ack = hello_ack_payload();
+                *ack.last_mut().unwrap() = OS_MAC;
+                ack[17] = 1;
+                ack.extend_from_slice(&legacy_caps(OS_MAC).to_le_bytes());
+                ack.extend_from_slice(&granted.to_le_bytes());
+                write_msg(&mut stream, T_HELLO_ACK, &ack).unwrap();
+                let _ = read_msg(&mut stream);
+            });
+            let client = connect_windows("127.0.0.1", port, &p, CodecPref::HevcRegions);
+            if granted == 0x38 {
+                let c = client.unwrap();
+                assert!(c.info.uncapped && c.info.region_tiers && c.info.hevc_regions);
+                assert!(c.info.fps > 0);
+            } else {
+                assert!(client.err().unwrap().to_string().contains("未确认不限帧"));
+            }
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn windows_region_updates_require_explicit_selection_and_ack() {
+        use crate::config::{CodecPref, Quality, Resolution, Settings};
+        for (codec, host_os, granted, expected) in [
+            (CodecPref::Auto, OS_MAC, 1u32, "HEVC"),
+            (CodecPref::Hevc, OS_MAC, 0, "HEVC"),
+            (CodecPref::H264, OS_MAC, 1, "H.264"),
+            (CodecPref::HevcRegions, OS_MAC, 8, "HEVC 局部更新 UHR1"),
+            (CodecPref::HevcRegions, OS_MAC, 24, "HEVC 局部更新 UHR2"),
+            (CodecPref::HevcRegions, OS_MAC, 16, "新版 Mac"),
+            (CodecPref::HevcRegions, OS_MAC, 1, "新版 Mac"),
+            (CodecPref::HevcRegions, OS_WINDOWS, 0, "新版 Mac"),
+        ] {
+            let settings = Settings {
+                codec,
+                resolution: Resolution::R2160,
+                quality: Quality::Custom,
+                custom_mbps: 800,
+                chroma_444: true,
+                ..Settings::default()
+            };
+            let params = settings.to_params("secret", 0, Some((3840, 2160)), true);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (ty, body) = read_msg(&mut stream).unwrap();
+                assert_eq!(ty, T_HELLO);
+                assert_eq!(&body[8..12], &400_000u32.to_le_bytes());
+                let regions = codec == CodecPref::HevcRegions;
+                let hevc = matches!(codec, CodecPref::Auto | CodecPref::Hevc | CodecPref::HevcRegions);
+                assert_eq!(body[12], hevc as u8);
+                assert_eq!(body[13] & F_CHROMA_444 != 0, hevc && !regions);
+                // The extension follows both optional trailers.
+                assert_eq!(&body[26..36], &[0; 10]);
+                assert_eq!(&body[36..], &(CAP_STREAM_TRAILER | if regions { 24 } else { 1 }).to_le_bytes());
+                let mut ack = hello_ack_payload();
+                *ack.last_mut().unwrap() = host_os;
+                ack[17] = hevc as u8;
+                if granted != 0 {
+                    ack.extend_from_slice(&granted.to_le_bytes());
+                }
+                write_msg(&mut stream, T_HELLO_ACK, &ack).unwrap();
+                let _ = read_msg(&mut stream);
+            });
+            let result = connect_windows("127.0.0.1", port, &params, codec);
+            if codec == CodecPref::HevcRegions && granted & 8 == 0 {
+                let err = result.err().expect("an unconfirmed experimental session must fail");
+                assert!(err.to_string().contains(expected), "{err}");
+            } else {
+                let client = result.unwrap();
+                assert_eq!(client.info.codec_label(), expected);
+                assert_eq!(client.info.hevc_regions, codec == CodecPref::HevcRegions);
+                assert_eq!(client.info.region_tiers, granted == 24);
+            }
+            server.join().unwrap();
+        }
     }
 
     #[test]

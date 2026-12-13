@@ -22,6 +22,7 @@ pub struct Decoded {
 
 #[allow(dead_code)] // held only for its Drop
 pub enum Keep {
+    Surface,
     Mf(IMFSample),
     Va(Arc<()>),
 }

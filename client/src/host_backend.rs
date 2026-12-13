@@ -15,6 +15,7 @@ type StatusFn = Box<dyn Fn(Option<String>) + Send + Sync>;
 pub struct WinHost {
     /// Started on first use and kept (sockets stay bound); switching off only gates it.
     server: Mutex<Option<Arc<Server>>>,
+    encoder_gpu: Mutex<String>,
     /// Service mode: where the status poller reports (set once it runs).
     service_status: Arc<Mutex<Option<StatusFn>>>,
 }
@@ -62,7 +63,12 @@ impl uulan_ui::HostBackend for WinHost {
         let server = match g.as_ref() {
             Some(s) => s.clone(),
             None => {
-                let s = host::start(HostOptions { port, password: password.to_string(), ..Default::default() })?;
+                let s = host::start(HostOptions {
+                    port,
+                    password: password.to_string(),
+                    encoder_gpu: self.encoder_gpu.lock().unwrap().clone(),
+                    ..Default::default()
+                })?;
                 *g = Some(s.clone());
                 s
             }
@@ -91,6 +97,22 @@ impl uulan_ui::HostBackend for WinHost {
     fn set_password(&self, password: &str) {
         if let Some(s) = self.server.lock().unwrap().as_ref() {
             s.set_password(password);
+        }
+    }
+
+    fn encoder_gpus(&self) -> Vec<uulan_ui::EncoderGpu> {
+        host::gpu::adapters().into_iter().map(|a| uulan_ui::EncoderGpu {
+            id: a.id,
+            name: format!("{}（适配器 {}）", a.name, a.index),
+        }).collect()
+    }
+
+    fn set_encoder_gpu(&self, id: &str) {
+        // Lock in the same order as start().
+        let server = self.server.lock().unwrap();
+        *self.encoder_gpu.lock().unwrap() = id.to_string();
+        if let Some(s) = server.as_ref() {
+            s.set_encoder_gpu(id);
         }
     }
 

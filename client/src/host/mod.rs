@@ -1,7 +1,7 @@
 //! Windows host: shares this PC's screen with a uulan viewer (Windows or Mac), speaking the
 //! same protocol v2 as the Mac host (see PROTOCOL.md).
 //!
-//! Desktop Duplication -> D3D11 video processor (NV12) -> hardware MFT encoder -> paced UDP,
+//! Desktop Duplication -> D3D11 video processor (NV12) -> FFmpeg hardware encoder -> paced UDP,
 //! with SendInput for keyboard/mouse, WASAPI loopback for sound and clipboard sync.
 
 mod audio;
@@ -13,6 +13,8 @@ pub(crate) mod display_off;
 mod displays;
 mod encoder;
 mod hdr;
+mod ffmpeg;
+pub(crate) mod gpu;
 mod input;
 pub(crate) use input::self_elevated;
 mod nvenc;
@@ -32,13 +34,21 @@ use std::sync::{Arc, Mutex};
 pub struct HostOptions {
     pub port: u16,
     pub password: String,
-    pub max_fps: u32,
+    /// An explicit host policy also disables uncapped sessions.
+    pub max_fps: Option<u32>,
     pub max_kbps: u32,
+    pub encoder_gpu: String,
 }
 
 impl Default for HostOptions {
     fn default() -> Self {
-        HostOptions { port: DEFAULT_PORT, password: String::new(), max_fps: 240, max_kbps: 400_000 }
+        HostOptions {
+            port: DEFAULT_PORT,
+            password: String::new(),
+            max_fps: None,
+            max_kbps: 400_000,
+            encoder_gpu: std::env::var("UULAN_ENCODER_GPU").unwrap_or_else(|_| "output".into()),
+        }
     }
 }
 
@@ -90,6 +100,7 @@ fn open_log_named(name: &str) {
 /// The host: the shared engine (crates/host-core) on this PC's adapters (platform.rs).
 pub struct Server {
     core: Arc<uulan_host_core::Server>,
+    encoder_gpu: Arc<Mutex<String>>,
 }
 
 /// The current session in a line for the UI: "{ip} · {w}×{h} · {display}".
@@ -101,6 +112,11 @@ impl Server {
     /// Takes effect for the next connection.
     pub fn set_password(&self, pw: &str) {
         self.core.set_password(pw);
+    }
+
+    /// Snapshot by each session so resizing and display switches keep its selected adapter.
+    pub fn set_encoder_gpu(&self, id: &str) {
+        *self.encoder_gpu.lock().unwrap() = id.to_string();
     }
 
     pub fn set_on_status(&self, f: Box<dyn Fn(Option<String>) + Send>) {
@@ -383,19 +399,21 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
     crate::files::clean_stage(&user_stage());
     uulan_host_core::set_log(|line| log(line));
     let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into());
+    let encoder_gpu = Arc::new(Mutex::new(opts.encoder_gpu));
     let core = uulan_host_core::Server::start(
-        Arc::new(platform::WinHost { name }),
+        Arc::new(platform::WinHost { name, encoder_gpu: encoder_gpu.clone() }),
         uulan_host_core::Options {
             port: opts.port,
             password: opts.password.clone(),
-            max_fps: opts.max_fps,
+            max_fps: opts.max_fps.unwrap_or(240),
+            allow_uncapped: opts.max_fps.is_none(),
             max_kbps: opts.max_kbps,
             // Every 500 ms interval and change, next to host.log (for tuning; 20 MiB × 3 at most).
             telemetry_log: std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("uulan").join("telemetry.jsonl")),
             ..Default::default()
         },
     )?;
-    let server = Arc::new(Server { core });
+    let server = Arc::new(Server { core, encoder_gpu });
     let ds = displays::all();
     log(format!(
         "displays: {}",
@@ -448,6 +466,7 @@ pub fn switch_test(rounds: u32, ms: u64) {
             let enc = encoder::Encoder::new(
                 &cap.device,
                 cap.vendor,
+                &HostOptions::default().encoder_gpu,
                 size.0,
                 size.1,
                 144,
@@ -514,6 +533,18 @@ pub fn probe() {
     open_log();
     let _com = crate::win::ComGuard::init();
     let _mf = crate::win::MfGuard::startup();
+    unsafe {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+        if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+            for index in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(index) else { break };
+                if let Ok(desc) = adapter.GetDesc1() {
+                    let name = String::from_utf16_lossy(&desc.Description);
+                    log(format!("encoding adapter {index}: {} (vendor {:04X})", name.trim_end_matches('\0'), desc.VendorId));
+                }
+            }
+        }
+    }
     for d in displays::all() {
         log(format!(
             "display {} \"{}\" {} {}×{} at ({},{}){} on {} (vendor {:04X})",

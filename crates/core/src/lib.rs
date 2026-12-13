@@ -7,6 +7,8 @@ pub mod clip_watch;
 pub mod config;
 pub mod keymap;
 pub mod discovery;
+pub mod desktop;
+pub mod regions;
 pub mod files;
 pub mod headless;
 pub mod net;

@@ -85,6 +85,9 @@ final class HostSessionAdapter {
     private var output: VideoEncoder.Output?
     private var hasDownscaler = false
     private var hevc = false
+    private var streamCaps: UInt32 = 0
+    private var regionTiers: Bool { streamCaps & 16 != 0 }
+    private var uncapped: Bool { streamCaps & 32 != 0 }
     private var chroma444 = false
     private var cursorInVideo = false
     private var nativeW = 0, nativeH = 0, widthPts = 0
@@ -181,7 +184,19 @@ final class HostSessionAdapter {
 
     /// Capture at the session size (`base`), encode at the stream size; for 4:2:0 the sink
     /// area-averages the picture down (crisp, ~+4 ms), otherwise WindowServer scales it.
-    func startVideo(hevc: Bool, chroma444 want444: Bool, cursorInVideo: Bool, audio: Bool) throws -> [String: Any] {
+    private func makeEncoder(width: Int, height: Int, fps: Int, bitrateKbps: Int,
+                             hevc: Bool, chroma444: Bool, firstFrameId: UInt32 = 1,
+                             output: @escaping VideoEncoder.Output) throws -> VideoEncoder {
+        let id = self.id
+        return try VideoEncoder(width: width, height: height, fps: fps, bitrateKbps: bitrateKbps,
+                                hevc: hevc, chroma444: chroma444, firstFrameId: firstFrameId,
+                                desktopUpdates: streamCaps & 1 != 0,
+                                hevcRegions: streamCaps & 8 != 0, regionTiers: regionTiers,
+                                queuedSendUs: { uulan_hs_queued_frame_us(id, $0) }, output: output)
+    }
+
+    func startVideo(hevc: Bool, chroma444 want444: Bool, cursorInVideo: Bool, audio: Bool, streamCaps: UInt32) throws -> [String: Any] {
+        self.streamCaps = streamCaps
         // Right after a wake ScreenCaptureKit can take a moment to list the display again.
         var displays = try ScreenCapture.shareableDisplays()
         for _ in 0..<15 where !displays.contains(where: { $0.displayID == displayID }) {
@@ -203,12 +218,12 @@ final class HostSessionAdapter {
 
         let offset = clockOffset
         let conv = { (us: UInt64) -> UInt64 in us > offset ? us - offset : 0 }
-        let output: VideoEncoder.Output = { data, key, cap, encDone, fid in
+        let output: VideoEncoder.Output = { data, key, cap, encDone, fid, desktop in
             data.withUnsafeBufferPointer { b in
-                uulan_hs_frame(id, b.baseAddress, b.count, key, conv(cap), conv(encDone), fid)
+                uulan_hs_frame(id, b.baseAddress, b.count, key, conv(cap), conv(encDone), fid, desktop)
             }
         }
-        let enc = try VideoEncoder(width: w, height: h, fps: fps, bitrateKbps: kbps,
+        let enc = try makeEncoder(width: w, height: h, fps: fps, bitrateKbps: kbps,
                                    hevc: hevc, chroma444: hevc && want444, output: output)
         let actual444 = enc.chroma444
         enc.sendBacklogUs = { uulan_hs_backlog_us(id) }
@@ -217,7 +232,7 @@ final class HostSessionAdapter {
 
         let sink = self.sink
         let scaler = actual444 ? nil : Downscaler()
-        let cap = ScreenCapture { pb, pts, us in
+        let cap = ScreenCapture(preferNative: regionTiers, uncapped: uncapped) { pb, pts, us in
             guard let enc = sink.get() else { return }
             if CVPixelBufferGetWidth(pb) == enc.width && CVPixelBufferGetHeight(pb) == enc.height {
                 enc.submit(pb, pts: pts, captureUs: us)
@@ -277,7 +292,7 @@ final class HostSessionAdapter {
         return [
             "native": [pw, ph], "base": [baseW, baseH], "size": [w, h],
             "hevc": hevc, "chroma_444": actual444,
-            "encoder": "VideoToolbox \(codec)", "adapter": displayName,
+            "encoder": "FFmpeg VideoToolbox \(codec)", "adapter": displayName,
         ]
     }
 
@@ -317,7 +332,7 @@ final class HostSessionAdapter {
         old.invalidate()
         let firstId = old.nextId
         // On failure the engine ends the session.
-        let enc = try VideoEncoder(width: w, height: h, fps: fps, bitrateKbps: kbps,
+        let enc = try makeEncoder(width: w, height: h, fps: fps, bitrateKbps: kbps,
                                    hevc: hevc, chroma444: want444, firstFrameId: firstId, output: output)
         let id = self.id
         enc.sendBacklogUs = { uulan_hs_backlog_us(id) }
@@ -348,14 +363,21 @@ final class HostSessionAdapter {
         lock.lock()
         let enc = encoder, cap = capture
         lock.unlock()
-        var a = [UInt64](repeating: 0, count: 20)
+        // Keep the layout in sync with MacVideo::take_stats in client/src/mac/host.rs.
+        var a = [UInt64](repeating: 0, count: 43)
         if let c = cap?.takeIntervalStats() {
             a[0] = UInt64(c.frames)
+            a[20] = UInt64(c.displayHz); a[21] = UInt64(c.sourceFrames)
             a[15] = UInt64(c.frames); a[16] = c.delaySumUs; a[17] = c.delayAvgUs; a[18] = c.delayP95Us; a[19] = c.delayMaxUs
         }
         if let e = enc?.takeIntervalStats() {
             a[1] = UInt64(e.encoded); a[2] = UInt64(e.superseded); a[3] = UInt64(e.dropped); a[4] = UInt64(e.keyframes)
-            for (i, s) in [(5, e.encQueue), (10, e.encode)] {
+            let counts = [e.desktopUpdates, e.unchanged, e.regionAtlas, e.regionInline, e.regionMasked,
+                          e.regionMoves, e.regionFull, e.regionPixels]
+            for (i, count) in counts.enumerated() { a[22 + i] = UInt64(count) }
+            let areas = [49152, 196608, 393216, 786432, 1572864, 3145728, 5242880, 61440]
+            for (i, area) in areas.enumerated() { a[35 + i] = UInt64(e.regionSizes[String(area)] ?? 0) }
+            for (i, s) in [(5, e.encQueue), (10, e.encode), (30, e.desktopPrepare)] {
                 a[i] = UInt64(s.count); a[i + 1] = s.sumUs; a[i + 2] = s.avgUs; a[i + 3] = s.p95Us; a[i + 4] = s.maxUs
             }
         }
@@ -742,7 +764,7 @@ public func ls_hs_open(_ id: UInt64, _ token: UInt32, _ fd: Int32, _ peer: Unsaf
     let s = HostSessionAdapter(id: id, token: token, peer: peerStr, display: chosen)
     s.begin(fd: fd, holdsVirtual: virtualId != nil)
     sessionsLock.lock(); sessions[id] = s; sessionsLock.unlock()
-    return jsonCString(["display_id": Int(chosen.id), "name": chosen.name])
+    return jsonCString(["display_id": Int(chosen.id), "name": chosen.name, "display_hz": displayRefreshRate(chosen.id)])
 }
 
 /// The session is over: everything it holds is let go.
@@ -757,11 +779,11 @@ public func ls_hs_close(_ id: UInt64) {
 /// Capture + encode. JSON {native, base, size: [w, h], hevc, chroma_444, encoder, adapter} or
 /// {error, viewer}.
 @_cdecl("ls_hs_video_start")
-public func ls_hs_video_start(_ id: UInt64, _ hevc: Bool, _ chroma444: Bool, _ cursorInVideo: Bool, _ audio: Bool)
+public func ls_hs_video_start(_ id: UInt64, _ hevc: Bool, _ chroma444: Bool, _ cursorInVideo: Bool, _ audio: Bool, _ streamCaps: UInt32)
     -> UnsafeMutablePointer<CChar>? {
     guard let s = session(id) else { return jsonCString(["error": "session stopped during startup", "viewer": ViewerReason.replaced]) }
     do {
-        return jsonCString(try s.startVideo(hevc: hevc, chroma444: chroma444, cursorInVideo: cursorInVideo, audio: audio))
+        return jsonCString(try s.startVideo(hevc: hevc, chroma444: chroma444, cursorInVideo: cursorInVideo, audio: audio, streamCaps: streamCaps))
     } catch {
         log("failed to start: \(error)")
         return errorJSON(error, when: "开始推流时")

@@ -122,6 +122,8 @@ fn service_exe(svc: &Sc) -> Option<PathBuf> {
     }
 }
 
+const FFMPEG_FILES: &[&str] = &["avcodec-62.dll", "avutil-60.dll", "swresample-6.dll", "FFmpeg-LICENSE.txt", "FFmpeg-NOTICE.txt"];
+
 /// The service ran a copy in another folder: %ProgramFiles%\uulan, made by a portable exe's
 /// --install-service, before uulan was installed elsewhere. Removed (exe, driver files, the folder
 /// if that leaves it empty) once the service runs the new one. Not a setup program's folder (it
@@ -134,6 +136,9 @@ fn remove_old_copy(old: &Path, current: &Path) {
         return;
     }
     let _ = std::fs::remove_file(old);
+    for name in FFMPEG_FILES {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
     let _ = std::fs::remove_dir_all(dir.join("vdd"));
     let _ = std::fs::remove_dir(dir);
 }
@@ -280,11 +285,20 @@ pub fn install() -> Result<()> {
         let me = std::env::current_exe()?;
         let same = me.canonicalize().ok() == target.canonicalize().ok();
         if !same {
-            std::fs::create_dir_all(target.parent().unwrap())?;
+            let source = me.parent().context("executable directory")?;
+            let destination = target.parent().context("service directory")?;
+            std::fs::create_dir_all(destination)?;
+            let copy = || -> std::io::Result<()> {
+                for name in FFMPEG_FILES {
+                    std::fs::copy(source.join(name), destination.join(name))?;
+                }
+                std::fs::copy(&me, &target)?;
+                Ok(())
+            };
             // The old system host may take a moment to exit after the service stopped.
             let end = Instant::now() + Duration::from_secs(10);
             loop {
-                match std::fs::copy(&me, &target) {
+                match copy() {
                     Ok(_) => break,
                     Err(e) if Instant::now() < end => {
                         let _ = e;
@@ -881,7 +895,12 @@ pub fn run_system_host() -> Result<()> {
             log("system host: stop requested before start");
             return Ok(());
         }
-        match super::start(HostOptions { port: cfg.port, password: cfg.password.clone(), ..Default::default() }) {
+        match super::start(HostOptions {
+            port: cfg.port,
+            password: cfg.password.clone(),
+            encoder_gpu: cfg.encoder_gpu.clone(),
+            ..Default::default()
+        }) {
             Ok(s) => break s,
             Err(e) => {
                 if !warned {
@@ -920,6 +939,9 @@ pub fn run_system_host() -> Result<()> {
         }
         if c.password != cfg.password {
             server.set_password(&c.password);
+        }
+        if c.encoder_gpu != cfg.encoder_gpu {
+            server.set_encoder_gpu(&c.encoder_gpu);
         }
         if effective(&c) != effective(&cfg) {
             server.set_enabled(effective(&c));

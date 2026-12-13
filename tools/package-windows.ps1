@@ -1,5 +1,5 @@
 # Builds the Windows exe and wraps it in the setup program (installer/uulan.nsi):
-#   dist\uulan.exe          the portable exe
+#   dist\uulan.exe          the exe (keep the FFmpeg DLLs beside it)
 #   dist\uulan-setup.exe    the installer: installs to Program Files (or a chosen folder), can install the system
 #                           service (with the virtual monitor driver, installer\vdd.env),
 #                           updates an installed copy
@@ -21,6 +21,9 @@ if (-not $SkipBuild) {
 }
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item target\release\uulan.exe dist\uulan.exe
+foreach ($name in @('avcodec-62.dll', 'avutil-60.dll', 'swresample-6.dll', 'FFmpeg-LICENSE.txt', 'FFmpeg-NOTICE.txt')) {
+  Copy-Item "target\release\$name" "dist\$name"
+}
 
 # The virtual monitor driver, pinned in installer\vdd.env.
 $pin = @{}
@@ -40,6 +43,6 @@ if (-not $makensis) {
   $makensis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
   if (-not (Test-Path $makensis)) { throw 'makensis not found: install NSIS 3 (https://nsis.sourceforge.io)' }
 }
-& $makensis /V2 /WX /INPUTCHARSET UTF8 "/DVERSION=$version" "/DEXE=$PWD\dist\uulan.exe" "/DVDD=$vdd" "/DOUTFILE=$PWD\dist\uulan-setup.exe" installer\uulan.nsi
+& $makensis /V2 /WX /INPUTCHARSET UTF8 "/DVERSION=$version" "/DEXE=$PWD\dist\uulan.exe" "/DFFMPEG=$PWD\dist" "/DVDD=$vdd" "/DOUTFILE=$PWD\dist\uulan-setup.exe" installer\uulan.nsi
 if ($LASTEXITCODE -ne 0) { throw 'makensis failed' }
 "dist\uulan.exe, dist\uulan-setup.exe $version"

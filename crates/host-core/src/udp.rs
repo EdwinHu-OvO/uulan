@@ -43,6 +43,7 @@ struct Peer {
 }
 
 struct VideoJob {
+    desktop_flag: u8,
     data: Vec<u8>,
     key: bool,
     capture_us: u64,
@@ -282,12 +283,19 @@ impl Udp {
         b * 8 / self.pace_mbps.load(Relaxed).max(20)
     }
 
+    /// Include this payload and UDP/IP headers when deciding if a raw update fits one frame.
+    pub fn queued_frame_us(&self, bytes: usize) -> u64 {
+        let unit = if self.small.load(Relaxed) { SMALL_PAYLOAD } else { MAX_PAYLOAD };
+        let wire_bytes = bytes as u64 + bytes.div_ceil(unit) as u64 * 52;
+        self.backlog_us() + wire_bytes * 8 / self.pace_mbps.load(Relaxed).max(20)
+    }
+
     /// One encoded access unit; `token` is captured by the caller so frames never leak across sessions.
     /// `encode_done_us`: when the encoder finished it (0: unknown).
-    pub fn send_frame(&self, data: Vec<u8>, key: bool, capture_us: u64, encode_done_us: u64, frame_id: u32, token: u32) {
+    pub fn send_frame(&self, data: Vec<u8>, key: bool, desktop_flag: u8, capture_us: u64, encode_done_us: u64, frame_id: u32, token: u32) {
         self.backlog.fetch_add(data.len() as i64, Relaxed);
         let mut q = self.q.lock().unwrap();
-        q.video.push_back(VideoJob { data, key, capture_us, encode_done_us, frame_id, token });
+        q.video.push_back(VideoJob { data, key, desktop_flag, capture_us, encode_done_us, frame_id, token });
         q.wake = true;
         self.cv.notify_one();
     }
@@ -469,6 +477,7 @@ pub fn raise_priority() {}
 
 /// An access unit kept for NACK retransmits.
 struct Entry {
+    desktop_flag: u8,
     data: Vec<u8>,
     key: bool,
     capture_us: u64,
@@ -595,7 +604,7 @@ impl Sender {
         let s = &mut self.scratch;
         s[0..2].copy_from_slice(&MAGIC.to_le_bytes());
         s[2] = U_VIDEO;
-        s[3] = if e.key { VIDEO_F_KEY } else { 0 } | if e.unit == SMALL_PAYLOAD { VIDEO_F_SMALL } else { 0 };
+        s[3] = e.desktop_flag | (if e.key { VIDEO_F_KEY } else { 0 }) | (if e.unit == SMALL_PAYLOAD { VIDEO_F_SMALL } else { 0 });
         s[4..8].copy_from_slice(&e.token.to_le_bytes());
         s[8..12].copy_from_slice(&e.frame_id.to_le_bytes());
         s[12..14].copy_from_slice(&(idx as u16).to_le_bytes());
@@ -691,6 +700,7 @@ impl Sender {
         let tx_start = now_us();
         let encode_done_us = job.encode_done_us;
         let e = Rc::new(Entry {
+            desktop_flag: job.desktop_flag,
             data: job.data,
             key: job.key,
             capture_us: job.capture_us,

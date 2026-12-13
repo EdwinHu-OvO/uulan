@@ -16,6 +16,8 @@
 
 #[cfg(target_os = "android")]
 mod jni_android;
+mod desktop;
+mod regions;
 
 use serde_json::{json, Value};
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -389,7 +391,12 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
             (sw > 0 && sh > 0).then_some((sw, sh, int("screen_scale", 100) as u16))
         },
     };
-    let c = net::connect(&host, port, &p).map_err(|e| format!("{e:#}"))?;
+    let c = if flag("desktop_updates") {
+        net::connect_desktop(&host, port, &p)
+    } else {
+        net::connect(&host, port, &p)
+    }
+    .map_err(|e| format!("{e:#}"))?;
     #[cfg(unix)]
     let tcp_fd = c.tcp_fd();
     #[cfg(not(unix))]
@@ -444,6 +451,7 @@ pub(crate) fn net_info_impl(s: &NetSession) -> String {
         "file_browse": i.file_browse,
         "cursor_in_video": i.cursor_in_video,
         "telemetry": i.telemetry,
+        "desktop_updates": i.desktop_updates,
         "display_id": i.display_id,
         "displays": displays,
         "host_name": i.host_name,
@@ -1615,14 +1623,26 @@ mod tests {
         assert!(!unsafe { uulan_files_cancel_recv(viewer_id) });
         assert!(!unsafe { uulan_files_cancel_all(viewer_id) });
 
-        // Replacing the file link closes the previous link without clearing the viewer's shelf.
+        // Verify the offer on the live link before detaching it.
+        let offer = viewer_offer_files_impl(viewer_id, &json!([local_file.to_string_lossy()]).to_string()).unwrap();
+        let clip = serde_json::from_str::<Value>(&offer).unwrap()["id"].as_u64().unwrap() as u32;
+        let entries = host_link.list_clip(clip, Duration::from_secs(5)).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].rel, "send_me.txt");
+
+        // The other end observes TCP shutdown asynchronously. Issuing a request
+        // before it sees EOF can race a final reply on Windows.
+        let shelf = viewer_shelf(viewer_id);
         let prev_link = viewer_link(viewer_id).unwrap();
         set_viewer_link(viewer_id, None);
         assert!(prev_link.is_closed());
-        assert!(!host_link.list_clip(
-            serde_json::from_str::<Value>(&viewer_offer_files_impl(viewer_id, &json!([local_file.to_string_lossy()]).to_string()).unwrap()).unwrap()["id"].as_u64().unwrap() as u32,
-            Duration::from_millis(50)
-        ).is_ok()); // link closed, shelf itself still holds entries
+        assert!(Arc::ptr_eq(&shelf, &viewer_shelf(viewer_id)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !host_link.is_closed() {
+            assert!(std::time::Instant::now() < deadline, "peer did not observe file link shutdown");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(host_link.list_clip(clip, Duration::from_millis(50)).is_err());
 
         unsafe { uulan_viewer_file_close(viewer_id) };
         host_link.close();

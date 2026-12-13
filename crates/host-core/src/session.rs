@@ -33,16 +33,25 @@ const TICK: Duration = Duration::from_millis(500);
 pub struct FrameOut {
     udp: Arc<Udp>,
     token: u32,
+    desktop_flag: u8,
 }
 
 impl FrameOut {
     pub fn new(udp: Arc<Udp>, token: u32) -> Self {
-        FrameOut { udp, token }
+        FrameOut { udp, token, desktop_flag: uulan_core::desktop::VIDEO_DESKTOP }
     }
 
     /// One access unit. `capture_us`/`encode_done_us`: `uulan_core::net::now_us` time (0: unknown).
     pub fn send_frame(&self, data: Vec<u8>, key: bool, capture_us: u64, encode_done_us: u64, frame_id: u32) {
-        self.udp.send_frame(data, key, capture_us, encode_done_us, frame_id, self.token);
+        self.udp.send_frame(data, key, 0, capture_us, encode_done_us, frame_id, self.token);
+    }
+
+    pub fn send_desktop(&self, data: Vec<u8>, capture_us: u64, encode_done_us: u64, frame_id: u32) {
+        self.udp.send_frame(data, false, self.desktop_flag, capture_us, encode_done_us, frame_id, self.token);
+    }
+
+    pub fn queued_frame_us(&self, bytes: usize) -> u64 {
+        self.udp.queued_frame_us(bytes)
     }
 
     /// Interleaved s16 PCM.
@@ -227,6 +236,7 @@ pub struct Session {
     host: Arc<dyn Host>,
     server: Weak<Server>,
     udp: Arc<Udp>,
+    legacy_video_flags: bool,
     platform: OnceLock<Arc<dyn HostSession>>,
     files: Mutex<Option<FileLink>>,
     files_cv: Condvar,
@@ -452,7 +462,7 @@ impl Session {
                 }
             }
             T_REQUEST_KEYFRAME => self.link.request_keyframe(),
-            T_SMALL_PACKETS => {
+            T_SMALL_PACKETS if !self.legacy_video_flags => {
                 let on = r.u8() == Some(1);
                 log(format!("viewer asked for {} video packets", if on { "small" } else { "full-size" }));
                 self.udp.set_small_packets(self.link.token, on);
@@ -604,8 +614,12 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     }
     // A viewer whose network died must not hold the send lock (and so the disconnect) for long.
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let fps = hello.fps.clamp(10, server.opts.max_fps);
-    let kbps = hello.kbps.clamp(2_000, server.opts.max_kbps);
+    let stream_caps = hello.grant_stream(host.os(), server.opts.allow_uncapped);
+    let legacy = hello.stream_caps != 0 && hello.stream_caps & CAP_STREAM_TRAILER == 0;
+    let uncapped = stream_caps & CAP_UNCAPPED != 0;
+    let regions = stream_caps & uulan_core::regions::CAP_REGIONS != 0;
+    let fps = if uncapped { UNCAP_RATE_HINT as u32 } else { hello.fps.clamp(10, server.opts.max_fps) };
+    let kbps = hello.kbps.clamp(2_000, server.opts.max_kbps.min(400_000));
     let req = DisplayRequest { display_id: hello.display_id, req: hello.req, fps, screen: hello.screen };
     // If the outgoing session has its displays dark, or holds a virtual display of another
     // size, end it first so this one sees the real displays or can make its own.
@@ -622,6 +636,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         host: host.clone(),
         server: Arc::downgrade(&server),
         udp: server.udp.clone(),
+        legacy_video_flags: legacy,
         platform: OnceLock::new(),
         files: Mutex::new(None),
         files_cv: Condvar::new(),
@@ -690,20 +705,27 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         );
     }
 
-    let req_fps = hello.fps;
+    let fps = if uncapped { platform.display_hz().unwrap_or(fps).clamp(30, 1000) } else { fps };
+    let req_fps = if uncapped { 0 } else { hello.fps };
     let spec = VideoSpec {
+        stream_caps,
         req: hello.req,
         viewport: hello.viewport,
         hevc: hello.hevc,
-        chroma_444: hello.hevc && hello.flags & F_CHROMA_444 != 0,
+        chroma_444: !regions && hello.hevc && hello.flags & F_CHROMA_444 != 0,
         cursor_in_video,
         audio: granted & F_AUDIO != 0,
         rates: Box::new(move |base, size| {
-            let c = AdaptiveController::new(base.0, base.1, req_fps, fps, kbps, 0);
+            let c = AdaptiveController::for_stream(base.0, base.1, req_fps, fps, kbps, 0, regions);
             (c.fps(), effective_kbps(c.kbps(), base, size))
         }),
     };
-    let video = match platform.start_video(spec, FrameOut::new(server.udp.clone(), token)) {
+    let mut out = FrameOut::new(server.udp.clone(), token);
+    if legacy {
+        // Early experimental viewers used bit 1 for desktop updates and had no small packets.
+        out.desktop_flag = VIDEO_F_SMALL;
+    }
+    let video = match platform.start_video(spec, out) {
         Ok(v) => v,
         Err(e) => {
             log(format!("failed to start: {e:#}"));
@@ -725,7 +747,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     if info.chroma_444 {
         granted |= F_CHROMA_444;
     }
-    let ctrl = AdaptiveController::new(info.base.0, info.base.1, req_fps, fps, kbps, now_us());
+    let ctrl = AdaptiveController::for_stream(info.base.0, info.base.1, req_fps, fps, kbps, now_us(), regions);
     let (display_id, display_name) = platform.display();
     let ack = HelloAck {
         token,
@@ -739,22 +761,39 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         displays: platform.displays(),
         name: host.name(),
         os: host.os(),
-        caps: host.caps(),
+        caps: if legacy { stream_caps } else { host.caps() },
     };
     let geometry = Geometry::new(info.native, info.base, info.size, hello.viewport);
     link.cursor_scale.store(geometry.cursor_scale().to_bits(), Relaxed);
-    link.send(T_HELLO_ACK, &ack.encode());
+    let mut payload = ack.encode();
+    if hello.stream_caps & CAP_STREAM_TRAILER != 0 {
+        payload.extend_from_slice(&stream_caps.to_le_bytes());
+    }
+    link.send(T_HELLO_ACK, &payload);
     if telemetry {
         link.send(T_STREAM_TARGETS, &hello::stream_targets(REASON_INIT, ctrl.fps(), ctrl.kbps(), ctrl.revision()));
     }
     link.hello_sent.store(true, Relaxed);
     session.started.store(true, Relaxed);
+    let codec = if stream_caps & uulan_core::regions::CAP_TIERS != 0 {
+        "UHR2"
+    } else if regions {
+        "UHR1"
+    } else if info.chroma_444 {
+        "HEVC_444"
+    } else if info.hevc {
+        "HEVC"
+    } else {
+        "H264"
+    };
     let status = Status {
         peer: ip.to_string(),
         size: info.size,
         fps: ctrl.fps(),
         kbps: ctrl.kbps(),
         hevc: info.hevc,
+        codec,
+        uncapped,
         display: display_name.clone(),
         audio: granted & F_AUDIO != 0,
     };
@@ -764,8 +803,8 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         info.size.1,
         ctrl.fps(),
         ctrl.kbps(),
-        if info.hevc { "HEVC" } else { "H.264" },
-        if info.chroma_444 { " 4:4:4" } else { "" },
+        codec,
+        if uncapped { " uncapped" } else { "" },
         info.encoder,
         info.adapter,
         granted & F_AUDIO != 0,
@@ -782,7 +821,8 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
                 "display": display_name,
                 "width": info.size.0,
                 "height": info.size.1,
-                "codec": match (info.hevc, info.chroma_444) { (true, true) => "HEVC_444", (true, false) => "HEVC", _ => "H264" },
+                "codec": codec,
+                "uncapped": uncapped,
                 "chroma_444": info.chroma_444,
                 "negotiated_fps": fps,
                 "negotiated_kbps": kbps,
@@ -815,6 +855,8 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
             session: session.clone(),
             video,
             adapt: Adaptation::new(ctrl, PaceController::new(server.opts.pace_max_mbps), telemetry),
+            regions,
+            last_sample_us: now_us(),
             geometry,
             hidden: false,
             resize_due: false,
@@ -867,6 +909,8 @@ struct Control {
     geometry: Geometry,
     hidden: bool,
     resize_due: bool,
+    regions: bool,
+    last_sample_us: u64,
     telemetry: bool,
     status: Status,
     ticks: u64,
@@ -1041,6 +1085,23 @@ impl Control {
                 "pace_mbps": self.adapt.pace.mbps(),
             },
         });
+        let d = &v.desktop;
+        let updates = d.atlas + d.inline + d.masked + d.moves + d.full;
+        let sizes = [49152, 196608, 393216, 786432, 1572864, 3145728, 5242880, 61440]
+            .into_iter().zip(d.sizes).filter(|(_, n)| *n > 0)
+            .map(|(pixels, n)| (pixels.to_string(), json!(n))).collect::<serde_json::Map<_,_>>();
+        let sample = now_us().saturating_sub(self.last_sample_us).max(1);
+        let extra = json!({
+            "sample_us": sample, "source_frames": d.source_frames, "display_hz": d.display_hz,
+            "sck_fps": d.source_frames as f64 * 1e6 / sample as f64, "encode_frames": v.encoded,
+            "desktop_updates": d.updates, "desktop_unchanged": d.unchanged,
+            "desktop_prepare_avg_us": d.prepare.avg_us, "desktop_prepare_p95_us": d.prepare.p95_us,
+            "uhr_updates": updates, "uhr1_full": d.full, "uhr1_masked_full": d.masked,
+            "uhr1_inline": d.inline, "uhr1_atlas": d.atlas, "uhr1_moves_only": d.moves,
+            "uhr1_hevc_pixels": d.pixels, "uhr_atlas_sizes": sizes,
+            "uhr1_canvas_pixels": if self.regions { (updates + d.unchanged as u64) * self.geometry.cur.0 as u64 * self.geometry.cur.1 as u64 } else { 0 },
+        });
+        o["host"].as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         if let Some(last) = deltas.last() {
             let r = &last.raw;
             let sum = |f: fn(&TelemetryDelta) -> u32| deltas.iter().map(f).fold(0u32, u32::wrapping_add);
@@ -1050,6 +1111,7 @@ impl Control {
                 "seq": r.seq,
                 "last_frame_id": r.last_frame_id,
                 "interval_ms": r.interval_ms,
+                "reports_ms": sum(|d| d.raw.interval_ms as u32),
                 "clock_valid": clock_valid,
                 "vsync": r.flags & TELEM_F_VSYNC != 0,
                 "tearing": r.flags & TELEM_F_TEARING != 0,
@@ -1112,7 +1174,7 @@ impl Control {
         let now = now_us();
         let host = HostInterval {
             cap_frames: v.captured,
-            enc_frames: v.encoded,
+            enc_frames: v.encoded + v.desktop.updates + v.desktop.unchanged,
             enc_superseded: v.superseded,
             enc_queue: v.enc_queue,
             encode: v.encode,
@@ -1163,6 +1225,7 @@ impl Control {
                     self.publish();
                 }
                 Action::Congest { level, reason } => {
+                    if self.regions { continue; }
                     self.geometry.congest = level;
                     self.resize_due = true;
                     self.try_resize(reason);
@@ -1172,6 +1235,7 @@ impl Control {
         self.try_resize("window");
         if let Some(t) = &self.tlog {
             t.event("interval", self.interval_json(&v, &u, &deltas));
+            self.last_sample_us = now;
         }
 
         let f = &mut self.five;

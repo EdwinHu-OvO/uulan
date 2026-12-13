@@ -1,5 +1,5 @@
-//! Hardware H.264/HEVC encoding through the GPU vendor's Media Foundation encoder (NVENC, AMF,
-//! Quick Sync), fed with NV12 textures straight from the capture device.
+//! FFmpeg hardware HEVC on AMD/NVIDIA, fed with NV12 textures from the capture device.
+//! Native NVENC handles 4:4:4. Media Foundation supplies other codecs and fallback encoders.
 //!
 //! Without one (no graphics driver, VMs, or all of them busy) the Windows software H.264 encoder
 //! takes NV12 pictures in memory instead (`submit_nv12`); UULAN_SOFTWARE_ENCODE=1 forces it.
@@ -73,6 +73,7 @@ struct Inner {
 }
 
 enum Backend {
+    Ffmpeg(super::ffmpeg::FfmpegEncoder),
     Nvenc(super::nvenc::NvencEncoder),
     Mft(MftEncoder),
     Soft(SoftEncoder),
@@ -171,6 +172,7 @@ unsafe fn attr_string(a: &IMFActivate, key: &GUID) -> String {
 /// Lists the hardware encoders (for --host-probe).
 pub fn describe() -> Vec<String> {
     let mut out = super::nvenc::describe();
+    out.push("HEVC: FFmpeg hevc_amf / hevc_nvenc (D3D11, preferred for 4:2:0)".into());
     unsafe {
         for (name, sub) in [("H.264", MFVideoFormat_H264), ("HEVC", MFVideoFormat_HEVC)] {
             for a in enum_hw(sub) {
@@ -316,6 +318,7 @@ impl Encoder {
     pub fn new(
         device: &ID3D11Device,
         vendor: u32,
+        encoder_gpu: &str,
         w: u32,
         h: u32,
         fps: u32,
@@ -330,8 +333,17 @@ impl Encoder {
         if software || software_forced() {
             return Self::software(w, h, fps, kbps, next_id, out, stats);
         }
-        // The native NVENC session is only used where the MFT can't go: 4:4:4. Plain 4:2:0 stays
-        // on the MFT, whose latency is measured (UULAN_NVENC=1 to compare).
+        if super::gpu::requested(encoder_gpu) && want_hevc && !force_mft() {
+            let ff = super::ffmpeg::FfmpegEncoder::new(
+                device, vendor, encoder_gpu, w, h, fps, kbps, next_id.clone(), out.clone(), stats.clone(),
+            ).context("selected encoding GPU")?;
+            let name = ff.name.clone();
+            return Ok(Self {
+                backend: Backend::Ffmpeg(ff), width: w, height: h,
+                hevc: true, chroma_444: false, software: false, name,
+            });
+        }
+        // Preserve the native 4:4:4 path and the explicit backend comparison switches.
         if vendor == 0x10DE && (want_444 || force_nvenc()) && !force_mft() {
             match super::nvenc::NvencEncoder::new(
                 device,
@@ -366,6 +378,34 @@ impl Encoder {
                 Err(e) => {
                     super::log(format!("nvenc 不可用，回退至 Media Foundation MFT: {e:#}"));
                 }
+            }
+        }
+        if want_hevc && !force_mft() && (vendor == 0x1002 || (vendor == 0x10DE && !force_nvenc())) {
+            match super::ffmpeg::FfmpegEncoder::new(
+                device,
+                vendor,
+                encoder_gpu,
+                w,
+                h,
+                fps,
+                kbps,
+                next_id.clone(),
+                out.clone(),
+                stats.clone(),
+            ) {
+                Ok(ff) => {
+                    let name = ff.name.clone();
+                    return Ok(Self {
+                        backend: Backend::Ffmpeg(ff),
+                        width: w,
+                        height: h,
+                        hevc: true,
+                        chroma_444: false,
+                        software: false,
+                        name,
+                    });
+                }
+                Err(error) => super::log(format!("FFmpeg HEVC initialization failed, trying MFT: {error:#}")),
             }
         }
         unsafe {
@@ -533,6 +573,7 @@ impl Encoder {
     /// Waits until the encoder asks for a frame.
     pub fn wait_ready(&self, d: Duration) -> bool {
         match &self.backend {
+            Backend::Ffmpeg(ff) => ff.wait_ready(d),
             Backend::Nvenc(_) | Backend::Soft(_) => true,
             Backend::Mft(m) => {
                 let c = m.inner.credit.lock().unwrap();
@@ -547,6 +588,7 @@ impl Encoder {
 
     pub fn request_keyframe(&self) {
         match &self.backend {
+            Backend::Ffmpeg(ff) => ff.request_keyframe(),
             Backend::Nvenc(n) => n.request_keyframe(),
             Backend::Mft(m) => m.inner.force_key.store(true, Relaxed),
             Backend::Soft(s) => s.force_key.store(true, Relaxed),
@@ -555,6 +597,7 @@ impl Encoder {
 
     pub fn set_rate(&self, fps: u32, kbps: u32) {
         match &self.backend {
+            Backend::Ffmpeg(ff) => ff.set_rate(fps, kbps),
             Backend::Nvenc(n) => n.set_rate(fps, kbps),
             Backend::Mft(m) => {
                 m.inner.frame_dur.store(10_000_000 / fps.max(1) as i64, Relaxed);
@@ -585,6 +628,7 @@ impl Encoder {
 
     pub fn submit(&self, tex: &ID3D11Texture2D, capture_us: u64) -> Result<()> {
         let inner = match &self.backend {
+            Backend::Ffmpeg(ff) => return ff.submit(tex, capture_us),
             Backend::Nvenc(n) => return n.submit(tex, capture_us),
             Backend::Mft(m) => &m.inner,
             Backend::Soft(_) => bail!("the software encoder takes NV12 pictures in memory"),

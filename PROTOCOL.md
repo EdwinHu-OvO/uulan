@@ -40,6 +40,14 @@ u8  type
 
 Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠标指针画进画面、不再发 CursorShape，控制端隐藏自己的指针；没授予的旧版被控端照常发 CursorShape，控制端照常画），bit1 声音，bit2 剪贴板，bit3 (`0x08`, `F_TELEMETRY`) 分阶段延迟遥测与自适应流控，bit4 (`0x10`, `F_FILE_CLIP`) 复制粘贴文件（要同时开了 bit2，且被控端能接文件连接），bit5 (`0x20`, `F_FILE_BROWSE`) 浏览被控端的文件并下载（被控端能接文件连接时给），bit6 (`0x40`, `F_FILE_CLIP_BIDIR`) 双向按需虚拟文件剪贴板（要同时开了 bit2 和 bit4，控制端不再拦截粘贴键，双方对称通告与按需拉取），bit7 (`0x80`, `F_CHROMA_444`) 可选 4:4:4 清晰文字模式（需要双方硬件编解码支持；被控端不支持时不在 granted_flags 授予，自动回退 4:2:0）。granted_flags 是被控端实际开启的功能（向后兼容旧端：旧端忽略未知 bit）。
 
+Hello 可在 viewport 和 screen 之后追加 `u32 stream_caps`。发送时带齐前面的 10 字节可选字段，缺省值填 0。新版控制端将 bit31（`CAP_STREAM_TRAILER`）置 1。下文示例只写低位的编码和帧率能力。
+
+HelloAck 成功载荷在 host_name 后可带 `u8 host_os`（0 macOS，1 Windows）和 `u32 host_caps`（隐私屏、小包传输等主机功能）。若请求设置了 bit31，新版被控端再追加独立的 `u32 stream_caps`，返回协商成功的流能力，未授予时为 0。bit0（`CAP_DESKTOP`）允许视频流混合整帧编码、像素移动和 BGRA 脏矩形更新。Windows 和 macOS 收发端均支持此能力，移动端按普通视频协商。`stream_caps` 的 bit1、bit2 已停用，发送端置零，接收端忽略这两位。
+
+旧实验构建的 Hello 有流能力字段但未设 bit31。此时 HelloAck 在 host_os 后只返回一个编码能力字，视频 bit1 仍表示局部更新，禁用小包。普通旧控制端没有此字段，沿用原有的主机功能协商。
+
+桌面控制端的「不限帧」使用独立能力位 `CAP_UNCAPPED=0x20`，与已有编码能力按位或组合，例如 UHR2 请求 0x38。配置和命令行以 0 表示不限帧，Hello 仍携带正数 240 作为标称值。被控端必须在 HelloAck 确认该位，否则控制端拒绝以不限帧模式连接。协商成功后 HelloAck 和 StreamTargets 的 fps 字段只作硬件、码率与队列时序参考，不对前台采集设置定时限制。Mac 取显示器标称刷新率，Windows 取请求的正数标称值。窗口最小化时仍降至 10 fps。Windows 被控端显式指定 `--max-fps` 时拒绝不限帧请求。
+
 显示器列表：`u8 count`，每项 `u32 id, u16 width, u16 height（像素）, u8 is_main, str8 name`。
 
 被控端同一时间只服务一个控制端：新连接通过密码校验后，旧会话收到 Bye(1) 并被关闭；密码错误的连接不影响当前会话。
@@ -115,7 +123,7 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 
 | type | 方向 | 头之后的内容 |
 |---|---|---|
-| 0x10 Video | H→C | u32 frame_id, u16 idx, u16 count, u64 capture_us（被控端时钟）, payload ≤ 1376 字节；flags bit0=关键帧，bit1=小包（这一帧除最后一片外每片 1176 字节，控制端发过 `0x27 SmallPackets` 才会出现） |
+| 0x10 Video | H→C | u32 frame_id, u16 idx, u16 count, u64 capture_us（被控端时钟）, payload ≤ 1376 字节；flags bit0=关键帧，bit1=小包（这一帧除最后一片外每片 1176 字节，控制端发过 `0x27 SmallPackets` 才会出现），bit2=桌面局部更新，与 bit0 互斥 |
 | 0x11 Hello | C→H | u32 last_frame_id（也作保活，告诉被控端 UDP 回包地址） |
 | 0x12 MouseMove | C→H | u32 seq, u16 x, u16 y（绝对位置，0..65535） |
 | 0x13 Nack | C→H | u32 frame_id, u16 n, n×u16 idx（n=0 表示整帧重发） |
@@ -125,6 +133,47 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 | 0x17 MouseRelative | C→H | u32 seq, i16 dx, i16 dy（游戏模式的原始鼠标位移，不按 seq 丢弃） |
 | 0x18 Audio | H→C | u32 seq, u64 capture_us, u32 sample_rate, u8 channels, u16 frames, 之后是 s16le 交错 PCM；目前固定 48 kHz 立体声，每包 240 帧（5 ms） |
 | 0x19 Telemetry | C→H | 协商 `F_TELEMETRY` 时每 500ms 发送：schema 2 为 112 字节小端（schema 1 为 104 字节，被控端两种都接受）：见下表 |
+
+### HEVC 局部更新 UHR1 与 UHR2
+
+Windows 显式选择时发送 Hello `codec=1`、`stream_caps 低位=0x18`，清除 F_CHROMA_444。bit3 表示 HEVC 局部更新，bit4 表示分档支持。macOS 使用 HEVC Main 4:2:0，仅在双方都支持两位时回送 0x18 并使用 UHR2。对端只支持 0x08 时使用 UHR1。缺少 bit3 时拒绝实验会话。此模式与 UDR1 互斥，码率上限 400 Mbit/s。
+
+完整画面走原有 Annex B 视频包。仅全画布独立帧可以设置 Video.flags bit0，接收方据此重置小图参考链。其他局部更新使用 Video.flags bit2，按 frame_id 组装后解析以下小端结构。首次、丢失参考或分辨率切换都要求完整独立帧。外层 frame_id 对所有尺寸的 HEVC 和不编码的移动指令统一递增。
+
+| 偏移 | 类型 | 内容 |
+|---|---|---|
+| 0 | char[4] | UHR1 或 UHR2，须与协商一致 |
+| 4 | u32 | 上一次发布的画布 ID，必须等于 frame_id − 1（模 2³²）和本地参考 ID |
+| 8, 10 | u16 × 2 | 画布宽、高，必须与会话一致 |
+| 12, 14 | u16 × 2 | 旧画布移动数 M、新像素复制数 N，两者总和 1～8192 |
+| 16 | u8 | 2 仅移动，3 HEVC 小图，4 只采纳标记区的全尺寸 HEVC，5 直接附带压缩 NV12 |
+| 17 | u8 | bit0 仅标记本条 HEVC 码流的独立图像。bit1～3 仅 UHR2 类型 3 使用，指定档位。其余位必须为 0 |
+| 18 | 12 × (M+N) | 先 M 后 N。每条 6 个 u16，依次为源 x、源 y、目的 x、目的 y、宽和高 |
+| 后续 | bytes | 类型 2 为空且 N=0。3、4 为对应解码上下文的单幅 Annex B HEVC。5 为一个无长度前缀的 LZ4 block |
+
+UHR1 目的矩形按 16×16 对齐，UHR2 按 8×8 对齐。小图源坐标按同一网格对齐，最右列和最下行可截短。越界、重叠、参考失配、解析或解码失败时丢弃整次更新，请求完整独立帧。移动的源来自同一份只读旧画布。类型 3 从小图按表取像素。类型 4 的源和目的坐标相同，消费全尺寸解码参考链。类型 5 的整包不超过 4096 字节，两版解压结果均为 UHR1 小图宽度 × 48 字节（32 行 Y 后接 16 行 UV），不改变任一 HEVC 参考链。全尺寸独立帧后首次使用小图必须重新给出小图独立帧。
+
+UHR1 小图尺寸由画布面积确定。≤1048576 为 320×192，≤2304000 为 512×384，≤4608000 为 768×512，≤9216000 为 1024×768，更大为 1536×1024。画布边长上限 8192。UHR2 类型 3 的档位 1～7 依次为 256×192、512×384、768×512、1024×768、1536×1024、2048×1536 和 2560×2048，编码面积必须小于画布。各档和整屏的预测参考链独立。两端按最近提交的顺序保留最多三档，某档首次启用、被淘汰后重新使用或整屏独立刷新后均须用该档独立帧开始。详见 [HEVC 局部更新实现与测试](docs/HEVC_局部更新.md)。
+
+### 桌面矩形更新
+
+`Video.flags bit2` 置位时，把同一 frame_id 的所有 payload 按 idx 拼接后解析。每个分片的 count、flags 和 capture_us 必须一致。载荷所有整数均为小端，矩形使用画面的像素坐标。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| magic | 4 字节 | ASCII `UDR1` |
+| schema | u8 | 1 |
+| base_frame_id | u32 | 应用更新前画布对应的帧号 |
+| width, height | u16 × 2 | 画布尺寸 |
+| move_count, patch_count | u16 × 2 | 移动和脏矩形的数量，合计最多 4096 |
+| moves | move_count 项 | 每项 `u16 src_x, src_y, dst_x, dst_y, width, height` |
+| patches | patch_count 项 | 每项 `u16 x, y, width, height`，随后紧跟 `width × height × 4` 字节逐行紧密排列的 BGRA 像素 |
+
+接收端先把旧画布复制到另一张画布，所有 move 的源区域均从旧画布读取，再按顺序覆盖 patches，最后交换画布。Windows 使用 GPU 纹理，macOS 使用独立的 BGRA CVPixelBuffer，并保留显示队列中的旧画布。这样可以正确处理重叠移动和区域交换。矩形必须非空且完全位于画布内，BGRA 像素合计最多 512 KiB，载荷必须恰好结束于最后一个矩形。
+
+整帧编码和矩形更新共用连续递增的 frame_id、UDP 分片、NACK 与重传历史。发送端等整帧编码结果返回后，根据采集时间戳建立基准画面，再发送引用它的更新。画面相同时跳过发送。接收端按帧号顺序应用更新，base_frame_id 或尺寸不匹配、数据格式错误以及无法补齐丢帧时，请求整帧关键帧并重建画布。分辨率变化会重置基准。
+
+发送端共用 Rust 的 32×32 分块哈希和有限滚动搜索，Windows 还会使用 DXGI 位移提示，保留的移动区域均逐字节验证。全屏滚动优先按扫描线检查，边缘新出现的像素作为脏矩形发送。匹配时间上限为 4ms，像素准备、匹配、序列化和按当前 UDP 发送节奏估算的排队耗时共用 144 FPS 的约 6.94ms 单帧预算。Windows 的 GPU 非阻塞读回最多等待 1ms，macOS 通过 CoreImage 转为 BGRA 并在锁定 CVPixelBuffer 后按剩余预算匹配。超时、变化数据过大或矩形过多时交给整帧编码。系统调度和驱动调用仍可能产生额外耗时。Windows 异步编码器在两个单帧预算内仍未返回基准画面时恢复普通视频流水线。macOS 在独立串行线程完成 FFmpeg 编码，校验输出时间戳后建立基准，编码失败或无输出时重建编码器并请求关键帧。
 
 ### UDP `0x19` Telemetry 载荷（schema 2：112 字节小端）
 
@@ -167,7 +216,7 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 排队 <4 ms 连续两份、且实际用了目标的 60% 以上才升 15%（接近上次降速前的水平时升 4%）。断流只抬高部分 RTT、
 不抬高最小值，所以不会被当成拥塞；起始码率不超过 100 Mbit/s，`StreamTargets`（reason 3）通知新目标。
 
-一帧视频 = 一个 H.264/HEVC Annex-B 访问单元。关键帧前面带 SPS/PPS(/VPS)。frame_id 连续递增。
+普通视频帧的载荷为一个 H.264/HEVC Annex-B 访问单元。关键帧前面带 SPS/PPS(/VPS)。frame_id 连续递增。
 音频不重传：丢一包就是 5 ms 的静音，客户端只保留约 20–40 ms 的缓冲。
 
 ## 设备发现（UDP PORT+2）

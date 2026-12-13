@@ -270,6 +270,8 @@ pub struct Stream {
     pub height: u32,
     pub fps: u32,
     pub kbps: u32,
+    pub hevc_regions: bool,
+    pub region_tiers: bool,
     pub hevc: bool,
     pub chroma_444: bool,
     pub display_id: u32,
@@ -288,6 +290,8 @@ impl Stream {
             height: i.height,
             fps: i.fps,
             kbps: i.bitrate_kbps,
+            hevc_regions: i.hevc_regions,
+            region_tiers: i.region_tiers,
             hevc: i.hevc,
             chroma_444: i.chroma_444,
             display_id: i.display_id,
@@ -483,7 +487,7 @@ fn stream_items(st: &State, out: &mut Vec<Entry>) {
         .map(|r| Entry::cmd(r.label(), Cmd::Resolution(*r), !st.resolution_overridden && s.resolution == *r))
         .collect();
     out.push(Entry::sub("分辨率", Icon::Resolution, items));
-    let items = FPS_CHOICES.iter().map(|f| Entry::cmd(format!("{f} fps"), Cmd::Fps(*f), s.fps == *f)).collect();
+    let items = FPS_CHOICES.iter().map(|f| Entry::cmd(crate::config::fps_label(*f), Cmd::Fps(*f), s.fps == *f)).collect();
     out.push(Entry::sub("帧率", Icon::Fps, items));
     let items = Quality::ALL
         .iter()
@@ -499,9 +503,12 @@ fn stream_items(st: &State, out: &mut Vec<Entry>) {
     out.push(Entry::sub("画质", Icon::Quality, items));
     let items = CodecPref::ALL
         .iter()
+        .filter(|c| **c != CodecPref::HevcRegions || st.viewer == Viewer::Windows)
         .map(|c| {
             let e = Entry::cmd(c.label(), Cmd::Codec(*c), s.codec == *c);
-            if *c == CodecPref::Hevc && !st.hevc_available {
+            if *c == CodecPref::HevcRegions && st.host_os() != OS_MAC {
+                Entry::cmd("HEVC 局部更新（仅支持 Mac 被控端）", Cmd::Codec(*c), false).disabled()
+            } else if matches!(c, CodecPref::Hevc | CodecPref::HevcRegions) && !st.hevc_available {
                 let note = match st.viewer {
                     Viewer::Windows => "（显卡不支持 HEVC 解码）",
                     Viewer::Mac => "（这台 Mac 不能硬件解码）",
@@ -540,8 +547,18 @@ fn file_items(st: &State) -> Vec<Entry> {
     out
 }
 
+fn vsync_entry(s: &Settings) -> Entry {
+    if s.fps == crate::config::FPS_UNCAPPED {
+        Entry::cmd("垂直同步（不限帧时关闭）", Cmd::Vsync, false).disabled()
+    } else {
+        Entry::cmd("垂直同步", Cmd::Vsync, s.vsync)
+    }
+}
+
 fn chroma_444_entry(st: &State) -> Entry {
-    if !st.hevc_444_available {
+    if st.settings.codec == CodecPref::HevcRegions {
+        Entry::cmd("4:4:4 清晰文字（局部更新使用 4:2:0）", Cmd::Chroma444, false).disabled()
+    } else if !st.hevc_444_available {
         Entry::cmd("4:4:4 清晰文字（办公/代码）（显卡不支持 4:4:4 硬件解码）", Cmd::Chroma444, false).disabled()
     } else if st.settings.codec == CodecPref::H264 {
         Entry::cmd("4:4:4 清晰文字（办公/代码）（仅 H.265 支持 4:4:4）", Cmd::Chroma444, false).disabled()
@@ -561,7 +578,7 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             out.push(chroma_444_entry(st));
             out.push(Entry::cmd("光标画进视频", Cmd::CursorInVideo, s.cursor_in_video));
             if v == Viewer::Windows {
-                out.push(Entry::cmd("垂直同步", Cmd::Vsync, s.vsync));
+                out.push(vsync_entry(s));
             }
             out.push(Entry::cmd("刷新画面", Cmd::Refresh, false));
         }
@@ -621,18 +638,17 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             out.push(Entry::sub("组合键", Icon::Keys, combos));
             let mut more = Vec::new();
             if let Some(i) = st.stream {
-                let codec = match (i.hevc, i.chroma_444) {
-                    (true, true) => "HEVC 4:4:4",
-                    (true, false) => "HEVC",
-                    (false, true) => "H.264 4:4:4",
-                    (false, false) => "H.264",
+                let codec = if i.hevc_regions {
+                    crate::net::region_label(i.region_tiers)
+                } else {
+                    crate::net::codec_label(false, i.hevc, i.chroma_444)
                 };
                 more.push(Entry::info(format!(
                     "{}  {}×{} @{}  {}  {:.0} Mbit/s",
                     i.host_name,
                     i.width,
                     i.height,
-                    i.fps,
+                    if s.fps == crate::config::FPS_UNCAPPED { "不限帧".into() } else { i.fps.to_string() },
                     codec,
                     i.kbps as f64 / 1000.0
                 )));
@@ -649,7 +665,7 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
                 more.push(Entry::cmd(st.swap_label(), Cmd::SwapCtrlCmd, s.swap_ctrl_cmd));
             }
             if v == Viewer::Windows {
-                more.push(Entry::cmd("垂直同步", Cmd::Vsync, s.vsync));
+                more.push(vsync_entry(s));
             }
             more.push(Entry::cmd("刷新画面", Cmd::Refresh, false));
             out.push(Entry::sub("更多", Icon::More, more));
@@ -885,7 +901,7 @@ pub fn stream_options_json() -> Value {
             let (width, height) = r.request();
             json!({ "id": r.id(), "label": r.label(), "width": width, "height": height })
         }).collect::<Vec<_>>(),
-        "fps_choices": FPS_CHOICES,
+        "fps_choices": FPS_CHOICES.iter().copied().filter(|&f| f != crate::config::FPS_UNCAPPED).collect::<Vec<_>>(),
         "qualities": Quality::ALL.iter().map(|q| {
             json!({ "id": q.id(), "label": q.label() })
         }).collect::<Vec<_>>(),
@@ -940,6 +956,8 @@ mod tests {
             height: 1440,
             fps: 120,
             kbps: 80_000,
+            hevc_regions: false,
+            region_tiers: false,
             hevc: true,
             chroma_444: false,
             display_id: 2,
@@ -1125,6 +1143,10 @@ mod tests {
     #[test]
     fn apply_says_when_to_reconnect() {
         let mut s = Settings::default();
+        let open = Cmd::Fps(crate::config::FPS_UNCAPPED);
+        assert_eq!(Cmd::from_id(open.id()), Some(open));
+        assert_eq!(apply(open, &mut s, false), Some(true));
+        assert_eq!(crate::config::fps_label(s.fps), "不限帧");
         assert_eq!(apply(Cmd::Fps(60), &mut s, false), Some(true));
         assert_eq!(s.fps, 60);
         assert_eq!(apply(Cmd::Stats, &mut s, false), Some(false));
@@ -1180,6 +1202,27 @@ mod tests {
         let j = ui_json(&state(Viewer::Mac, &s, Some(&two)));
         assert_eq!(j["displays"][1]["id"], Cmd::Display(1).id());
         assert_eq!(j["displays"][1]["current"], true);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn hevc_regions_is_an_independent_windows_preference() {
+        let mut s = Settings { chroma_444: true, ..Settings::default() };
+        let cmd = Cmd::Codec(CodecPref::HevcRegions);
+        assert_eq!(Cmd::from_id(cmd.id()), Some(cmd));
+        assert_eq!(apply(cmd, &mut s, false), Some(true));
+        let mut active=stream(OS_MAC,1);
+        active.hevc_regions=true;
+        active.region_tiers=true;
+        let st=state(Viewer::Windows,&s,Some(&active));
+        let full=menu(MenuKind::Full,&st);
+        assert!(full.iter().any(|e| matches!(e,Entry::Sub{ label,items,..}
+            if label=="更多" && matches!(&items[0],Entry::Item{label,..} if label.contains("HEVC 局部更新 UHR2")))));
+        assert!(matches!(chroma_444_entry(&st),Entry::Item{enabled:false,..}));
+        let p=s.to_params("test",0,None,true);
+        assert!(p.hevc && !p.chroma_444);
+        assert_eq!(apply(Cmd::Codec(CodecPref::Hevc),&mut s,false),Some(true));
+        assert!(s.to_params("test",0,None,true).chroma_444);
     }
 
     #[test]
@@ -1248,7 +1291,7 @@ mod tests {
 
         let opts = stream_options_json();
         assert_eq!(opts["resolutions"].as_array().unwrap().len(), Resolution::ALL.len());
-        assert_eq!(opts["fps_choices"].as_array().unwrap().len(), FPS_CHOICES.len());
+        assert_eq!(opts["fps_choices"], serde_json::json!([30, 60, 90, 120, 144]));
         assert_eq!(opts["qualities"].as_array().unwrap().len(), Quality::ALL.len());
         assert_eq!(opts["codecs"].as_array().unwrap().len(), CodecPref::ALL.len());
         assert_eq!(opts["appearances"].as_array().unwrap().len(), crate::config::Appearance::ALL.len());

@@ -224,14 +224,20 @@ public final class VideoRenderer {
     public let layer = AVSampleBufferDisplayLayer()
     private let queue = DispatchQueue(label: "uulan.viewer.video", qos: .userInteractive)
     private var builder: SampleBuilder
+    #if os(macOS)
+    private var desktop: DesktopVideoDecoder?
+    #endif
     private var needKey = false
     private var requestKeyframe: () -> Void
     private let lock = NSLock()
     private var shown = 0
     private var failures = 0
 
-    public init(hevc: Bool, chroma444: Bool = false, requestKeyframe: @escaping () -> Void) {
+    public init(hevc: Bool, chroma444: Bool = false, desktopUpdates: Bool = false, requestKeyframe: @escaping () -> Void) {
         builder = SampleBuilder(hevc: hevc, chroma444: chroma444)
+        #if os(macOS)
+        desktop = desktopUpdates ? DesktopVideoDecoder() : nil
+        #endif
         self.requestKeyframe = requestKeyframe
         layer.videoGravity = .resizeAspect
         layer.backgroundColor = CGColor(gray: 0, alpha: 1)
@@ -249,7 +255,7 @@ public final class VideoRenderer {
     }
 
     /// Resets decoder state and keyframe callback for an in-place reconnect (codec/resolution change).
-    public func reset(hevc: Bool, chroma444: Bool = false, requestKeyframe: @escaping () -> Void) {
+    public func reset(hevc: Bool, chroma444: Bool = false, desktopUpdates: Bool = false, requestKeyframe: @escaping () -> Void) {
         queue.sync {
             let removeImage = builder.hevc != hevc || builder.chroma444 != chroma444
             if #available(macOS 14.0, iOS 17.0, *) {
@@ -264,6 +270,9 @@ public final class VideoRenderer {
                 }
             }
             builder = SampleBuilder(hevc: hevc, chroma444: chroma444)
+            #if os(macOS)
+            desktop = desktopUpdates ? DesktopVideoDecoder() : nil
+            #endif
             self.requestKeyframe = requestKeyframe
             needKey = false
             lock.lock()
@@ -274,6 +283,12 @@ public final class VideoRenderer {
     }
 
     private func enqueue(_ f: VideoFrame) {
+        #if os(macOS)
+        if let desktop {
+            enqueueDesktop(f, decoder: desktop)
+            return
+        }
+        #endif
         if #available(macOS 14.0, iOS 17.0, *) {
             let r = layer.sampleBufferRenderer
             if r.status == .failed {
@@ -309,4 +324,52 @@ public final class VideoRenderer {
             lock.lock(); shown += 1; lock.unlock()
         }
     }
+
+    #if os(macOS)
+    private func enqueueDesktop(_ frame: VideoFrame, decoder: DesktopVideoDecoder) {
+        let renderer = layer.sampleBufferRenderer
+        if renderer.status == .failed {
+            renderer.flush()
+            decoder.reset()
+            needKey = true
+            lock.lock()
+            failures += 1
+            lock.unlock()
+            requestKeyframe()
+        }
+        if needKey && !frame.key { return }
+        guard let image = decoder.decode(frame, builder: builder), let sample = imageSample(image) else {
+            decoder.reset()
+            needKey = true
+            lock.lock()
+            failures += 1
+            lock.unlock()
+            requestKeyframe()
+            return
+        }
+        needKey = false
+        renderer.enqueue(sample)
+        lock.lock()
+        shown += 1
+        lock.unlock()
+    }
+
+    private func imageSample(_ image: CVPixelBuffer) -> CMSampleBuffer? {
+        var format: CMVideoFormatDescription?
+        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: image,
+                                                           formatDescriptionOut: &format) == noErr, let format else { return nil }
+        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        guard CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: image, formatDescription: format,
+                                                       sampleTiming: &timing, sampleBufferOut: &sample) == noErr,
+              let sample else { return nil }
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0 {
+            let dictionary = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(dictionary, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        }
+        return sample
+    }
+    #endif
 }

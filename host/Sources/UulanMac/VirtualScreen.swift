@@ -18,9 +18,9 @@ final class VirtualScreen {
         var logicalWidth: Int { hiDPI ? pixelWidth / 2 : pixelWidth }
         var logicalHeight: Int { hiDPI ? pixelHeight / 2 : pixelHeight }
         /// macOS remembers a display's resolution and arrangement by vendor and serial: one per
-        /// spec (distinguishing 60 / 120 / 144 Hz), so another spec's never comes back.
+        /// spec (distinguishing 60 / 120 / 144 / 240 Hz), so another spec's never comes back.
         var serial: UInt32 {
-            let hzBits: UInt32 = hz > 120 ? 2 : (hz > 60 ? 1 : 0)
+            let hzBits: UInt32 = hz > 144 ? 3 : (hz > 120 ? 2 : (hz > 60 ? 1 : 0))
             return (hiDPI ? 1 << 31 : 0) | (hzBits << 29) | (UInt32(pixelWidth & 0x7FFF) << 14) | UInt32(pixelHeight & 0x3FFF)
         }
 
@@ -73,7 +73,7 @@ final class VirtualScreen {
     /// The display for a viewer showing the session on `screen` (pixels, scale in percent);
     /// without one (older viewers), the requested stream size, else 1920x1080. When the viewer
     /// explicitly asked for a smaller fixed stream size (`reqW`/`reqH`), fit to it so the GPU
-    /// doesn't render 4K only to downsample to 2K. Supports 60 / 120 / 144 Hz.
+    /// doesn't render 4K only to downsample to 2K. Supports 60 / 120 / 144 / 240 Hz.
     static func spec(screen: (Int, Int, Int)?, reqW: Int, reqH: Int, fps: Int) -> Spec {
         var (w, h, scale) = screen ?? (reqW >= 640 && reqH >= 480 ? (reqW, reqH, 100) : (1920, 1080, 100))
         if reqW >= 640, reqH >= 480, (w > reqW || h > reqH) {
@@ -91,7 +91,7 @@ final class VirtualScreen {
         // height usable on ultrawides like 3840x1080.
         let hiDPI = (scale >= 175 && w / 2 >= 960 && h / 2 >= 540)
             || ((w > 3440 || h > 1800) && h / 2 >= 600)
-        let hz = fps > 120 ? 144 : (fps > 60 ? 120 : 60)
+        let hz = fps > 144 ? 240 : (fps > 120 ? 144 : (fps > 60 ? 120 : 60))
         return Spec(pixelWidth: w, pixelHeight: h, hiDPI: hiDPI, hz: hz)
     }
 

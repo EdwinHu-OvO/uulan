@@ -1,0 +1,4 @@
+module CFFmpeg {
+    header "uulan_ffmpeg.h"
+    export *
+}

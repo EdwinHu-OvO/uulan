@@ -8,9 +8,9 @@
 - **延迟低。** Mac 被控、Windows 控制，三天日常使用（6 小时会话、70 万帧）：2K 级画面 144 fps 时，
   从屏幕采集到对面显示完成的中位数是 8.3 ms；4K HEVC 是 16 ms。控制端解码只要 0.3 ms。
   测法和完整数据见[性能测试](#性能测试)。
-- **画质不设上限。** 原生分辨率或 4K，界面里最高 144 fps（命令行可以更高），码率最高 400 Mbit/s。
+- **画质。** 原生分辨率或 4K，桌面端可选固定帧率或不限帧。视频码率最高 400 Mbit/s。
   不出 B 帧，不攒帧，不设抖动缓冲。
-- **像素不经过 CPU。** 采集、缩放、转色、编码、解码、显示都在 GPU 上做，两端都用硬件编解码。
+- **GPU 视频流水线。** 采集、缩放、转色、视频编码、解码和显示使用 GPU。Windows 和 macOS 收发端会协商矩形更新，限时比较 BGRA 像素，复用移动区域并发送脏矩形，减少整帧编码。
 - **鼠标指针零延迟。** 被控端只发光标形状，控制端用系统硬件光标在本地画，指针移动不等视频帧。
 - **Wi-Fi 下不会越用越糊。** 码控看的是排队延迟，Wi-Fi 网卡偶尔离开信道造成的延迟尖峰不算拥塞；
   Mac 走 Wi-Fi 时还可以在会话期间自动关掉 AWDL。
@@ -25,9 +25,9 @@
 | 方向 | Windows ↔ macOS 互控，同一个程序里既是控制端也是被控端 |
 | 发现 | UDP 广播列出局域网里的设备；可以记住密码，一键连接 |
 | 分辨率 | 原生、4K、1944p、1800p、2K、1080p、720p。按被控端屏幕比例适配，不放大；窗口模式下流的尺寸跟着窗口走 |
-| 帧率 | 30 / 60 / 90 / 120 / 144，命令行可以给任意值 |
-| 编码 | 自动（4K 及以上或开启 4:4:4 时用 HEVC，其余 H.264）/ H.264 / HEVC；可选「4:4:4 清晰文字（办公/代码）」模式（需双方硬件支持） |
-| 画质 | 流畅 / 高清 / 超清 / 原画，或者自定义码率 2–400 Mbit/s |
+| 帧率 | 30 / 60 / 90 / 120 / 144 / 不限帧。命令行可用 `--fps unlimited` 或 `--fps 0` |
+| 编码 | 自动（4K 及以上或开启 4:4:4 时用 HEVC，其余 H.264）/ H.264 / HEVC / [HEVC 局部更新](docs/HEVC_局部更新.md)（实验性，仅 Windows 控制 Mac）。HEVC 可选「4:4:4 清晰文字（办公/代码）」模式，需双方硬件支持 |
+| 画质 | 流畅 / 高清 / 超清 / 原画，或者自定义码率 2–400 Mbit/s，实际值受主机与协商模式限制 |
 | 多显示器 | 会话窗口里每块屏一个标签，点一下原地切过去 |
 | 声音 | 被控端的系统声音，48 kHz 立体声，5 ms 一包 |
 | 剪贴板 | 文本双向同步，自动转换换行符；图片（截图、复制的图片）双向同步，微信输入法的跨设备剪贴板把它换成文件时会放回图片；文件双向虚拟剪贴板：两端复制后均可直接在对端资源管理器 / 访达里用快捷键、右键或菜单「粘贴」按需拉取（Windows 流式无落盘，Mac 延迟承诺并缓存二次粘贴，Mac 单次直接粘贴上限 1 GB；对旧版本保留快捷键粘贴回退） |
@@ -46,8 +46,8 @@
 ```
 被控端                                                                   控制端
 屏幕采集 ─► GPU 缩放、转 NV12 ─► 硬件编码 ─► UDP 分片、按节奏发送 ─► 重组 + NACK ─► 硬件解码 ─► GPU 缩放、转色 ─► 显示
- Mac  ScreenCaptureKit           VideoToolbox                                         Win  Media Foundation / 自带 D3D11VA，D3D11 视频处理器，flip 交换链
- Win  DXGI Desktop Duplication   NVENC / AMF / QSV（Media Foundation）                Mac  VideoToolbox，AVSampleBufferDisplayLayer
+ Mac  ScreenCaptureKit           FFmpeg VideoToolbox                                  Win  Media Foundation / 自带 D3D11VA，D3D11 视频处理器，flip 交换链
+ Win  DXGI Desktop Duplication   FFmpeg AMF / NVENC（HEVC），Media Foundation         Mac  VideoToolbox，AVSampleBufferDisplayLayer
 
 系统声音（ScreenCaptureKit / WASAPI loopback）──► UDP ──────────────────────────► WASAPI / AVAudioEngine
 注入输入（CGEvent / SendInput） ◄── TCP：键盘、按键、滚轮、剪贴板    UDP：鼠标移动、相对位移 ◄── 键盘钩子、Raw Input
@@ -76,7 +76,7 @@
 ### 采集
 
 - **Mac**：ScreenCaptureKit 直接要 4:2:0 的 IOSurface，WindowServer 在 GPU 上转好色，缓冲原样交给
-  VideoToolbox，中间不拷贝。流比屏幕小的时候（比如窗口模式），先按全尺寸采集，再用 Metal 做面积平均缩小：
+  FFmpeg VideoToolbox 编码桥接。矩形匹配通过 CoreImage 转为 BGRA，编码输入继续使用原来的 IOSurface。流比屏幕小的时候（比如窗口模式），先按全尺寸采集，再用 Metal 做面积平均缩小：
   ScreenCaptureKit 自带的缩放在 HiDPI 文字上发虚、有锯齿，面积平均的效果接近在控制端缩放，编码器仍然只编小图。
 - **Windows**：DXGI Desktop Duplication 采集，D3D11 视频处理器一次完成缩放和 BGRA → NV12（BT.709 limited），
   纹理直接喂给硬件编码器。D3D11 设备建在驱动这块屏的显卡上（双显卡笔记本跨卡复制会失败），会话之间复用。
@@ -86,13 +86,11 @@
 
 ### 编码
 
-- 一切为延迟配置：实时模式、不重排、没有 B 帧、`MaxFrameDelayCount = 0`。Mac 上 2560×1600 以内的 H.264
-  用 VideoToolbox 的低延迟码控；HEVC 和更大的画面用普通实时会话，最多两帧同时在编码器里。
-- **永远编最新的一帧。** 编码器忙的时候，新采集的帧直接替换还没开始编的旧帧，不排队。
-  Mac 上第二帧要等当前帧快编完（还剩约 2 ms）才交出去，这段时间里来了更新的帧就换上。
-  4K HEVC 从采集到出码因此从约 23 ms 降到约 14 ms，帧率基本不变。
+- Mac 使用 FFmpeg 的 VideoToolbox 硬件编码器，配置实时、无 B 帧、ABR、GOP 120 和 AQ=0，低延迟补丁让提交和取回码流在同一编码线程完成。码率或帧率变化时重建编码器并请求关键帧。
+- **永远编最新的一帧。** 编码器忙的时候，新采集的帧直接替换还没开始编的旧帧。Mac 编码线程只保留一个待处理采集帧，发送积压时继续替换它。
+- Windows 和 macOS 共用 Rust 的矩形匹配算法。静止画面跳过发送，滚动和窗口移动优先发送像素移动及 BGRA 脏矩形。匹配最多 4 ms，像素准备、匹配、序列化和预计发送排队共用 144 FPS 的约 6.94 ms 预算，超时交给整帧编码。macOS 的 CoreImage 转换和驱动调用仍需在实际机器上测量。
 - Windows 用异步 MFT：编码器要输入时才交一帧，所以每次拿到的都是最新的画面。
-- GOP 设成 6 万帧，不周期性插关键帧，只在开始和丢帧补不回来时才要关键帧。码率峰值限制在平均值的
+- Windows Media Foundation 的 GOP 设成 6 万帧，在开始和丢帧补不回来时请求关键帧。码率峰值限制在平均值的
   1.35 倍（0.5 s 窗口），压住关键帧造成的突发。
 
 ### 传输
@@ -105,6 +103,8 @@
 - UDP 包必须带当前会话的 token，并且来自 TCP 认证过的那个 IP，否则直接丢掉。
 
 ### 码率、帧率和分辨率自适应
+
+**测试帧率上限**时，两端更新后在「设备 → 帧率」选择「不限帧」。会话中也可切换。Mac 采集按系统供帧速度运行，关闭采集定时和自适应降帧。Windows 被控端不再为可见会话设置下一帧截止时间。Windows 控制端暂时禁用垂直同步，切回固定帧率后恢复原偏好。网络拥塞保护、静止跳过、最小化降帧仍生效。实际帧率受显示器和应用刷新、采集、编解码与网络影响。旧端未确认时会明确报错。
 
 被控端每秒评估一次，依据是控制端每 500 ms 回传的遥测（分阶段延迟、丢包、RTT）。
 
@@ -123,7 +123,7 @@
   用自带的 D3D11VA 解码器直接调显卡的 HEVC 硬件解码，什么都不用装。解码结果是留在显存里的 NV12，
   D3D11 视频处理器一次 Blt 完成缩放和转色，交给 flip 模型的交换链。全屏时允许撕裂，不等垂直同步。
   解码和显示在单独的高优先级线程上。
-- **Mac**：VideoToolbox 硬解，AVSampleBufferDisplayLayer 不设时间基，解完立刻显示。
+- **Mac**：VideoToolbox 硬解，AVSampleBufferDisplayLayer 不设时间基，解完立刻显示。协商矩形更新后，使用独立 CVPixelBuffer 合成画布，所有移动均读取上一帧，再覆盖脏矩形。
 - 两端都不设抖动缓冲，帧到了就显示。
 
 ### 输入
@@ -146,8 +146,8 @@
 | 项目 | 上限 | 说明 |
 |---|---|---|
 | 分辨率 | 被控端的原生分辨率 | 不放大 |
-| 帧率 | 界面 144 fps；Mac 被控端最多 144，Windows 被控端最多 240 | 实际一般卡在编码器上 |
-| 码率 | 400 Mbit/s | 大帧发送节奏最高 900 Mbit/s |
+| 帧率 | 固定档最高 144 fps，可选不限帧 | 不限帧时按实际供帧与处理能力运行 |
+| 码率 | 视频最高 400 Mbit/s | 发送节奏最高 900 Mbit/s |
 | 网卡 | 千兆有线最好 | Wi-Fi 看 AP 和信道，见下面的限制第 6 条 |
 
 测试机器上测到的上限：
@@ -273,7 +273,7 @@ Windows 安装包没有代码签名，SmartScreen 提示时点「更多信息 �
 期间重连会继续用这一块。
 
 Windows 被控端也一样：装了系统服务的电脑一块显示器都没有时（显示器深度待机后掉线、拔掉了，或者本来就没接），
-被控端会打开一块「uulan 虚拟显示器」，分辨率、刷新率（最高 144 Hz）和缩放尽量跟控制端匹配，会话结束
+被控端会打开一块「uulan 虚拟显示器」，分辨率、刷新率（不限帧时尝试 240 Hz）和缩放尽量跟控制端匹配，会话结束
 15 秒后关掉。它用的是开源的 [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
 （MIT，SignPath Foundation 签名），随安装包一起提供：装系统服务时一起装上，平时是关着的。第一次装时 Windows
 可能会问要不要安装「SignPath Foundation」发布的设备软件，选「安装」；不装的话服务照常，只是没有这个功能。
@@ -331,7 +331,7 @@ uulan 192.168.1.20 --password 123456 --res 4k --fps 120 --codec auto
 ```
 
 常用参数：`--res native|4k|1944p|1800p|2k|1080p|720p`、`--width W --height H`、`--fps N`、`--bitrate KBPS`、
-`--codec auto|h264|hevc`、`--display ID`、`--no-audio`、`--no-clipboard`、`--cursor-in-video`、`--fullscreen`、`--vsync`、
+`--codec auto|h264|hevc|hevc-regions`（最后一项仅限 Windows 图形界面控制 Mac）、`--display ID`、`--no-audio`、`--no-clipboard`、`--cursor-in-video`、`--fullscreen`、`--vsync`、
 `--discover`（列出局域网里的被控端）、`--headless --seconds N --dump FILE`。没给 `--password` 时用主窗口里记住的密码。
 完整说明见 `uulan --help`。
 
@@ -366,6 +366,8 @@ uulan 192.168.1.20 --password 123456 --res 4k --fps 120 --codec auto
 tools/package-mac.sh
 ```
 
+首次构建会自动下载、校验并编译固定版本的 LGPL FFmpeg，缓存位于 `local/ffmpeg-macos/`。也可通过 `UULAN_FFMPEG_DIR` 指定包含 VideoToolbox 低延迟补丁的同版本 SDK。应用包会携带并签名 FFmpeg 动态库，许可证位于 `Contents/Resources/`，裸二进制的动态库和许可证放在 `dist/` 同目录。
+
 产出 `dist/uulan.app` 和裸二进制 `dist/uulan`。macOS 的屏幕录制、辅助功能权限认的是 bundle id 加签名证书，
 所以发布版和本机编译的开发版用同一张证书：uulan 自己的自签名证书「uulan Release Signing」。CI 从仓库的 Secrets
 `MACOS_SIGN_P12`（p12 的 base64）和 `MACOS_SIGN_P12_PASSWORD` 取它；本机有 `local/signing/uulan-signing.p12`
@@ -392,7 +394,11 @@ GPUI 编译着色器要用其中的 fxc.exe）。打安装包还要 [NSIS 3](htt
 ```
 
 产出 `dist\uulan.exe`（程序本体）和 `dist\uulan-setup.exe`（对外发布的安装包，[installer/uulan.nsi](installer/uulan.nsi)）。
-只要程序本身的话 `cargo build --release -p uulan`，产出 `target\release\uulan.exe`。
+只要程序本身的话 `cargo build --release -p uulan`，产出 `target\release\uulan.exe` 和同目录的 FFmpeg DLL。首次编译会下载并校验固定版本的 Windows x64 FFmpeg SDK，也可用 `UULAN_FFMPEG_DIR` 指定已解压的同版本 SDK。
+
+选择 HEVC 4:2:0 时，Windows 被控端优先在采集设备上使用 FFmpeg `hevc_amf`（AMD）或 `hevc_nvenc`（NVIDIA）。AMD 在 4K@120 时使用 speed、ultralowlatency、CBR、2 Mbit VBV、64 slices、GOP 120 和队列深度 1。码率来自会话设置，例如控制端设置 `--fps 120 --res 4k --codec hevc --bitrate 80000`。被控端日志会显示实际编码器和编码帧率。
+
+Windows 被控端可在「设置 → 被控端编码 → 编码 GPU」中选择输出显卡或其他 AMD、NVIDIA 显卡，选择保存在本机配置中，系统服务同步读取，下次被控连接生效。设置适用于 HEVC 4:2:0，跨显卡传输使用系统内存中的 NV12 staging 纹理。命令行 `--host` 仍支持环境变量，例如先在 PowerShell 中设置 `$env:UULAN_ENCODER_GPU = "amd"`，再运行 `uulan.exe --host --password <密码>`。该变量还支持 `nvidia`、DXGI 适配器编号和 `output`，编号可通过 `uulan.exe --host-probe` 查看。
 安装包的图标 `installer/uulan.ico` 由 `installer/make-ico.py` 从 Mac 版图标生成。
 
 ### Android 和 iOS
@@ -419,6 +425,8 @@ CI 用仓库 Secrets `ANDROID_KEYSTORE`（jks 的 base64）、`ANDROID_KEYSTORE_
 cargo test --workspace
 ```
 
+**实验性 HEVC 局部更新**默认关闭。Windows 在「设备 → 编码」选择「HEVC 局部更新（实验性）」，Mac 正常启动新版被控端。保持普通 HEVC 的 400 Mbit/s 上限，使用 NV12 4:2:0。双方更新后会话统计显示 UHR2。匹配成功的移动直接在接收端复制，其余局部变化最细检查到 8×8，再从七档尺寸中挑一张小图送入 VideoToolbox。旧端显示 UHR1。详细测试、回退条件和统计见[HEVC 局部更新](docs/HEVC_局部更新.md)。
+
 **Mac 本机自测**（不需要第二台电脑，先 `tools/package-mac.sh`）：
 
 ```bash
@@ -427,10 +435,11 @@ tools/selftest-mac.sh
 
 在一个进程里起一个临时被控端（端口 47910，随机密码），用 Mac 控制端的连接代码经 127.0.0.1 连上去，
 像真会话一样采集、编码主显示器，用 VideoToolbox 解码，逐项检查：错误提示（密码错、端口没人听）、
-连接信息、第一帧是关键帧、解码尺寸、光标形状、请求关键帧、统计和 RTT、窗口变小后改尺寸、最小化再恢复、
+连接信息、矩形更新能力协商与接收合成、第一帧是关键帧、解码尺寸、光标形状、请求关键帧、统计和 RTT、窗口变小后改尺寸、最小化再恢复、
 声音格式、被新连接顶替、被控端断开、控制端断开后被控端结束会话、会话对象释放，最后从被控端遥测算延迟中位数
 （采集→交给解码超过 50 ms 算失败）。退出码 0 是全部通过；可选参数是中间推流的秒数（默认 5）。
 报告打在终端，被控端日志在 `~/Library/Logs/uulan/selftest.log`，遥测在同目录的 `selftest-telemetry.jsonl`。
+矩形路径的遥测包含 `desktop_updates`、`desktop_unchanged` 和 `desktop_prepare_avg_us/p95_us/max_us`，可在滚动或拖动窗口时观察发送次数、静止帧跳过次数和像素准备耗时。
 它用 `dist/uulan.app` 自己的屏幕录制权限（从终端运行也一样），不影响正在运行的 uulan、它的 47800 端口和 host.log。
 显示器睡着时会被叫醒，录屏期间菜单栏会出现录屏图标。
 

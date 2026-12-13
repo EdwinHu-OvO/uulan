@@ -10,6 +10,12 @@ pub const SMALL_PAYLOAD: usize = 1176;
 pub const VIDEO_F_KEY: u8 = 1 << 0;
 pub const VIDEO_F_SMALL: u8 = 1 << 1;
 
+/// Hello/HelloAck bit 5. FPS remains a positive codec hint, never a zero divisor.
+pub const CAP_UNCAPPED: u32 = 1 << 5;
+/// Hello: request a separate stream capabilities word after the host features in HelloAck.
+pub const CAP_STREAM_TRAILER: u32 = 1 << 31;
+pub const UNCAP_RATE_HINT: u16 = 240;
+
 // TCP
 pub const T_HELLO: u8 = 0x01;
 pub const T_HELLO_ACK: u8 = 0x02;

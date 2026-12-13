@@ -1,0 +1,22 @@
+uulan uses FFmpeg shared libraries for Windows and macOS hardware video encoding.
+FFmpeg is a trademark of Fabrice Bellard, originator of the FFmpeg project.
+FFmpeg project and source: https://ffmpeg.org/
+
+Windows bundled build: FFmpeg n8.1.3-1018-g945159fc5b, Windows x64, LGPL shared
+Build scripts, configuration and source downloads:
+https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-30-12-45
+https://github.com/FFmpeg-Builds/FFmpeg-Builds
+FFmpeg source revision:
+https://github.com/FFmpeg/FFmpeg/commit/945159fc5b
+
+The macOS LGPL shared build uses the same source revision. Its complete build
+configuration is in tools/build-ffmpeg-mac.sh in the uulan source repository:
+https://github.com/jizizr/uulan
+Local changes are in tools/ffmpeg-videotoolbox.patch. They preserve Apple's HEVC
+4:4:4 profile, apply the configured frame rate and VBV buffer window, select a
+CBR-compatible realtime session, and drain each low-delay frame before returning
+a packet.
+
+See FFmpeg-LICENSE.txt for the bundled build's license.
+The libraries are dynamically linked and may be replaced with ABI-compatible DLLs or dylibs. The macOS replacement must include the
+low-delay output patch required by the synchronous encoding interface.

@@ -520,6 +520,7 @@ impl MacSession {
         let width = v["width"].as_u64().unwrap_or(0) as u32;
         let height = v["height"].as_u64().unwrap_or(0) as u32;
         let fps = v["fps"].as_u64().unwrap_or(0) as u32;
+        let fps_text = if self.req.settings.fps == 0 { "不限帧".to_owned() } else { format!("{fps} fps") };
         let kbps = v["kbps"].as_u64().unwrap_or(0) as u32;
         let hevc = v["hevc"].as_bool().unwrap_or(false);
         let chroma_444 = v["chroma_444"].as_bool().unwrap_or(false);
@@ -581,11 +582,11 @@ impl MacSession {
             "H.264"
         };
         *ctl.status.lock().unwrap() = format!(
-            "{} {}×{} @ {} fps · {} Mbit/s · {}",
+            "{} {}×{} @ {} · {} Mbit/s · {}",
             host_name,
             width,
             height,
-            fps,
+            fps_text,
             kbps / 1000,
             codec_name
         );
@@ -598,6 +599,8 @@ impl MacSession {
             height,
             fps,
             kbps,
+            hevc_regions: false,
+            region_tiers: false,
             hevc,
             chroma_444,
             display_id,
@@ -630,10 +633,10 @@ impl MacSession {
                     });
                 } else if show_switch_toast {
                     self.toast(&format!(
-                        "已切换：{}×{} @ {} fps · {}",
+                        "已切换：{}×{} @ {} · {}",
                         width,
                         height,
-                        fps,
+                        fps_text,
                         codec_name
                     ));
                 }

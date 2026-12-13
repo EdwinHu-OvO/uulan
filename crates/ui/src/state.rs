@@ -574,11 +574,11 @@ impl AppState {
     fn diagnostics_text(&self) -> String {
         let v = &self.cfg.settings;
         let mut s = format!(
-            "允许被控：{}，端口 {}\n控制设置：{:?} {} fps {:?} {:?} 4:4:4={}\n",
+            "允许被控：{}，端口 {}\n控制设置：{:?} {} {:?} {:?} 4:4:4={}\n",
             if self.host_on { "开" } else { "关" },
             self.cfg.host.port,
             v.resolution,
-            v.fps,
+            uulan_core::config::fps_label(v.fps),
             v.quality,
             v.codec,
             v.chroma_444
@@ -767,6 +767,10 @@ impl AppState {
         .detach();
     }
 
+    pub fn host_encoder_gpus(&self) -> Vec<crate::EncoderGpu> {
+        self.host().map_or_else(Vec::new, |h| h.encoder_gpus())
+    }
+
     /// 允许被控 is on but a system permission it needs (macOS: Screen Recording, Accessibility)
     /// is missing: other devices can connect but see nothing, or can't type and click. The app
     /// then opens its window on 本机, which asks for them (also when started in the menu bar).
@@ -832,6 +836,7 @@ impl AppState {
         if self.cfg.host.password.is_empty() {
             self.cfg.host.password = new_password();
         }
+        h.set_encoder_gpu(&self.cfg.host.encoder_gpu);
         let tx = self.tx.clone();
         match h.start(
             self.cfg.host.port,
@@ -888,6 +893,15 @@ impl AppState {
         self.cfg.host.password = pw.to_string();
         if let Some(h) = self.host() {
             h.set_password(pw);
+        }
+        self.cfg.save();
+        cx.notify();
+    }
+
+    pub fn host_set_encoder_gpu(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.cfg.host.encoder_gpu = id.to_string();
+        if let Some(h) = self.host() {
+            h.set_encoder_gpu(id);
         }
         self.cfg.save();
         cx.notify();

@@ -1,0 +1,135 @@
+--- a/libavcodec/videotoolboxenc.c
++++ b/libavcodec/videotoolboxenc.c
+@@ -275,6 +275,7 @@
+     int frames_before;
+     int frames_after;
+     int constant_bit_rate;
++    int low_latency_rate_control;
+ 
+     int allow_sw;
+     int require_sw;
+@@ -377,6 +378,7 @@
+         info = next;
+     }
+ 
++    pthread_cond_broadcast(&vtctx->cv_sample_sent);
+     pthread_mutex_unlock(&vtctx->lock);
+ }
+ 
+@@ -451,9 +453,10 @@
+     }
+ 
+     if (!vtctx->q_head) {
++        int error = vtctx->async_error;
+         pthread_mutex_unlock(&vtctx->lock);
+         *buf = NULL;
+-        return 0;
++        return error;
+     }
+ 
+     info = vtctx->q_head;
+@@ -814,6 +817,8 @@
+     }
+ 
+     if (!sample_buffer) {
++        // A dropped frame still completes the pending submission and wakes its waiter.
++        vtenc_q_push(vtctx, info);
+         return;
+     }
+ 
+@@ -1036,9 +1041,10 @@
+                 compat_keys.kVTProfileLevel_HEVC_Main10_AutoLevel;
+             break;
+         case AV_PROFILE_HEVC_REXT:
+-            // only main42210 is supported, omit depth and chroma subsampling
+-            *profile_level_val =
+-                compat_keys.kVTProfileLevel_HEVC_Main42210_AutoLevel;
++            // Select the existing Apple 8-bit 4:4:4 profile for NV24 hardware frames.
++            *profile_level_val = avctx->sw_pix_fmt == AV_PIX_FMT_NV24
++                                 ? CFSTR("HEVC_Main444_AutoLevel")
++                                 : compat_keys.kVTProfileLevel_HEVC_Main42210_AutoLevel;
+             break;
+     }
+ 
+@@ -1244,7 +1250,7 @@
+     CFNumberRef  one_second;
+     CFArrayRef   data_rate_limits;
+     int64_t      bytes_per_second_value = 0;
+-    int64_t      one_second_value = 0;
++    double       one_second_value = 0;
+     void         *nums[2];
+ 
+     int status = VTCompressionSessionCreate(kCFAllocatorDefault,
+@@ -1340,6 +1346,23 @@
+         return AVERROR_EXTERNAL;
+     }
+ 
++    if (avctx->framerate.num > 0 && avctx->framerate.den > 0) {
++        double frame_rate = av_q2d(avctx->framerate);
++        CFNumberRef frame_rate_num = CFNumberCreate(kCFAllocatorDefault,
++                                                   kCFNumberDoubleType,
++                                                   &frame_rate);
++        if (!frame_rate_num)
++            return AVERROR(ENOMEM);
++        status = VTSessionSetProperty(vtctx->session,
++                                      kVTCompressionPropertyKey_ExpectedFrameRate,
++                                      frame_rate_num);
++        CFRelease(frame_rate_num);
++        if (status) {
++            av_log(avctx, AV_LOG_ERROR, "Error setting expected frame rate: %d\n", status);
++            return AVERROR_EXTERNAL;
++        }
++    }
++
+     if (vtctx->prio_speed >= 0) {
+         status = VTSessionSetProperty(vtctx->session,
+                                       compat_keys.kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+@@ -1351,16 +1374,16 @@
+ 
+     if ((vtctx->codec_id == AV_CODEC_ID_H264 || vtctx->codec_id == AV_CODEC_ID_HEVC)
+             && max_rate > 0) {
+-        bytes_per_second_value = max_rate >> 3;
++        bytes_per_second_value = avctx->rc_buffer_size > 0 ? avctx->rc_buffer_size >> 3 : max_rate >> 3;
+         bytes_per_second = CFNumberCreate(kCFAllocatorDefault,
+                                           kCFNumberSInt64Type,
+                                           &bytes_per_second_value);
+         if (!bytes_per_second) {
+             return AVERROR(ENOMEM);
+         }
+-        one_second_value = 1;
++        one_second_value = avctx->rc_buffer_size > 0 ? (double)avctx->rc_buffer_size / max_rate : 1.0;
+         one_second = CFNumberCreate(kCFAllocatorDefault,
+-                                    kCFNumberSInt64Type,
++                                    kCFNumberDoubleType,
+                                     &one_second_value);
+         if (!one_second) {
+             CFRelease(bytes_per_second);
+@@ -1763,7 +1786,9 @@
+ #endif
+ 
+     // low-latency mode: eliminate frame reordering, follow a one-in-one-out encoding mode
+-    if ((avctx->flags & AV_CODEC_FLAG_LOW_DELAY) &&
++    // Output waiting and Apple's low-latency rate controller are independent choices.
++    if ((avctx->flags & AV_CODEC_FLAG_LOW_DELAY) && vtctx->low_latency_rate_control &&
++        !vtctx->constant_bit_rate &&
+         ((avctx->codec_id == AV_CODEC_ID_H264) || (TARGET_CPU_ARM64 && avctx->codec_id == AV_CODEC_ID_HEVC))) {
+         if (!avctx->bit_rate) {
+             av_log(avctx, AV_LOG_ERROR, "Doesn't support automatic bitrate in low_delay mode, "
+@@ -2635,7 +2660,7 @@
+         goto end_nopkt;
+     }
+ 
+-    status = vtenc_q_pop(vtctx, !frame, &buf, &sei);
++    status = vtenc_q_pop(vtctx, !frame || (avctx->flags & AV_CODEC_FLAG_LOW_DELAY), &buf, &sei);
+     if (status) goto end_nopkt;
+     if (!buf)   goto end_nopkt;
+ 
+@@ -2836,6 +2861,8 @@
+ 
+ #define VE AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_ENCODING_PARAM
+ #define COMMON_OPTIONS \
++    { "low_latency_rate_control", "Enable Apple low-latency rate control for low_delay sessions", \
++        OFFSET(low_latency_rate_control), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VE }, \
+     { "allow_sw", "Allow software encoding", OFFSET(allow_sw), AV_OPT_TYPE_BOOL, \
+         { .i64 = 0 }, 0, 1, VE }, \
+     { "require_sw", "Require software encoding", OFFSET(require_sw), AV_OPT_TYPE_BOOL, \
