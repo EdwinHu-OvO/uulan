@@ -848,13 +848,17 @@ fn video_loop(
                 match tex {
                     Some(tex) => {
                         if let Err(e) = enc.submit(&tex, t) {
-                            if !enc.is_qsv() {
+                            if !enc.falls_back() {
                                 return Err(e);
                             }
-                            // Quick Sync failed mid-stream: the MFT takes over in the same codec
-                            // (its first picture is a keyframe), this picture goes again.
-                            log(format!("qsv: 编码出错（{e:#}），改用 Media Foundation MFT"));
-                            super::qsv::mark_broken();
+                            // Quick Sync or NVENC failed mid-stream: the MFT takes over in the same
+                            // codec, 4:2:0 (its first picture is a keyframe), this picture goes again.
+                            log(format!("{}: 编码出错（{e:#}），改用 Media Foundation MFT", enc.name));
+                            enc.give_up();
+                            if enc.chroma_444 {
+                                ctl.info.lock().unwrap().chroma_444 = false;
+                                ctl.link.chroma(false);
+                            }
                             *enc_slot = None;
                             *enc_slot = Some(Encoder::new(
                                 &cap.device,
