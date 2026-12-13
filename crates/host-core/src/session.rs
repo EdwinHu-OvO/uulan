@@ -842,6 +842,8 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
 /// The 5 s log line's sums.
 #[derive(Default)]
 struct FiveSec {
+    /// Screen changes, when the platform counts them.
+    desktop: Option<u64>,
     cap: u64,
     enc: u64,
     enc_sum_us: u64,
@@ -1175,6 +1177,9 @@ impl Control {
         }
 
         let f = &mut self.five;
+        if let Some(n) = v.desktop {
+            *f.desktop.get_or_insert(0) += n as u64;
+        }
         f.cap += v.captured as u64;
         f.enc += v.encoded as u64;
         f.enc_sum_us += v.encode.sum_us;
@@ -1197,11 +1202,12 @@ impl Control {
             let f = std::mem::take(&mut self.five);
             let c = &self.adapt.ctrl;
             let mut line = format!(
-                "{}x{} target {} fps / {} kbps | capture {:.0} fps | encode {:.0} fps avg {:.1} max {:.1} ms (drop {}, key {}) | capture→send {:.1} ms | send {:.1} Mbit/s, retx {}, err {} | pace {} Mbit/s",
+                "{}x{} target {} fps / {} kbps | {}capture {:.0} fps | encode {:.0} fps avg {:.1} max {:.1} ms (drop {}, key {}) | capture→send {:.1} ms | send {:.1} Mbit/s, retx {}, err {} | pace {} Mbit/s",
                 self.geometry.cur.0,
                 self.geometry.cur.1,
                 c.fps(),
                 c.kbps(),
+                f.desktop.map(|n| format!("desktop {:.0}/s, ", n as f64 / 5.0)).unwrap_or_default(),
                 f.cap as f64 / 5.0,
                 f.enc as f64 / 5.0,
                 f.enc_sum_us as f64 / f.enc.max(1) as f64 / 1000.0,
