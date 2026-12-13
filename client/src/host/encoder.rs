@@ -75,6 +75,7 @@ struct Inner {
 
 enum Backend {
     Nvenc(super::nvenc::NvencEncoder),
+    Qsv(Box<super::qsv::QsvEncoder>),
     Mft(MftEncoder),
     Soft(SoftEncoder),
 }
@@ -202,6 +203,7 @@ unsafe fn attr_string(a: &IMFActivate, key: &GUID) -> String {
 /// Lists the hardware encoders (for --host-probe).
 pub fn describe() -> Vec<String> {
     let mut out = super::nvenc::describe();
+    out.extend(super::qsv::describe());
     unsafe {
         for (name, sub) in [("H.264", MFVideoFormat_H264), ("HEVC", MFVideoFormat_HEVC)] {
             for a in enum_hw(sub) {
@@ -399,6 +401,44 @@ impl Encoder {
                 }
             }
         }
+        let dev_id = unsafe { device_id(device) };
+        let old_igpu = old_intel_igpu(vendor, dev_id);
+        // Intel: the driver's Quick Sync runtime directly, for its low-power mode (Sunshine's way).
+        // The MFT if that fails. An old iGPU only tries H.264 there: its HEVC encoder is the
+        // shader one, and the runtime of those years only had it as a plug-in.
+        if vendor == 0x8086 && !want_444 && super::qsv::enabled() {
+            let codecs: &[bool] = match (want_hevc, old_igpu) {
+                (true, false) => &[true, false],
+                _ => &[false],
+            };
+            match super::qsv::QsvEncoder::new(
+                device,
+                dev_id,
+                old_igpu,
+                w,
+                h,
+                fps,
+                kbps,
+                codecs,
+                next_id.clone(),
+                out.clone(),
+                stats.clone(),
+            ) {
+                Ok(q) => {
+                    let (hevc, name) = (q.hevc, q.name.clone());
+                    return Ok(Encoder {
+                        backend: Backend::Qsv(Box::new(q)),
+                        width: w,
+                        height: h,
+                        hevc,
+                        chroma_444: false,
+                        software: false,
+                        name,
+                    });
+                }
+                Err(e) => super::log(format!("qsv: 不可用，改用 Media Foundation MFT: {e:#}")),
+            }
+        }
         unsafe {
             let mut token = 0u32;
             let mut manager = None;
@@ -409,7 +449,7 @@ impl Encoder {
             let mut errors = Vec::new();
             // HEVC (smaller at the same quality) where the GPU encodes it as fast as H.264; on an
             // old Intel iGPU H.264 first, HEVC only if H.264 can't open (wider than 4096).
-            let h264_first = want_hevc && old_intel_igpu(vendor, device_id(device));
+            let h264_first = want_hevc && old_igpu;
             if h264_first {
                 super::log("encoder: older Intel graphics, H.264 first (its HEVC encoder shares the GPU's shaders)");
             }
@@ -574,7 +614,7 @@ impl Encoder {
     /// Waits until the encoder asks for a frame.
     pub fn wait_ready(&self, d: Duration) -> bool {
         match &self.backend {
-            Backend::Nvenc(_) | Backend::Soft(_) => true,
+            Backend::Nvenc(_) | Backend::Qsv(_) | Backend::Soft(_) => true,
             Backend::Mft(m) => {
                 let c = m.inner.credit.lock().unwrap();
                 if *c > 0 {
@@ -586,9 +626,15 @@ impl Encoder {
         }
     }
 
+    /// Encoding through the Quick Sync runtime (the video loop falls back to the MFT if it fails).
+    pub fn is_qsv(&self) -> bool {
+        matches!(self.backend, Backend::Qsv(_))
+    }
+
     pub fn request_keyframe(&self) {
         match &self.backend {
             Backend::Nvenc(n) => n.request_keyframe(),
+            Backend::Qsv(q) => q.request_keyframe(),
             Backend::Mft(m) => m.inner.force_key.store(true, Relaxed),
             Backend::Soft(s) => s.force_key.store(true, Relaxed),
         }
@@ -597,6 +643,7 @@ impl Encoder {
     pub fn set_rate(&self, fps: u32, kbps: u32) {
         match &self.backend {
             Backend::Nvenc(n) => n.set_rate(fps, kbps),
+            Backend::Qsv(q) => q.set_rate(fps, kbps),
             Backend::Mft(m) => {
                 m.inner.frame_dur.store(10_000_000 / fps.max(1) as i64, Relaxed);
                 if let Some(c) = &m.inner.codec {
@@ -627,6 +674,7 @@ impl Encoder {
     pub fn submit(&self, tex: &ID3D11Texture2D, capture_us: u64) -> Result<()> {
         let inner = match &self.backend {
             Backend::Nvenc(n) => return n.submit(tex, capture_us),
+            Backend::Qsv(q) => return q.submit(tex, capture_us),
             Backend::Mft(m) => &m.inner,
             Backend::Soft(_) => bail!("the software encoder takes NV12 pictures in memory"),
         };

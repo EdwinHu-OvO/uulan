@@ -846,7 +846,33 @@ fn video_loop(
                 };
                 ctl.enc_queue.lock().unwrap().record(now_us().saturating_sub(t));
                 match tex {
-                    Some(tex) => enc.submit(&tex, t)?,
+                    Some(tex) => {
+                        if let Err(e) = enc.submit(&tex, t) {
+                            if !enc.is_qsv() {
+                                return Err(e);
+                            }
+                            // Quick Sync failed mid-stream: the MFT takes over in the same codec
+                            // (its first picture is a keyframe), this picture goes again.
+                            log(format!("qsv: 编码出错（{e:#}），改用 Media Foundation MFT"));
+                            super::qsv::mark_broken();
+                            *enc_slot = None;
+                            *enc_slot = Some(Encoder::new(
+                                &cap.device,
+                                cap.vendor,
+                                cur.0,
+                                cur.1,
+                                fps,
+                                ctl.kbps.load(Relaxed),
+                                hevc,
+                                false,
+                                software,
+                                setup.next_id.clone(),
+                                setup.out.clone(),
+                                ctl.enc_stats.clone(),
+                            )?);
+                            continue;
+                        }
+                    }
                     None => enc.submit_nv12(cap.convert_cpu(cur.0, cur.1)?, t)?,
                 }
                 ctl.captured.fetch_add(1, Relaxed);

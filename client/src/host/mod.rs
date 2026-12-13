@@ -17,6 +17,8 @@ mod input;
 pub(crate) use input::self_elevated;
 mod nvenc;
 mod platform;
+mod qsv;
+mod qsv_sys;
 mod power;
 pub(crate) mod privacy;
 mod reason;
