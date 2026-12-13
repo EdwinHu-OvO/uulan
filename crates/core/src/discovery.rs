@@ -112,14 +112,19 @@ fn local_nets() -> Vec<LocalNet> {
                 || ifa.ifa_netmask.is_null()
                 || (*ifa.ifa_addr).sa_family as i32 != libc::AF_INET
                 || flags & libc::IFF_UP == 0
-                || flags & libc::IFF_LOOPBACK != 0
+                || flags & (libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT) != 0
             {
                 continue;
             }
             let ip = u32::from_be((*(ifa.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr);
             let mask = u32::from_be((*(ifa.ifa_netmask as *const libc::sockaddr_in)).sin_addr.s_addr);
-            // Skip link-local and proxy TUN (198.18.0.0/15) addresses, like the Swift host.
-            if mask == 0 || mask == u32::MAX || ip >> 16 == 0xA9FE || ip >> 17 == 0xC612 >> 1 {
+            // Skip link-local, proxy TUN (198.18.0.0/15), and CGNAT/Tailscale (100.64.0.0/10).
+            if mask == 0
+                || mask == u32::MAX
+                || ip >> 16 == 0xA9FE
+                || ip >> 17 == 0xC612 >> 1
+                || (ip & 0xFFC0_0000) == 0x6440_0000
+            {
                 continue;
             }
             let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy();
@@ -206,7 +211,8 @@ fn local_nets() -> Vec<LocalNet> {
         }
         let mut a = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
         while !a.is_null() {
-            if (*a).OperStatus == IfOperStatusUp {
+            // IF_TYPE_TUNNEL = 131, IF_TYPE_PPP = 23: skip VPN/tunnel adapters.
+            if (*a).OperStatus == IfOperStatusUp && (*a).IfType != 131 && (*a).IfType != 23 {
                 let mut u = (*a).FirstUnicastAddress;
                 while !u.is_null() {
                     let sa = (*u).Address.lpSockaddr;
@@ -214,7 +220,12 @@ fn local_nets() -> Vec<LocalNet> {
                         let sin = &*(sa as *const SOCKADDR_IN);
                         let ip = u32::from_be(sin.sin_addr.S_un.S_addr);
                         let prefix = (*u).OnLinkPrefixLength as u32;
-                        if prefix > 0 && prefix < 31 && (ip >> 24) != 127 && (ip >> 16) != 0xA9FE {
+                        if prefix > 0
+                            && prefix < 31
+                            && (ip >> 24) != 127
+                            && (ip >> 16) != 0xA9FE
+                            && (ip & 0xFFC0_0000) != 0x6440_0000
+                        {
                             let mask = u32::MAX << (32 - prefix);
                             // IF_TYPE_IEEE80211 = 71, IF_TYPE_ETHERNET_CSMACD = 6
                             let kind = match (*a).IfType {
@@ -296,35 +307,123 @@ pub fn discover(port: u16, wait: Duration) -> Vec<Found> {
     discover_with_hosts(port, &[], wait)
 }
 
+fn is_broadcast_ipv4(ip: Ipv4Addr) -> bool {
+    ip == Ipv4Addr::BROADCAST || ip.octets()[3] == 255
+}
+
 /// Broadcasts on `port + 2` and also unicast-probes `saved_hosts` `(host, control_port)` in parallel.
+/// Uses both an unbound `0.0.0.0:0` socket (for saved/VPN hosts like Tailscale) and one socket per
+/// physical local IPv4 interface (so LAN broadcasts still go out each physical NIC when a VPN is active).
+/// Large unicast sweeps (e.g. Android/iOS `/24` probes) are split across multiple sockets and paced
+/// so ARP-pending packets never exhaust a single socket's `SO_SNDBUF` or flood the Wi-Fi TX ring.
 pub fn discover_with_hosts(port: u16, saved_hosts: &[(&str, u16)], wait: Duration) -> Vec<Found> {
     use std::net::ToSocketAddrs;
     let mut found: Vec<Found> = Vec::new();
-    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return found };
-    let _ = sock.set_broadcast(true);
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+    let Ok(default_sock) = UdpSocket::bind("0.0.0.0:0") else { return found };
+    let _ = default_sock.set_broadcast(true);
+    let _ = default_sock.set_nonblocking(true);
     let req = request();
-    let mut dests: Vec<SocketAddrV4> = targets().into_iter().map(|t| SocketAddrV4::new(t, port + 2)).collect();
+
+    let mut seen = std::collections::HashSet::<SocketAddrV4>::new();
+    let mut priority_dests: Vec<SocketAddrV4> = Vec::new();
+    let mut sweep_dests: Vec<SocketAddrV4> = Vec::new();
     let mut hostnames: Vec<(&str, u16)> = Vec::new();
+
+    // Broadcasts and localhost always go first (zero ARP needed).
+    for t in targets() {
+        let addr = SocketAddrV4::new(t, port + 2);
+        if seen.insert(addr) {
+            priority_dests.push(addr);
+        }
+    }
+    let mut saved_unicast_count = 0usize;
     for &(host, hport) in saved_hosts {
         let p = if hport == 0 { port } else { hport }.saturating_add(2);
         if let Ok(ip) = host.trim().parse::<Ipv4Addr>() {
-            dests.push(SocketAddrV4::new(ip, p));
+            let addr = SocketAddrV4::new(ip, p);
+            if !seen.insert(addr) {
+                continue;
+            }
+            // Keep broadcasts and the first 16 saved unicast hosts in the immediate priority list;
+            // larger sweeps (e.g. /24 subnet probes) go into chunked, paced sockets below.
+            if is_broadcast_ipv4(ip) {
+                priority_dests.insert(0, addr);
+            } else if saved_unicast_count < 16 {
+                priority_dests.push(addr);
+                saved_unicast_count += 1;
+            } else {
+                sweep_dests.push(addr);
+            }
         } else {
             hostnames.push((host, p));
         }
     }
-    dests.sort_by_key(|a| (u32::from(*a.ip()), a.port()));
-    dests.dedup();
-    // Send broadcasts and direct IP probes first so offline hostnames never delay discovery.
-    for &t in &dests {
-        let _ = sock.send_to(&req, t);
+
+    let mut channels: Vec<(UdpSocket, Vec<SocketAddrV4>)> = vec![(default_sock, priority_dests)];
+    for n in local_nets() {
+        if let Ok(s) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::from(n.ip), 0)) {
+            let _ = s.set_broadcast(true);
+            let _ = s.set_nonblocking(true);
+            let mut dests = vec![
+                SocketAddrV4::new(Ipv4Addr::BROADCAST, port + 2),
+                SocketAddrV4::new(Ipv4Addr::from(n.ip | !n.mask), port + 2),
+            ];
+            dests.sort_by_key(|a| (u32::from(*a.ip()), a.port()));
+            dests.dedup();
+            channels.push((s, dests));
+        }
+    }
+
+    // Spread large unicast sweeps across chunks of 32 targets per socket so ARP-queued skbs
+    // stay well below Linux/Android's per-socket SO_SNDBUF limit (~90 skbs).
+    let sweep_start = channels.len();
+    for chunk in sweep_dests.chunks(32) {
+        if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
+            let _ = s.set_nonblocking(true);
+            channels.push((s, chunk.to_vec()));
+        }
+    }
+
+    let mut buf = [0u8; 2048];
+    let drain = |channels: &[(UdpSocket, Vec<SocketAddrV4>)], found: &mut Vec<Found>, buf: &mut [u8; 2048]| -> bool {
+        let mut got_any = false;
+        for (sock, _) in channels {
+            while let Ok((n, SocketAddr::V4(from))) = sock.recv_from(buf) {
+                got_any = true;
+                if let Some(f) = parse_reply(&buf[..n], *from.ip()) {
+                    // The same Mac answers once per network it shares with us (e.g. wired and Wi-Fi):
+                    // keep every LAN address, but drop loopback when a LAN address exists.
+                    let same = |x: &Found| x.name == f.name && x.port == f.port;
+                    if found.iter().any(|x| same(x) && x.addr == f.addr) {
+                        continue;
+                    }
+                    if f.addr.is_loopback() && found.iter().any(same) {
+                        continue;
+                    }
+                    if !f.addr.is_loopback() {
+                        found.retain(|x| !(same(x) && x.addr.is_loopback()));
+                    }
+                    found.push(f);
+                }
+            }
+        }
+        got_any
+    };
+
+    let start = Instant::now();
+
+    // 1. Send broadcasts, per-interface NIC probes, and saved hosts immediately.
+    for (sock, dests) in &channels[..sweep_start] {
+        for &t in dests {
+            let _ = sock.send_to(&req, t);
+        }
     }
     for (host, p) in hostnames {
         if let Ok(addrs) = (host, p).to_socket_addrs() {
             for a in addrs {
                 if let SocketAddr::V4(v4) = a {
-                    if !dests.contains(&v4) {
+                    if seen.insert(v4) {
+                        let (ref sock, ref mut dests) = channels[0];
                         let _ = sock.send_to(&req, v4);
                         dests.push(v4);
                     }
@@ -332,33 +431,51 @@ pub fn discover_with_hosts(port: u16, saved_hosts: &[(&str, u16)], wait: Duratio
             }
         }
     }
-    dests.sort_by_key(|a| (u32::from(*a.ip()), a.port()));
-    dests.dedup();
-    let start = Instant::now();
+
+    // 2. Pace large unicast sweeps (16 packets per 8ms) while draining replies so Wi-Fi ARP
+    // queues are never overwhelmed.
+    let send_sweep = |channels: &[(UdpSocket, Vec<SocketAddrV4>)],
+                      found: &mut Vec<Found>,
+                      buf: &mut [u8; 2048],
+                      skip_found: bool| {
+        let mut sent_in_batch = 0usize;
+        for (sock, dests) in &channels[sweep_start..] {
+            for &t in dests {
+                if start.elapsed() >= wait {
+                    return;
+                }
+                if skip_found && found.iter().any(|f| f.addr == *t.ip()) {
+                    continue;
+                }
+                if sock.send_to(&req, t).is_err() {
+                    let _ = drain(channels, found, buf);
+                    std::thread::sleep(Duration::from_millis(8));
+                    let _ = sock.send_to(&req, t);
+                }
+                sent_in_batch += 1;
+                if sent_in_batch >= 16 {
+                    sent_in_batch = 0;
+                    let _ = drain(channels, found, buf);
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+            }
+        }
+    };
+    send_sweep(&channels, &mut found, &mut buf, false);
+
     let mut resent = false;
-    let mut buf = [0u8; 2048];
     while start.elapsed() < wait {
         if !resent && start.elapsed() > wait / 2 {
-            for &t in &dests {
-                let _ = sock.send_to(&req, t); // one retry for lossy Wi-Fi
+            for (sock, dests) in &channels[..sweep_start] {
+                for &t in dests {
+                    let _ = sock.send_to(&req, t); // one retry for lossy Wi-Fi
+                }
             }
+            send_sweep(&channels, &mut found, &mut buf, true);
             resent = true;
         }
-        let Ok((n, SocketAddr::V4(from))) = sock.recv_from(&mut buf) else { continue };
-        if let Some(f) = parse_reply(&buf[..n], *from.ip()) {
-            // The same Mac answers once per network it shares with us (e.g. wired and Wi-Fi):
-            // keep every LAN address, but drop loopback when a LAN address exists.
-            let same = |x: &Found| x.name == f.name && x.port == f.port;
-            if found.iter().any(|x| same(x) && x.addr == f.addr) {
-                continue;
-            }
-            if f.addr.is_loopback() && found.iter().any(same) {
-                continue;
-            }
-            if !f.addr.is_loopback() {
-                found.retain(|x| !(same(x) && x.addr.is_loopback()));
-            }
-            found.push(f);
+        if !drain(&channels, &mut found, &mut buf) {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
     finish(&mut found);
