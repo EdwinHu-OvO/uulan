@@ -157,6 +157,34 @@ void uulan_hs_audio(uint64_t id, const int16_t *pcm, size_t samples, uint8_t cha
                     uint64_t capture_us);
 /// How long the video waiting to be sent takes at the pacing rate.
 uint64_t uulan_hs_backlog_us(uint64_t id);
+
+// HEVC region updates (UulanMac/RegionEncoder.swift): the engine decides what each capture
+// becomes; Swift keeps the captures and the VideoToolbox encoders.
+
+/// An NV12 picture's planes (a locked CVPixelBuffer).
+typedef struct {
+    uint8_t *y;
+    size_t y_stride;
+    uint8_t *uv;
+    size_t uv_stride;
+} UulanNv12;
+/// What the capture `cur` (w×h) becomes, against `prev` (the capture sent last; NULL none).
+/// 0: nothing to send; 1: a packet went out as frame `frame_id`; 2: encode, out[9] = atlas w, h
+/// (0: the whole capture with the full-size encoder), kbps, IDR, up to two atlas sizes to close
+/// first (w, h; 0 none), then the atlas picture's QP (0: the encoder's rate control at kbps).
+uint8_t uulan_hs_region_plan(uint64_t id, const UulanNv12 *prev, const UulanNv12 *cur, uint16_t w, uint16_t h,
+                             bool force_key, uint32_t kbps, uint64_t capture_us, uint32_t frame_id, uint32_t *out);
+/// Copies the changed blocks of `cur` into `atlas` (the planned atlas size).
+bool uulan_hs_region_pack(uint64_t id, const UulanNv12 *cur, uint16_t w, uint16_t h, const UulanNv12 *atlas);
+/// The atlas encoder couldn't be opened or packed: encode the whole capture with the full-size
+/// encoder instead; out[2] = IDR, kbps.
+bool uulan_hs_region_unavailable(uint64_t id, uint32_t *out);
+/// The planned picture's encoder failed (it starts over with an IDR).
+void uulan_hs_region_failed(uint64_t id);
+/// The planned picture's access unit: true if it went out as frame `frame_id`.
+bool uulan_hs_region_finish(uint64_t id, const uint8_t *au, size_t len, bool key, uint64_t capture_us,
+                            uint64_t encode_done_us, uint32_t frame_id);
+
 /// In ls_hs_video_resize, before the new encoder takes a frame: its first frame id and whether it
 /// is 4:4:4 (the viewer hears the new size first).
 void uulan_hs_announce(uint64_t id, uint32_t first_id, bool chroma_444);

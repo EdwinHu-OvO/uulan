@@ -17,6 +17,9 @@ pub struct Hello {
     pub viewport: Option<(u32, u32)>,
     /// Trailer: the screen the viewer shows the session on (pixels, scale in percent).
     pub screen: Option<(u16, u16, u16)>,
+    /// Trailer: stream extensions the viewer can take (`regions::CAP_REGIONS`, `CAP_TIERS`).
+    /// The HelloAck then ends with the ones granted.
+    pub stream: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +49,7 @@ impl Hello {
             (Some(w), Some(h), Some(s)) if w > 0 && h > 0 => Some((w, h, s)),
             _ => None,
         };
+        let stream = r.u32();
         Ok(Hello {
             version,
             req: (w as u32, h as u32),
@@ -57,7 +61,20 @@ impl Hello {
             password,
             viewport,
             screen,
+            stream,
         })
+    }
+
+    /// The stream extensions granted: region updates to an HEVC 4:2:0 viewer of a host that
+    /// can send them (`caps`: the host's CAP_* bits).
+    pub fn grant_stream(&self, caps: u32) -> u32 {
+        use uulan_core::regions::{CAP_REGIONS, CAP_TIERS};
+        let asked = self.stream.unwrap_or(0);
+        if asked & CAP_REGIONS != 0 && self.hevc && self.flags & F_CHROMA_444 == 0 && caps & CAP_HEVC_REGIONS != 0 {
+            asked & (CAP_REGIONS | CAP_TIERS)
+        } else {
+            0
+        }
     }
 
     /// For tests and tools: the bytes a viewer sends.
@@ -77,6 +94,11 @@ impl Hello {
         w.u16(vp.0 as u16).u16(vp.1 as u16);
         if let Some((sw, sh, sc)) = self.screen {
             w.u16(sw).u16(sh).u16(sc);
+        } else if self.stream.is_some() {
+            w.u16(0).u16(0).u16(0);
+        }
+        if let Some(s) = self.stream {
+            w.u32(s);
         }
         w.0
     }
@@ -112,6 +134,8 @@ pub struct HelloAck {
     pub name: String,
     pub os: u8,
     pub caps: u32,
+    /// The stream extensions granted, for a Hello that had the stream trailer.
+    pub stream: Option<u32>,
 }
 
 impl HelloAck {
@@ -130,6 +154,9 @@ impl HelloAck {
         write_displays(&mut w, &self.displays);
         // Trailers: older viewers stop reading before them.
         w.str8(&self.name).u8(self.os).u32(self.caps);
+        if let Some(s) = self.stream {
+            w.u32(s);
+        }
         w.0
     }
 }
@@ -170,8 +197,21 @@ mod tests {
             password: b"pw".to_vec(),
             viewport: Some((1280, 720)),
             screen: Some((2560, 1440, 200)),
+            stream: None,
         };
         assert_eq!(Hello::parse(&h.encode()), Ok(h.clone()));
+        // The stream trailer, with and without a screen.
+        use uulan_core::regions::{CAP_REGIONS, CAP_TIERS};
+        for screen in [None, Some((2560, 1440, 200))] {
+            let s = Hello { screen, stream: Some(CAP_REGIONS | CAP_TIERS), ..h.clone() };
+            assert_eq!(Hello::parse(&s.encode()), Ok(s.clone()));
+            assert_eq!(s.grant_stream(CAP_HEVC_REGIONS | CAP_SMALL_PACKETS), CAP_REGIONS | CAP_TIERS);
+            // Not from a host without it, not for H.264 or 4:4:4.
+            assert_eq!(s.grant_stream(CAP_SMALL_PACKETS), 0);
+            assert_eq!(Hello { hevc: false, ..s.clone() }.grant_stream(CAP_HEVC_REGIONS), 0);
+            assert_eq!(Hello { flags: F_CHROMA_444, ..s.clone() }.grant_stream(CAP_HEVC_REGIONS), 0);
+        }
+        assert_eq!(h.grant_stream(CAP_HEVC_REGIONS), 0);
         let mut old = h.encode();
         old.truncate(old.len() - 10); // a viewer without trailers
         let p = Hello::parse(&old).unwrap();

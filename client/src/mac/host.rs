@@ -13,6 +13,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use uulan_core::files::{self, ClipFiles, Dir};
 use uulan_core::proto::{self, DisplayInfo};
+use uulan_host_core::regions::{Job, RegionCoder, Step};
 use uulan_host_core::{
     self as hc, Clipboard, Copied, Cursor, DisplayRequest, FrameOut, Host, HostSession, Input, LinkSource, Privacy, Refusal,
     Service, SessionLink, Video, VideoInfo, VideoSpec, VideoStats,
@@ -26,7 +27,8 @@ extern "C" {
     fn ls_hs_displays() -> *mut c_char;
     fn ls_hs_open(id: u64, token: u32, fd: i32, peer: *const c_char, display_id: u32, req_w: u32, req_h: u32, fps: u32, sw: u16, sh: u16, sc: u16) -> *mut c_char;
     fn ls_hs_close(id: u64);
-    fn ls_hs_video_start(id: u64, hevc: bool, chroma_444: bool, cursor_in_video: bool, audio: bool) -> *mut c_char;
+    /// `regions`: the region updates granted (VideoSpec::regions; 0: plain video).
+    fn ls_hs_video_start(id: u64, hevc: bool, chroma_444: bool, cursor_in_video: bool, audio: bool, regions: u32) -> *mut c_char;
     fn ls_hs_video_rate(id: u64, fps: u32, kbps: u32);
     fn ls_hs_video_resize(id: u64, w: u32, h: u32, fps: u32, kbps: u32) -> *mut c_char;
     fn ls_hs_video_keyframe(id: u64);
@@ -71,6 +73,17 @@ struct Ctx {
     /// Waiting for the first frame of a resize.
     announce: Mutex<Option<Box<dyn FnOnce(u32, bool) + Send>>>,
     hotkey: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// HEVC region updates (uulan_hs_region_*), once granted.
+    regions: Mutex<Option<Regions>>,
+}
+
+/// The region coder of a session and the picture it is encoding (one at a time, on Swift's
+/// region encoder thread).
+struct Regions {
+    tiered: bool,
+    coder: Option<RegionCoder>,
+    job: Option<Job>,
+    logged_us: u64,
 }
 
 struct Plan {
@@ -155,7 +168,7 @@ impl Host for MacPlatform {
     }
 
     fn caps(&self) -> u32 {
-        proto::legacy_caps(proto::OS_MAC)
+        proto::legacy_caps(proto::OS_MAC) | proto::CAP_HEVC_REGIONS
     }
 
     fn name(&self) -> String {
@@ -183,6 +196,7 @@ impl Host for MacPlatform {
             plan: Mutex::new(None),
             announce: Mutex::new(None),
             hotkey: Mutex::new(None),
+            regions: Mutex::new(None),
         });
         CTXS.lock().unwrap().insert(id, ctx);
         let peer = cstr(&link.peer().map(|p| p.ip().to_string()).unwrap_or_default());
@@ -219,7 +233,13 @@ impl HostSession for MacSession {
         let c = ctx(self.id).ok_or_else(|| anyhow::anyhow!("session stopped during startup"))?;
         *c.video.lock().unwrap() = Some(out);
         *c.plan.lock().unwrap() = Some(Plan { req: spec.req, viewport: spec.viewport, hevc: spec.hevc, rates: spec.rates });
-        let v = json_of(unsafe { ls_hs_video_start(self.id, spec.hevc, spec.chroma_444, spec.cursor_in_video, spec.audio) });
+        if spec.regions != 0 {
+            let tiered = spec.regions & uulan_core::regions::CAP_TIERS != 0;
+            *c.regions.lock().unwrap() = Some(Regions { tiered, coder: None, job: None, logged_us: 0 });
+        }
+        let v = json_of(unsafe {
+            ls_hs_video_start(self.id, spec.hevc, spec.chroma_444, spec.cursor_in_video, spec.audio, spec.regions)
+        });
         if let Some(e) = swift_error(&v) {
             return Err(e);
         }
@@ -232,6 +252,7 @@ impl HostSession for MacSession {
             size: pair(&v["size"]),
             hevc: v["hevc"].as_bool().unwrap_or(spec.hevc),
             chroma_444: v["chroma_444"].as_bool().unwrap_or(false),
+            regions: v["regions"].as_bool().unwrap_or(false),
             encoder: v["encoder"].as_str().unwrap_or("VideoToolbox").to_string(),
             adapter: v["adapter"].as_str().unwrap_or("").to_string(),
         };
@@ -577,6 +598,168 @@ pub unsafe extern "C" fn uulan_hs_frame(id: u64, data: *const u8, len: usize, ke
     if let Some(out) = out {
         out.send_frame(bytes_arg(data, len).to_vec(), key, capture_us, encode_done_us, frame_id);
     }
+}
+
+// ---- HEVC region updates (RegionEncoder.swift) ----
+
+/// An NV12 picture's planes (a locked CVPixelBuffer).
+#[repr(C)]
+pub struct UulanNv12 {
+    y: *mut u8,
+    y_stride: usize,
+    uv: *mut u8,
+    uv_stride: usize,
+}
+
+impl UulanNv12 {
+    /// The planes' bytes for a `w`×`h` picture.
+    unsafe fn planes<'a>(p: *const UulanNv12, w: u16, h: u16) -> Option<(&'a mut [u8], usize, &'a mut [u8], usize)> {
+        let p = p.as_ref()?;
+        let (w, h) = (w as usize, h as usize);
+        let ylen = uulan_core::regions::span(w, h, p.y_stride)?;
+        let uvlen = uulan_core::regions::span(w, h / 2, p.uv_stride)?;
+        if p.y.is_null() || p.uv.is_null() {
+            return None;
+        }
+        Some((std::slice::from_raw_parts_mut(p.y, ylen), p.y_stride, std::slice::from_raw_parts_mut(p.uv, uvlen), p.uv_stride))
+    }
+
+    unsafe fn view<'a>(p: *const UulanNv12, w: u16, h: u16) -> Option<uulan_core::regions::Nv12<'a>> {
+        let (y, ys, uv, uvs) = Self::planes(p, w, h)?;
+        uulan_core::regions::Nv12::new(y, ys, uv, uvs, w, h)
+    }
+}
+
+fn region_log(r: &mut Regions, now: u64) {
+    if now.saturating_sub(r.logged_us) >= 5_000_000 {
+        if let Some(c) = &mut r.coder {
+            if r.logged_us != 0 {
+                hc::log(format!("regions: {} qp {}", c.take_stats().summary(), c.qp()));
+            } else {
+                c.take_stats();
+            }
+        }
+        r.logged_us = now;
+    }
+}
+
+/// What the capture `cur` (`w`×`h`) becomes, against `prev`: the capture sent last (null when
+/// none). Returns 0: nothing to send; 1: a packet was sent as frame `frame_id`; 2: encode, with
+/// `out` (9 values): the atlas width and height (0: the whole capture, full-size encoder), kbps,
+/// whether it must be an IDR, up to two atlas sizes to close first (width, height; 0 none), then
+/// the atlas picture's QP (0: the encoder's rate control at kbps).
+#[no_mangle]
+pub unsafe extern "C" fn uulan_hs_region_plan(
+    id: u64,
+    prev: *const UulanNv12,
+    cur: *const UulanNv12,
+    w: u16,
+    h: u16,
+    force_key: bool,
+    kbps: u32,
+    capture_us: u64,
+    frame_id: u32,
+    out: *mut u32,
+) -> u8 {
+    let Some(c) = ctx(id) else { return 0 };
+    let Some(cur) = UulanNv12::view(cur, w, h) else { return 0 };
+    let prev = UulanNv12::view(prev, w, h);
+    let mut g = c.regions.lock().unwrap();
+    let Some(r) = g.as_mut() else { return 0 };
+    if r.coder.as_ref().is_none_or(|c| c.size() != (w, h)) {
+        r.coder = Some(RegionCoder::new(w, h, r.tiered));
+    }
+    let now = uulan_core::net::now_us();
+    region_log(r, now);
+    let coder = r.coder.as_mut().unwrap();
+    match coder.plan(prev, cur, force_key, kbps, now) {
+        Step::Still => 0,
+        Step::Packet(bytes) => {
+            coder.commit(frame_id);
+            drop(g);
+            let out = c.video.lock().unwrap().clone();
+            if let Some(out) = out {
+                out.send_region(bytes, capture_us, uulan_core::net::now_us(), frame_id);
+            }
+            1
+        }
+        Step::Encode(job) => {
+            let o = std::slice::from_raw_parts_mut(out, 9);
+            o.fill(0);
+            let (aw, ah) = job.atlas.unwrap_or((0, 0));
+            o[..4].copy_from_slice(&[aw as u32, ah as u32, job.kbps, job.key as u32]);
+            for (i, &(cw, ch)) in job.close.iter().take(2).enumerate() {
+                o[4 + 2 * i] = cw as u32;
+                o[5 + 2 * i] = ch as u32;
+            }
+            o[8] = job.qp as u32;
+            r.job = Some(job);
+            2
+        }
+    }
+}
+
+/// Copies the changed blocks of `cur` into `atlas` (the planned atlas size).
+#[no_mangle]
+pub unsafe extern "C" fn uulan_hs_region_pack(id: u64, cur: *const UulanNv12, w: u16, h: u16, atlas: *const UulanNv12) -> bool {
+    let Some(c) = ctx(id) else { return false };
+    let g = c.regions.lock().unwrap();
+    let Some(Regions { coder: Some(coder), job: Some(job), .. }) = g.as_ref() else { return false };
+    let Some((aw, ah)) = job.atlas else { return false };
+    let (Some(cur), Some((y, ys, uv, uvs))) = (UulanNv12::view(cur, w, h), UulanNv12::planes(atlas, aw, ah)) else { return false };
+    coder.pack(job, cur, y, ys, uv, uvs)
+}
+
+/// The atlas encoder couldn't be opened (or packed): the picture goes to the full-size encoder
+/// instead; `out` gets whether it must be an IDR, and its kbps.
+#[no_mangle]
+pub unsafe extern "C" fn uulan_hs_region_unavailable(id: u64, out: *mut u32) -> bool {
+    let Some(c) = ctx(id) else { return false };
+    let mut g = c.regions.lock().unwrap();
+    let Some(Regions { coder: Some(coder), job: Some(job), .. }) = g.as_mut() else { return false };
+    coder.unavailable(job, uulan_core::net::now_us());
+    let o = std::slice::from_raw_parts_mut(out, 2);
+    o.copy_from_slice(&[job.key as u32, job.kbps]);
+    true
+}
+
+/// The planned picture's encoder failed: it starts over with an IDR.
+#[no_mangle]
+pub extern "C" fn uulan_hs_region_failed(id: u64) {
+    let Some(c) = ctx(id) else { return };
+    let mut g = c.regions.lock().unwrap();
+    if let Some(Regions { coder: Some(coder), job: job @ Some(_), .. }) = g.as_mut() {
+        coder.failed(&job.take().unwrap());
+    }
+}
+
+/// The planned picture's access unit: sent as frame `frame_id` (true), or not (an IDR was due and
+/// this isn't one: the encoder starts over).
+#[no_mangle]
+pub unsafe extern "C" fn uulan_hs_region_finish(
+    id: u64,
+    au: *const u8,
+    len: usize,
+    key: bool,
+    capture_us: u64,
+    encode_done_us: u64,
+    frame_id: u32,
+) -> bool {
+    let Some(c) = ctx(id) else { return false };
+    let mut g = c.regions.lock().unwrap();
+    let Some(Regions { coder: Some(coder), job: job @ Some(_), .. }) = g.as_mut() else { return false };
+    let Some(p) = coder.finish(job.take().unwrap(), bytes_arg(au, len), key) else { return false };
+    coder.commit(frame_id);
+    drop(g);
+    let out = c.video.lock().unwrap().clone();
+    if let Some(out) = out {
+        if p.region {
+            out.send_region(p.data, capture_us, encode_done_us, frame_id);
+        } else {
+            out.send_frame(p.data, p.key, capture_us, encode_done_us, frame_id);
+        }
+    }
+    true
 }
 
 /// Interleaved s16 PCM, `samples` values in all.

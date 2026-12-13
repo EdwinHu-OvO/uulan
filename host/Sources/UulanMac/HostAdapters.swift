@@ -80,11 +80,13 @@ final class HostSessionAdapter {
 
     // video
     private var capture: ScreenCapture?
-    private var encoder: VideoEncoder?
+    private var encoder: FrameEncoder?
     private let sink = EncoderSink()
     private var output: VideoEncoder.Output?
     private var hasDownscaler = false
     private var hevc = false
+    /// HEVC region updates (RegionEncoder) instead of plain video.
+    private var regions = false
     private var chroma444 = false
     private var cursorInVideo = false
     private var nativeW = 0, nativeH = 0, widthPts = 0
@@ -181,7 +183,7 @@ final class HostSessionAdapter {
 
     /// Capture at the session size (`base`), encode at the stream size; for 4:2:0 the sink
     /// area-averages the picture down (crisp, ~+4 ms), otherwise WindowServer scales it.
-    func startVideo(hevc: Bool, chroma444 want444: Bool, cursorInVideo: Bool, audio: Bool) throws -> [String: Any] {
+    func startVideo(hevc: Bool, chroma444 want444: Bool, cursorInVideo: Bool, audio: Bool, regions: UInt32) throws -> [String: Any] {
         // Right after a wake ScreenCaptureKit can take a moment to list the display again.
         var displays = try ScreenCapture.shareableDisplays()
         for _ in 0..<15 where !displays.contains(where: { $0.displayID == displayID }) {
@@ -208,10 +210,10 @@ final class HostSessionAdapter {
                 uulan_hs_frame(id, b.baseAddress, b.count, key, conv(cap), conv(encDone), fid)
             }
         }
-        let enc = try VideoEncoder(width: w, height: h, fps: fps, bitrateKbps: kbps,
-                                   hevc: hevc, chroma444: hevc && want444, output: output)
+        let enc = try makeEncoder(width: w, height: h, fps: fps, kbps: kbps, hevc: hevc, chroma444: hevc && want444,
+                                  regions: hevc && regions != 0, firstFrameId: 1, output: output)
         let actual444 = enc.chroma444
-        enc.sendBacklogUs = { uulan_hs_backlog_us(id) }
+        let regionsOn = enc is RegionEncoder
         sink.set(enc)
         let inj = InputInjector(displayID: display.displayID, scrollScale: 0.4)
 
@@ -258,6 +260,7 @@ final class HostSessionAdapter {
             self.output = output
             self.hevc = hevc
             self.chroma444 = actual444
+            self.regions = regionsOn
             self.cursorInVideo = cursorInVideo
             self.hasDownscaler = scaler != nil
             nativeW = pw; nativeH = ph; widthPts = display.width
@@ -273,12 +276,32 @@ final class HostSessionAdapter {
         if (w, h) != (baseW, baseH) && sckScales(cap) {
             cap.updateSize(width: w, height: h)
         }
-        let codec = hevc ? (actual444 ? "HEVC 4:4:4" : "HEVC") : "H.264"
+        let codec = hevc ? (regionsOn ? "HEVC regions" : actual444 ? "HEVC 4:4:4" : "HEVC") : "H.264"
         return [
             "native": [pw, ph], "base": [baseW, baseH], "size": [w, h],
-            "hevc": hevc, "chroma_444": actual444,
+            "hevc": hevc, "chroma_444": actual444, "regions": regionsOn,
             "encoder": "VideoToolbox \(codec)", "adapter": displayName,
         ]
+    }
+
+    /// The encoder for the stream; region updates fall back to plain video (the viewer takes both).
+    private func makeEncoder(width w: Int, height h: Int, fps: Int, kbps: Int, hevc: Bool, chroma444: Bool, regions: Bool,
+                             firstFrameId: UInt32, output: @escaping VideoEncoder.Output) throws -> FrameEncoder {
+        let id = self.id
+        let offset = clockOffset
+        var enc: FrameEncoder?
+        if regions {
+            do {
+                enc = try RegionEncoder(id: id, width: w, height: h, fps: fps, bitrateKbps: kbps, firstFrameId: firstFrameId,
+                                        engineUs: { $0 > offset ? $0 - offset : 0 })
+            } catch {
+                log("HEVC regions unavailable (\(error)), plain HEVC instead")
+            }
+        }
+        let e = try enc ?? VideoEncoder(width: w, height: h, fps: fps, bitrateKbps: kbps, hevc: hevc, chroma444: chroma444,
+                                        firstFrameId: firstFrameId, output: output)
+        e.sendBacklogUs = { uulan_hs_backlog_us(id) }
+        return e
     }
 
     /// Whether WindowServer scales the capture to the stream size (rather than the sink).
@@ -310,6 +333,7 @@ final class HostSessionAdapter {
     func resize(width w: Int, height h: Int, fps: Int, kbps: Int) throws {
         lock.lock()
         let old = self.encoder, cap = self.capture, output = self.output, hevc = self.hevc, want444 = self.chroma444
+        let regions = self.regions
         lock.unlock()
         guard let old, let cap, let output else { return }
         // Stop feeding the old encoder, let it finish, and continue its frame ids.
@@ -317,10 +341,9 @@ final class HostSessionAdapter {
         old.invalidate()
         let firstId = old.nextId
         // On failure the engine ends the session.
-        let enc = try VideoEncoder(width: w, height: h, fps: fps, bitrateKbps: kbps,
-                                   hevc: hevc, chroma444: want444, firstFrameId: firstId, output: output)
+        let enc = try makeEncoder(width: w, height: h, fps: fps, kbps: kbps, hevc: hevc, chroma444: want444,
+                                  regions: regions, firstFrameId: firstId, output: output)
         let id = self.id
-        enc.sendBacklogUs = { uulan_hs_backlog_us(id) }
         lock.lock()
         if stopped { lock.unlock(); enc.invalidate(); return }
         encoder = enc
@@ -757,11 +780,12 @@ public func ls_hs_close(_ id: UInt64) {
 /// Capture + encode. JSON {native, base, size: [w, h], hevc, chroma_444, encoder, adapter} or
 /// {error, viewer}.
 @_cdecl("ls_hs_video_start")
-public func ls_hs_video_start(_ id: UInt64, _ hevc: Bool, _ chroma444: Bool, _ cursorInVideo: Bool, _ audio: Bool)
-    -> UnsafeMutablePointer<CChar>? {
+public func ls_hs_video_start(_ id: UInt64, _ hevc: Bool, _ chroma444: Bool, _ cursorInVideo: Bool, _ audio: Bool,
+                              _ regions: UInt32) -> UnsafeMutablePointer<CChar>? {
     guard let s = session(id) else { return jsonCString(["error": "session stopped during startup", "viewer": ViewerReason.replaced]) }
     do {
-        return jsonCString(try s.startVideo(hevc: hevc, chroma444: chroma444, cursorInVideo: cursorInVideo, audio: audio))
+        return jsonCString(try s.startVideo(hevc: hevc, chroma444: chroma444, cursorInVideo: cursorInVideo, audio: audio,
+                                            regions: regions))
     } catch {
         log("failed to start: \(error)")
         return errorJSON(error, when: "开始推流时")
@@ -928,7 +952,7 @@ func ipString(_ sAddr: UInt32) -> String {
 /// Holds the current encoder for the capture callback.
 final class EncoderSink {
     private let lock = NSLock()
-    private var enc: VideoEncoder?
-    func set(_ e: VideoEncoder?) { lock.lock(); enc = e; lock.unlock() }
-    func get() -> VideoEncoder? { lock.lock(); defer { lock.unlock() }; return enc }
+    private var enc: FrameEncoder?
+    func set(_ e: FrameEncoder?) { lock.lock(); enc = e; lock.unlock() }
+    func get() -> FrameEncoder? { lock.lock(); defer { lock.unlock() }; return enc }
 }

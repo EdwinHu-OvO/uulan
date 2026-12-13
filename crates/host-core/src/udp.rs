@@ -44,7 +44,8 @@ struct Peer {
 
 struct VideoJob {
     data: Vec<u8>,
-    key: bool,
+    /// VIDEO_F_KEY, VIDEO_F_REGION.
+    flags: u8,
     capture_us: u64,
     encode_done_us: u64,
     frame_id: u32,
@@ -284,10 +285,12 @@ impl Udp {
 
     /// One encoded access unit; `token` is captured by the caller so frames never leak across sessions.
     /// `encode_done_us`: when the encoder finished it (0: unknown).
-    pub fn send_frame(&self, data: Vec<u8>, key: bool, capture_us: u64, encode_done_us: u64, frame_id: u32, token: u32) {
+    /// `flags`: VIDEO_F_KEY, VIDEO_F_REGION.
+    pub fn send_frame(&self, data: Vec<u8>, flags: u8, capture_us: u64, encode_done_us: u64, frame_id: u32, token: u32) {
         self.backlog.fetch_add(data.len() as i64, Relaxed);
         let mut q = self.q.lock().unwrap();
-        q.video.push_back(VideoJob { data, key, capture_us, encode_done_us, frame_id, token });
+        let flags = flags & (VIDEO_F_KEY | VIDEO_F_REGION);
+        q.video.push_back(VideoJob { data, flags, capture_us, encode_done_us, frame_id, token });
         q.wake = true;
         self.cv.notify_one();
     }
@@ -470,7 +473,7 @@ pub fn raise_priority() {}
 /// An access unit kept for NACK retransmits.
 struct Entry {
     data: Vec<u8>,
-    key: bool,
+    flags: u8,
     capture_us: u64,
     frame_id: u32,
     token: u32,
@@ -595,7 +598,7 @@ impl Sender {
         let s = &mut self.scratch;
         s[0..2].copy_from_slice(&MAGIC.to_le_bytes());
         s[2] = U_VIDEO;
-        s[3] = if e.key { VIDEO_F_KEY } else { 0 } | if e.unit == SMALL_PAYLOAD { VIDEO_F_SMALL } else { 0 };
+        s[3] = e.flags | if e.unit == SMALL_PAYLOAD { VIDEO_F_SMALL } else { 0 };
         s[4..8].copy_from_slice(&e.token.to_le_bytes());
         s[8..12].copy_from_slice(&e.frame_id.to_le_bytes());
         s[12..14].copy_from_slice(&(idx as u16).to_le_bytes());
@@ -692,7 +695,7 @@ impl Sender {
         let encode_done_us = job.encode_done_us;
         let e = Rc::new(Entry {
             data: job.data,
-            key: job.key,
+            flags: job.flags,
             capture_us: job.capture_us,
             frame_id: job.frame_id,
             token: job.token,

@@ -42,7 +42,13 @@ impl FrameOut {
 
     /// One access unit. `capture_us`/`encode_done_us`: `uulan_core::net::now_us` time (0: unknown).
     pub fn send_frame(&self, data: Vec<u8>, key: bool, capture_us: u64, encode_done_us: u64, frame_id: u32) {
-        self.udp.send_frame(data, key, capture_us, encode_done_us, frame_id, self.token);
+        let flags = if key { VIDEO_F_KEY } else { 0 };
+        self.udp.send_frame(data, flags, capture_us, encode_done_us, frame_id, self.token);
+    }
+
+    /// A region packet (`regions::RegionCoder::finish`; only once `VideoSpec::regions` is set).
+    pub fn send_region(&self, data: Vec<u8>, capture_us: u64, encode_done_us: u64, frame_id: u32) {
+        self.udp.send_frame(data, VIDEO_F_REGION, capture_us, encode_done_us, frame_id, self.token);
     }
 
     /// Interleaved s16 PCM.
@@ -559,6 +565,24 @@ pub(crate) fn refuse_off(mut stream: TcpStream, why: &str) {
     }
 }
 
+fn codec_name(info: &VideoInfo) -> &'static str {
+    match (info.hevc, info.chroma_444, info.regions) {
+        (true, _, true) => "HEVC regions",
+        (true, true, _) => "HEVC 4:4:4",
+        (true, false, _) => "HEVC",
+        _ => "H.264",
+    }
+}
+
+fn codec_id(info: &VideoInfo) -> &'static str {
+    match (info.hevc, info.chroma_444, info.regions) {
+        (true, _, true) => "HEVC_REGIONS",
+        (true, true, _) => "HEVC_444",
+        (true, false, _) => "HEVC",
+        _ => "H264",
+    }
+}
+
 fn random_token() -> u32 {
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
@@ -691,8 +715,10 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     }
 
     let req_fps = hello.fps;
+    let stream = hello.grant_stream(host.caps());
     let spec = VideoSpec {
         req: hello.req,
+        regions: stream,
         viewport: hello.viewport,
         hevc: hello.hevc,
         chroma_444: hello.hevc && hello.flags & F_CHROMA_444 != 0,
@@ -740,6 +766,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         name: host.name(),
         os: host.os(),
         caps: host.caps(),
+        stream: hello.stream.map(|_| if info.regions { stream } else { 0 }),
     };
     let geometry = Geometry::new(info.native, info.base, info.size, hello.viewport);
     link.cursor_scale.store(geometry.cursor_scale().to_bits(), Relaxed);
@@ -759,13 +786,12 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         audio: granted & F_AUDIO != 0,
     };
     log(format!(
-        "session started for {ip}: {display_name} {}x{}@{} {} kbps (cap {fps} fps, {kbps} kbps) {}{} via {} on {} audio={} clipboard={} file_clip={} bidir={} cursor_in_video={cursor_in_video} telemetry={telemetry}",
+        "session started for {ip}: {display_name} {}x{}@{} {} kbps (cap {fps} fps, {kbps} kbps) {} via {} on {} audio={} clipboard={} file_clip={} bidir={} cursor_in_video={cursor_in_video} telemetry={telemetry}",
         info.size.0,
         info.size.1,
         ctrl.fps(),
         ctrl.kbps(),
-        if info.hevc { "HEVC" } else { "H.264" },
-        if info.chroma_444 { " 4:4:4" } else { "" },
+        codec_name(&info),
         info.encoder,
         info.adapter,
         granted & F_AUDIO != 0,
@@ -782,7 +808,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
                 "display": display_name,
                 "width": info.size.0,
                 "height": info.size.1,
-                "codec": match (info.hevc, info.chroma_444) { (true, true) => "HEVC_444", (true, false) => "HEVC", _ => "H264" },
+                "codec": codec_id(&info),
                 "chroma_444": info.chroma_444,
                 "negotiated_fps": fps,
                 "negotiated_kbps": kbps,
