@@ -600,6 +600,7 @@ impl MacSession {
             kbps,
             hevc,
             chroma_444,
+            regions: false,
             display_id,
             displays,
             decoder: None,

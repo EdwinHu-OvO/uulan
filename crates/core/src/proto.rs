@@ -6,9 +6,11 @@ pub const MAX_PAYLOAD: usize = 1376;
 /// Video bytes per fragment once the viewer asked for small packets (T_SMALL_PACKETS): 1200 bytes
 /// of UDP payload, which fits a path with an MTU of 1280.
 pub const SMALL_PAYLOAD: usize = 1176;
-/// U_VIDEO flags: the frame is a keyframe; its fragments carry SMALL_PAYLOAD bytes each.
+/// U_VIDEO flags: the frame is a keyframe; its fragments carry SMALL_PAYLOAD bytes each; it is
+/// a region packet (`regions`: HEVC 局部更新, only once granted in HelloAck).
 pub const VIDEO_F_KEY: u8 = 1 << 0;
 pub const VIDEO_F_SMALL: u8 = 1 << 1;
+pub const VIDEO_F_REGION: u8 = 1 << 2;
 
 // TCP
 pub const T_HELLO: u8 = 0x01;
@@ -238,6 +240,8 @@ pub const CAP_VIRTUAL_DISPLAY: u32 = 1 << 7;
 pub const CAP_INPUT_BLOCKED: u32 = 1 << 8;
 /// T_VIEWPORT: the stream follows the viewer's window size.
 pub const CAP_STREAM_RESIZE: u32 = 1 << 9;
+/// HEVC region updates (`regions`), granted per session through the Hello's stream trailer.
+pub const CAP_HEVC_REGIONS: u32 = 1 << 10;
 
 /// What a host that sends no capability field can do.
 pub fn legacy_caps(host_os: u8) -> u32 {

@@ -1,7 +1,25 @@
-//! HEVC region updates. Compare the original NV12 captures, never the lossy
-//! HEVC reference pictures. A move reads the viewer's previous canvas exactly once.
+//! HEVC region updates (HEVC 局部更新, UHR2): the host sends only the parts of the screen that
+//! changed, and the viewer keeps the whole picture (its canvas) and pastes them in.
+//!
+//! The host compares each capture with the one before (the original NV12, never the lossy HEVC
+//! reference pictures) in 32 px blocks, then refines the changed ones to 8 or 16 px. Blocks that
+//! moved (a scroll, a dragged window) are copied on the viewer's canvas (`moves`); the rest are
+//! packed into an atlas picture of one of seven sizes, each with its own HEVC stream (`copies`).
+//! A caret or a few glyphs go uncompressed in the packet (LZ4, `Inline`); too many changes go as
+//! a full-size HEVC picture of which only the changed blocks are pasted (`Masked`).
+//!
+//! Wire format of a region packet (a video frame with `VIDEO_F_REGION`), little endian:
+//! `"UHR2"`, base frame id u32, canvas w u16, h u16, moves u16, copies u16, route u8,
+//! flags u8 (bit 0: the atlas picture is an IDR, bits 1-3: atlas tier 1..=7), then
+//! moves + copies × (src x u16, src y u16, dst x, y, w, h u16), then the payload: one HEVC access
+//! unit (atlas, masked) or the LZ4 block (inline). The frame id is always base + 1.
+//! (UHR1, one atlas size and a 16 px grid, is the contributor's first version: still parsed.)
 use crate::proto::{Reader, Writer};
 use std::collections::HashMap;
+
+/// Hello stream-capability bits (see `net::hello`): region updates, and in seven atlas sizes.
+pub const CAP_REGIONS: u32 = 8;
+pub const CAP_TIERS: u32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
@@ -13,35 +31,26 @@ pub struct Rect {
 
 impl Rect {
     pub fn valid(self, width: u16, height: u16) -> bool {
-        self.w > 0
-            && self.h > 0
-            && self.x as u32 + self.w as u32 <= width as u32
-            && self.y as u32 + self.h as u32 <= height as u32
+        self.w > 0 && self.h > 0 && self.x as u32 + self.w as u32 <= width as u32 && self.y as u32 + self.h as u32 <= height as u32
     }
 
-    pub(crate) fn write(self, w: &mut Writer) {
+    fn write(self, w: &mut Writer) {
         w.u16(self.x).u16(self.y).u16(self.w).u16(self.h);
     }
 
-    pub(crate) fn read(r: &mut Reader<'_>) -> Option<Self> {
-        Some(Self {
-            x: r.u16()?,
-            y: r.u16()?,
-            w: r.u16()?,
-            h: r.u16()?,
-        })
+    fn read(r: &mut Reader<'_>) -> Option<Self> {
+        Some(Self { x: r.u16()?, y: r.u16()?, w: r.u16()?, h: r.u16()? })
     }
 }
 
+/// `dst` on the canvas comes from (`src_x`, `src_y`): of the canvas before (a move) or of the
+/// atlas picture (a copy).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Move {
     pub src_x: u16,
     pub src_y: u16,
     pub dst: Rect,
 }
-
-pub const CAP_REGIONS: u32 = 8;
-pub const CAP_TIERS: u32 = 16;
 const BLOCK: usize = 32;
 // Stable wire IDs, smallest first. Every dimension is a multiple of 32.
 // Never allocate from untrusted bitstream dimensions.
@@ -106,8 +115,8 @@ impl Plan {
         }
     }
 
-    /// Swift fills bit 0 of byte 17 after encoding and appends exactly one Annex B access
-    /// unit. A local intra picture cannot repair the independent desktop canvas.
+    /// The packet's header. The encoder's side sets bit 0 of byte 17 for an IDR atlas picture
+    /// and appends exactly one Annex B access unit. An atlas IDR doesn't reset the canvas.
     pub fn header(&self, base: u32, w: u16, h: u16) -> Vec<u8> {
         let mut out = Writer::with_capacity(18 + (self.moves.len() + self.copies.len()) * 12);
         out.bytes(if self.tier.is_some() {
@@ -403,11 +412,10 @@ fn motion(prev: Nv12, cur: Nv12, dirty: &[Rect]) -> Option<(i32, i32)> {
                 {
                     continue;
                 }
+                // Count every sample: repeated text (code, tables) gives a wrong vector its
+                // first dozen votes before the true one, which then wins by far.
                 let v = votes.entry(d).or_default();
                 *v += 1;
-                if *v >= 12 {
-                    return Some(d);
-                }
                 if *v > best.0 {
                     best = (*v, Some(d));
                 }

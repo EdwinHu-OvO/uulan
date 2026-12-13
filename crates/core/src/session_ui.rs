@@ -38,6 +38,8 @@ pub enum Cmd {
     Audio,
     Clipboard,
     CursorInVideo,
+    /// HEVC region updates on / off.
+    Regions,
     SwapCtrlCmd,
     Vsync,
     Stats,
@@ -108,6 +110,7 @@ impl Cmd {
             Cmd::SuperScreen(k) => ID_SUPER_SCREEN + k as u32,
             Cmd::PickPrivacyImage => 1517,
             Cmd::ClearPrivacyImage => 1518,
+            Cmd::Regions => 1519,
             Cmd::Combo(k) => ID_COMBO + k as u32,
             Cmd::Minimize => 1700,
             Cmd::Disconnect => 1701,
@@ -143,6 +146,7 @@ impl Cmd {
             _ if at(ID_SUPER_SCREEN, SUPER_SCREENS.len()).is_some() => Cmd::SuperScreen(at(ID_SUPER_SCREEN, SUPER_SCREENS.len())?),
             1517 => Cmd::PickPrivacyImage,
             1518 => Cmd::ClearPrivacyImage,
+            1519 => Cmd::Regions,
             _ if at(ID_COMBO, 100).is_some() => Cmd::Combo(at(ID_COMBO, 100)?),
             1700 => Cmd::Minimize,
             1701 => Cmd::Disconnect,
@@ -272,6 +276,8 @@ pub struct Stream {
     pub kbps: u32,
     pub hevc: bool,
     pub chroma_444: bool,
+    /// HEVC region updates.
+    pub regions: bool,
     pub display_id: u32,
     pub displays: Vec<DisplayInfo>,
     /// Hardware decoder (Windows only).
@@ -290,6 +296,7 @@ impl Stream {
             kbps: i.bitrate_kbps,
             hevc: i.hevc,
             chroma_444: i.chroma_444,
+            regions: i.regions,
             display_id: i.display_id,
             displays: i.displays.clone(),
             decoder,
@@ -550,6 +557,17 @@ fn chroma_444_entry(st: &State) -> Entry {
     }
 }
 
+fn regions_entry(st: &State) -> Entry {
+    const NAME: &str = "HEVC 局部更新（实验性，4K 高帧率）";
+    if !st.can(proto::CAP_HEVC_REGIONS) {
+        Entry::cmd(&format!("{NAME}（需要新版 Mac 被控端）"), Cmd::Regions, false).disabled()
+    } else if st.settings.codec == CodecPref::H264 {
+        Entry::cmd(&format!("{NAME}（仅 H.265）"), Cmd::Regions, false).disabled()
+    } else {
+        Entry::cmd(NAME, Cmd::Regions, st.settings.hevc_regions)
+    }
+}
+
 pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
     let s = st.settings;
     let v = st.viewer;
@@ -559,6 +577,9 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             stream_items(st, &mut out);
             out.push(Entry::Separator);
             out.push(chroma_444_entry(st));
+            if v == Viewer::Windows {
+                out.push(regions_entry(st));
+            }
             out.push(Entry::cmd("光标画进视频", Cmd::CursorInVideo, s.cursor_in_video));
             if v == Viewer::Windows {
                 out.push(Entry::cmd("垂直同步", Cmd::Vsync, s.vsync));
@@ -622,6 +643,7 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             let mut more = Vec::new();
             if let Some(i) = st.stream {
                 let codec = match (i.hevc, i.chroma_444) {
+                    _ if i.regions => "HEVC 局部更新",
                     (true, true) => "HEVC 4:4:4",
                     (true, false) => "HEVC",
                     (false, true) => "H.264 4:4:4",
@@ -817,6 +839,16 @@ pub fn apply(cmd: Cmd, s: &mut Settings, game: bool) -> Option<bool> {
         }
         Cmd::Chroma444 => {
             s.chroma_444 = !s.chroma_444;
+            if s.chroma_444 {
+                s.hevc_regions = false;
+            }
+            true
+        }
+        Cmd::Regions => {
+            s.hevc_regions = !s.hevc_regions;
+            if s.hevc_regions {
+                s.chroma_444 = false;
+            }
             true
         }
         Cmd::SwapCtrlCmd => {
@@ -942,6 +974,7 @@ mod tests {
             kbps: 80_000,
             hevc: true,
             chroma_444: false,
+            regions: false,
             display_id: 2,
             displays: (1..=displays as u32)
                 .map(|id| DisplayInfo { id, width: 2560, height: 1440, main: id == 1, name: format!("D{id}") })

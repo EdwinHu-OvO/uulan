@@ -42,6 +42,8 @@ pub struct Params {
     /// The screen the session is shown on: physical pixels and scale in percent (100 = 1x). A host
     /// with no display of its own (its monitor is off or unplugged) makes a virtual one this size.
     pub screen: Option<(u16, u16, u16)>,
+    /// Ask for HEVC region updates (`regions`; a viewer that composes them: Windows).
+    pub regions: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -75,6 +77,8 @@ pub struct SessionInfo {
     pub host_os: u8,
     /// CAP_* bits (HelloAck trailer after the OS; `legacy_caps` for older hosts).
     pub caps: u32,
+    /// The host sends HEVC region updates (asked for with `Params::regions`, granted).
+    pub regions: bool,
 }
 
 impl SessionInfo {
@@ -86,6 +90,8 @@ impl SessionInfo {
 pub struct Frame {
     pub id: u32,
     pub key: bool,
+    /// A region packet (`regions::Update`), not an access unit.
+    pub region: bool,
     pub data: Vec<u8>,
     /// Capture time translated to the client clock (None until clock sync converges).
     pub capture_us: Option<u64>,
@@ -943,12 +949,17 @@ fn hello(p: &Params) -> Vec<u8> {
         .bytes(pw);
     let viewport = p.viewport.filter(|v| v.0 > 0 && v.1 > 0);
     let screen = p.screen.filter(|s| s.0 > 0 && s.1 > 0);
-    if viewport.is_some() || screen.is_some() {
+    if viewport.is_some() || screen.is_some() || p.regions {
         let (vw, vh) = viewport.unwrap_or((0, 0));
         w.u16(vw).u16(vh);
     }
-    if let Some((sw, sh, scale)) = screen {
+    if screen.is_some() || p.regions {
+        let (sw, sh, scale) = screen.unwrap_or((0, 0, 0));
         w.u16(sw).u16(sh).u16(scale);
+    }
+    // The stream trailer: the HelloAck then ends with what was granted.
+    if p.regions {
+        w.u32(crate::regions::CAP_REGIONS | crate::regions::CAP_TIERS);
     }
     w.0
 }
@@ -996,6 +1007,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             host_name: String::new(),
             host_os: OS_MAC,
             caps: 0,
+            regions: false,
         })
         .and_then(|mut info| {
             let granted = r.u8()?;
@@ -1012,6 +1024,8 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             info.host_name = r.str8()?;
             info.host_os = r.u8().unwrap_or(OS_MAC);
             info.caps = r.u32().unwrap_or_else(|| legacy_caps(info.host_os));
+            let stream = if p.regions { r.u32().unwrap_or(0) } else { 0 };
+            info.regions = stream & crate::regions::CAP_TIERS != 0 && info.hevc && !info.chroma_444;
             Some(info)
         })
     };
@@ -1131,6 +1145,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     }
 
     let (mut rx, frame_rx) = UdpRx::new(udp, host_udp, info.token, info.telemetry, input.clone(), audio.clone(), stop, notices);
+    rx.regions = info.regions;
     if std::env::var_os("UULAN_SMALL_PACKETS").is_some() || SMALL_PACKET_HOSTS.lock().unwrap().contains(&addr.ip()) {
         rx.ask_small_packets(now_us());
     }
@@ -1243,6 +1258,7 @@ struct Asm {
     data: Vec<u8>,
     last_len: usize,
     key: bool,
+    region: bool,
     cap: u64,
     first_seen: u64,
     last_nack: u64,
@@ -1272,6 +1288,7 @@ impl Asm {
             data: Vec::new(),
             last_len: 0,
             key: false,
+            region: false,
             cap: 0,
             first_seen: now,
             last_nack: 0,
@@ -1319,6 +1336,8 @@ impl Asm {
 }
 
 struct UdpRx {
+    /// Region packets were granted: others are dropped.
+    regions: bool,
     sock: UdpSocket,
     host: SocketAddr,
     token: u32,
@@ -1395,6 +1414,7 @@ impl UdpRx {
     ) -> (Self, Receiver<Frame>) {
         let (tx, frames) = channel();
         let rx = UdpRx {
+            regions: false,
             sock,
             host,
             token,
@@ -1701,8 +1721,9 @@ impl UdpRx {
     fn on_video(&mut self, fid: u32, idx: u16, count: u16, flags: u8, cap: u64, payload: &[u8]) {
         let key = flags & VIDEO_F_KEY != 0;
         let small = flags & VIDEO_F_SMALL != 0;
+        let region = flags & VIDEO_F_REGION != 0;
         let unit = if small { SMALL_PAYLOAD } else { MAX_PAYLOAD };
-        if count == 0 || idx >= count || payload.len() > unit {
+        if count == 0 || idx >= count || payload.len() > unit || (region && (key || !self.regions)) {
             return;
         }
         if small {
@@ -1740,7 +1761,7 @@ impl UdpRx {
             }
         }
         let i = idx as usize;
-        if a.count != count || a.unit != unit || a.have[i] {
+        if a.count != count || a.unit != unit || a.have[i] || (a.got > 0 && (a.key != key || a.region != region)) {
             return;
         }
         if a.nacked_at[i] != 0 {
@@ -1751,6 +1772,7 @@ impl UdpRx {
         a.hi = a.hi.max(idx + 1);
         a.last_rx_alive = alive;
         a.key = key;
+        a.region = region;
         a.cap = cap;
         let off = i * unit;
         a.data[off..off + payload.len()].copy_from_slice(payload);
@@ -1837,7 +1859,7 @@ impl UdpRx {
         }
         self.stats.record_frame_rx();
         self.last_delivered = id;
-        let f = Frame { id, key: a.key, data, capture_us, first_pkt_us, assembled_us, had_nack };
+        let f = Frame { id, key: a.key, region: a.region, data, capture_us, first_pkt_us, assembled_us, had_nack };
         if self.sink.is_none() {
             self.sink = self.sink_slot.take();
         }
@@ -2355,6 +2377,7 @@ mod tests {
             swap_ctrl_cmd: true,
             viewport: None,
             screen: None,
+            regions: false,
         }
     }
 
