@@ -167,8 +167,9 @@ impl HostSession for WinSession {
             enc_stats: Arc::new(EncStats::default()),
             captured: AtomicU64::new(0),
             superseded: AtomicU64::new(0),
+            desktop: AtomicU64::new(0),
             enc_queue: Mutex::new(StageSampler::new(256)),
-            base: Mutex::new([0; 5]),
+            base: Mutex::new([0; 6]),
         });
         let (tx, rx) = sync_channel(1);
         {
@@ -436,9 +437,12 @@ struct VideoCtl {
     captured: AtomicU64,
     /// Pictures that were due but replaced by a newer one while the encoder had no room.
     superseded: AtomicU64,
+    /// Times the desktop changed (Desktop Duplication's accumulated frames): whether a low frame
+    /// rate is the screen not changing or the pipeline not keeping up.
+    desktop: AtomicU64,
     enc_queue: Mutex<StageSampler>,
-    /// Counters at the last take_stats: captured, superseded, encoded, keyframes, encode µs.
-    base: Mutex<[u64; 5]>,
+    /// Counters at the last take_stats: captured, superseded, encoded, keyframes, encode µs, desktop.
+    base: Mutex<[u64; 6]>,
 }
 
 impl VideoCtl {
@@ -479,6 +483,7 @@ impl Video for WinVideo {
             s.frames.load(Relaxed),
             s.keyframes.load(Relaxed),
             s.encode_us_sum.load(Relaxed),
+            c.desktop.load(Relaxed),
         ];
         let mut base = c.base.lock().unwrap();
         let d: Vec<u64> = now.iter().zip(base.iter()).map(|(a, b)| a.wrapping_sub(*b)).collect();
@@ -492,6 +497,7 @@ impl Video for WinVideo {
             encoded: d[2] as u32,
             keyframes: d[3] as u32,
             dropped: 0,
+            desktop: Some(d[5] as u32),
             enc_queue: c.enc_queue.lock().unwrap().take(),
             encode: uulan_host_core::stats::StageSummary::from_sum(d[2], enc_sum, 0),
             capture_delay: Default::default(),
@@ -767,6 +773,7 @@ fn video_loop(
             None => 16,
         };
         let got = cap.acquire(timeout)?;
+        ctl.desktop.fetch_add(std::mem::take(&mut cap.updates), Relaxed);
         ctl.link.secure_desktop(cap.secure_desktop);
         if let Some(t) = got {
             // Only a picture the encoder had no room for is superseded. One replaced before it
@@ -839,7 +846,33 @@ fn video_loop(
                 };
                 ctl.enc_queue.lock().unwrap().record(now_us().saturating_sub(t));
                 match tex {
-                    Some(tex) => enc.submit(&tex, t)?,
+                    Some(tex) => {
+                        if let Err(e) = enc.submit(&tex, t) {
+                            if !enc.is_qsv() {
+                                return Err(e);
+                            }
+                            // Quick Sync failed mid-stream: the MFT takes over in the same codec
+                            // (its first picture is a keyframe), this picture goes again.
+                            log(format!("qsv: 编码出错（{e:#}），改用 Media Foundation MFT"));
+                            super::qsv::mark_broken();
+                            *enc_slot = None;
+                            *enc_slot = Some(Encoder::new(
+                                &cap.device,
+                                cap.vendor,
+                                cur.0,
+                                cur.1,
+                                fps,
+                                ctl.kbps.load(Relaxed),
+                                hevc,
+                                false,
+                                software,
+                                setup.next_id.clone(),
+                                setup.out.clone(),
+                                ctl.enc_stats.clone(),
+                            )?);
+                            continue;
+                        }
+                    }
                     None => enc.submit_nv12(cap.convert_cpu(cur.0, cur.1)?, t)?,
                 }
                 ctl.captured.fetch_add(1, Relaxed);

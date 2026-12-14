@@ -171,6 +171,9 @@ pub struct VideoStats {
     pub superseded: u32,
     pub dropped: u32,
     pub keyframes: u32,
+    /// Times the screen changed, where the platform can tell (Windows): with `captured` it tells
+    /// a still screen from a pipeline that can't keep up.
+    pub desktop: Option<u32>,
     /// Waiting for the encoder.
     pub enc_queue: StageSummary,
     /// In the encoder.

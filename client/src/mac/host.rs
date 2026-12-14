@@ -338,6 +338,7 @@ impl Video for MacVideo {
             superseded: a[2] as u32,
             dropped: a[3] as u32,
             keyframes: a[4] as u32,
+            desktop: None,
             enc_queue: stage(5),
             encode: stage(10),
             capture_delay: stage(15),
