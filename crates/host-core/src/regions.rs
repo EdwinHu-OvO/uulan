@@ -11,6 +11,18 @@
 //! The full-size encoder is one long stream: plain frames (the viewer decodes them and replaces its
 //! canvas) and masked ones (it pastes only the changed blocks). Each atlas size has its own
 //! stream; at most [`MAX_ATLAS`] are open, least recently used closed first, as the viewer does.
+//!
+//! The full-size encoder's pictures may be finished later, the next capture planned meanwhile
+//! (`busy`), as plain video keeps the encoder busy: a plain picture needs nothing from the one
+//! before. Region updates do (the viewer's canvas at the picture sent last): with pictures in
+//! flight the coder answers [`Step::Wait`], to finish them and plan again. A coder shared with the
+//! encoder's output goes through [`RegionCoder::begin`], [`analyze`] and [`RegionCoder::decide`]
+//! instead of `plan`, comparing the captures without holding it.
+//!
+//! Region updates must never cost more than plain video would. Some content defeats them (scrolling
+//! text the block search can't follow, video, gradients: every changed block is sent as new, where
+//! plain HEVC predicts it from the previous picture), so the coder measures what it sends and
+//! switches to plain pictures ([`Mode::Plain`]) when they are cheaper; see [`Chooser`].
 
 use uulan_core::regions::{self, Nv12, Plan, Route};
 
@@ -28,6 +40,30 @@ pub const ATLAS_QP_MIN: u8 = 24;
 pub const ATLAS_QP_MAX: u8 = 40;
 /// How often the atlas QP is reconsidered.
 const QP_WINDOW_US: u64 = 250_000;
+/// The rate of a mode is measured over this long (from the first picture counted).
+const WINDOW_US: u64 = 500_000;
+/// A window with fewer pictures (the screen mostly still) decides nothing.
+const WINDOW_MIN_FRAMES: u32 = 8;
+/// Region updates below this rate (kbit/s) aren't checked against plain video: the most they could
+/// lose is less than a check costs (its first plain picture refers to an old one).
+const COMPARE_MIN_KBPS: u64 = 1_000;
+/// A mode that just lost isn't tried again for this long, doubled each time it loses again (up to
+/// the most); a measured plain rate is believed as long.
+const BACKOFF_MIN_US: u64 = 4_000_000;
+const BACKOFF_MAX_US: u64 = 64_000_000;
+/// No switch sooner than this after another (unless the switch lost: back at once).
+const SETTLE_US: u64 = 2_000_000;
+/// Atlas bytes per changed pixel (× 65536) before any atlas was measured.
+const ATLAS_COST_START: u64 = 13_000;
+
+/// What the coder sends while the screen changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Region updates (moves, inline blocks, atlas pictures).
+    Regions = 0,
+    /// Whole captures with the full-size encoder, as plain video.
+    Plain = 1,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step {
@@ -36,6 +72,8 @@ pub enum Step {
     /// A complete packet (moves only, or a few blocks inline): no encoder.
     Packet(Vec<u8>),
     Encode(Job),
+    /// Finish the full-size encoder's pictures in flight first, then plan this capture again.
+    Wait,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -53,6 +91,11 @@ pub struct Job {
     stream_kbps: u32,
     /// None: a plain full picture (no region header).
     plan: Option<PlanBytes>,
+    /// An atlas picture's changed pixels (what its bytes are learned per).
+    pixels: u64,
+    /// Once the picture is with the encoder, [`analyze`] the capture against the one before and
+    /// give the coder the result ([`RegionCoder::estimate`]): what region updates would send.
+    pub estimate: bool,
 }
 
 /// What to send for a finished picture.
@@ -91,6 +134,7 @@ pub struct RegionCoder {
     qp: u8,
     sent: Option<(u64, u64)>,
     stats: RouteStats,
+    chooser: Chooser,
 }
 
 /// Packets and bytes per route (`Route as usize`) since the last `take_stats`.
@@ -136,6 +180,7 @@ impl RegionCoder {
             qp: ATLAS_QP_MIN,
             sent: None,
             stats: RouteStats::default(),
+            chooser: Chooser::new(),
         }
     }
 
@@ -143,38 +188,75 @@ impl RegionCoder {
         (self.w, self.h)
     }
 
-    /// `prev`: the capture sent last (None after a keyframe request or a failure: a full IDR).
-    pub fn plan(&mut self, prev: Option<Nv12>, cur: Nv12, force_key: bool, kbps: u32, now_us: u64) -> Step {
+    /// `prev`: the capture sent last (None after a keyframe request or a failure: a full IDR);
+    /// `busy`: pictures of the full-size encoder are in flight.
+    pub fn plan(&mut self, prev: Option<Nv12>, cur: Nv12, force_key: bool, kbps: u32, now_us: u64, busy: bool) -> Step {
+        let Some(step) = self.begin(prev.is_some(), force_key, kbps, now_us, busy) else {
+            let plan = analyze(self.tiered, prev.unwrap(), cur);
+            return self.decide(plan, cur, kbps, now_us);
+        };
+        if let (Step::Encode(Job { estimate: true, .. }), Some(prev)) = (&step, prev) {
+            self.estimate(analyze(self.tiered, prev, cur), cur);
+        }
+        step
+    }
+
+    /// [`plan`](Self::plan) in steps, for a coder behind a lock that the full-size encoder's
+    /// output needs too: the step if it is known without comparing the captures (plain pictures
+    /// are encoded first and compared while the encoder works: see [`Job::estimate`]). None:
+    /// [`analyze`] them, a millisecond or two at 4K, without the lock, then [`decide`](Self::decide).
+    pub fn begin(&mut self, has_prev: bool, force_key: bool, kbps: u32, now_us: u64, busy: bool) -> Option<Step> {
         if force_key {
             self.full_key = true;
         }
         self.steer(kbps, now_us);
-        let base = match (self.base, prev) {
-            (Some(b), Some(_)) if !self.full_key => b,
-            _ => return Step::Encode(self.full(kbps)),
+        self.chooser.tick(now_us);
+        if self.base.is_none() || !has_prev || self.full_key {
+            return Some(Step::Encode(self.full(kbps)));
+        }
+        match self.chooser.mode {
+            Mode::Plain => Some(Step::Encode(Job { estimate: true, ..self.full(kbps) })),
+            Mode::Regions if busy => Some(Step::Wait),
+            Mode::Regions => None,
+        }
+    }
+
+    /// For a plain picture ([`Job::estimate`]): the capture compared with the one before.
+    pub fn estimate(&mut self, plan: Option<Plan>, cur: Nv12) {
+        if self.chooser.mode != Mode::Plain {
+            return;
+        }
+        let (bytes, whole) = match plan {
+            Some(plan) => self.shadow(&plan, cur, self.base.unwrap_or(0)),
+            None => (0, true),
         };
-        let prev = prev.unwrap();
-        let plan = match if self.tiered { regions::analyze_tiered(prev, cur) } else { regions::analyze(prev, cur) } {
-            Some(p) => p,
-            None => return Step::Encode(self.full(kbps)),
+        self.chooser.estimated(bytes, whole);
+    }
+
+    /// The step for `cur`, with [`analyze`]'s result. Pictures in flight may have landed since
+    /// [`begin`](Self::begin) (plain pictures only: region updates wait for them): a failure
+    /// among them makes this a full IDR.
+    pub fn decide(&mut self, plan: Option<Plan>, cur: Nv12, kbps: u32, now_us: u64) -> Step {
+        let (Some(base), false, Some(plan)) = (self.base, self.full_key, plan) else {
+            return Step::Encode(self.full(kbps));
         };
+        if plan.route == Route::Still {
+            self.stats.add(Route::Still as u8, 0);
+            return Step::Still;
+        }
         match plan.route {
-            Route::Still => {
-                self.stats.add(Route::Still as u8, 0);
-                return Step::Still;
-            }
             Route::Full => return Step::Encode(self.full(kbps)),
             Route::Moves => {
                 let bytes = plan.header(base, self.w, self.h);
                 self.stats.add(Route::Moves as u8, bytes.len());
-                self.count(bytes.len());
+                self.count(bytes.len(), false);
                 return Step::Packet(bytes);
             }
             _ => {}
         }
         if let Some(bytes) = regions::inline(&plan, cur, base) {
             self.stats.add(bytes[16], bytes.len());
-            self.count(bytes.len());
+            self.count(bytes.len(), false);
             return Step::Packet(bytes);
         }
         self.retry.retain(|&(_, until)| until > now_us);
@@ -184,13 +266,23 @@ impl RegionCoder {
         }
         let header = plan.header(base, self.w, self.h);
         let atlas = if plan.route == Route::Atlas { plan.dimensions(self.w, self.h) } else { None };
-        let mut job =
-            Job { atlas: None, kbps, key: self.full_key, qp: 0, close: Vec::new(), stream_kbps: kbps, plan: Some(PlanBytes { header }) };
+        let mut job = Job {
+            atlas: None,
+            kbps,
+            key: self.full_key,
+            qp: 0,
+            close: Vec::new(),
+            stream_kbps: kbps,
+            plan: Some(PlanBytes { header }),
+            pixels: 0,
+            estimate: false,
+        };
         match atlas {
             Some(size) if !self.retry.iter().any(|&(s, _)| s == size) => {
                 job.atlas = Some(size);
                 job.kbps = atlas_kbps(kbps, size, (self.w, self.h));
                 job.qp = self.qp;
+                job.pixels = pixels(&plan);
                 job.key = match self.tracks.iter().position(|t| t.size == size) {
                     Some(i) => {
                         let t = self.tracks.remove(i);
@@ -223,9 +315,35 @@ impl RegionCoder {
     }
 
     fn full(&mut self, kbps: u32) -> Job {
-        // The viewer's canvas is replaced: the next region packet is against this picture.
-        self.full_key |= self.base.is_none();
-        Job { atlas: None, kbps, key: self.full_key, qp: 0, close: Vec::new(), stream_kbps: kbps, plan: None }
+        // The viewer's canvas is replaced: the next region packet is against this picture. An IDR
+        // that was due is this one (due again if it fails: the pictures after it are P pictures).
+        Job {
+            atlas: None,
+            kbps,
+            key: std::mem::take(&mut self.full_key),
+            qp: 0,
+            close: Vec::new(),
+            stream_kbps: kbps,
+            plan: None,
+            pixels: 0,
+            estimate: false,
+        }
+    }
+
+    /// What region updates would send for `plan` (sent as a plain picture instead): bytes, and
+    /// whether a whole capture is part of it (the route sends one, as the plain picture does).
+    fn shadow(&self, plan: &Plan, cur: Nv12, base: u32) -> (u64, bool) {
+        let header = 18 + 12 * (plan.moves.len() + plan.copies.len()) as u64;
+        match plan.route {
+            Route::Still => (0, false),
+            Route::Moves => (header, false),
+            Route::Atlas | Route::Masked => match regions::inline(plan, cur, base) {
+                Some(bytes) => (bytes.len() as u64, false),
+                None if plan.route == Route::Atlas => (header + pixels(plan) * self.chooser.atlas_cost / 65536, false),
+                None => (header, true),
+            },
+            _ => (0, true),
+        }
     }
 
     /// The atlas QP for the next window: up while the packets ran over the stream's rate, back
@@ -248,15 +366,27 @@ impl RegionCoder {
         self.sent = Some((now_us, 0));
     }
 
-    fn count(&mut self, bytes: usize) {
+    /// A packet of `bytes` went out; `idr`: a full IDR (a keyframe request: either mode sends it).
+    fn count(&mut self, bytes: usize, idr: bool) {
         if let Some((_, n)) = &mut self.sent {
             *n += bytes as u64;
         }
+        self.chooser.count(bytes as u64, idr);
     }
 
     /// The atlas QP now (for the log).
     pub fn qp(&self) -> u8 {
         self.qp
+    }
+
+    /// What the coder sends while the screen changes.
+    pub fn mode(&self) -> Mode {
+        self.chooser.mode
+    }
+
+    /// For the log: the mode, the switches since the last call and the rates measured.
+    pub fn choice(&mut self) -> String {
+        self.chooser.summary()
     }
 
     /// Copies the changed blocks of `cur` into the atlas planes (`Job::atlas` sized).
@@ -278,7 +408,7 @@ impl RegionCoder {
         self.tracks.retain(|t| t.size != size);
         self.retry.push((size, now_us + RETRY_US));
         masked(job);
-        job.key = self.full_key;
+        job.key = std::mem::take(&mut self.full_key);
         job.kbps = job.stream_kbps;
         job.qp = 0;
     }
@@ -303,6 +433,7 @@ impl RegionCoder {
                 if let Some(t) = self.tracks.iter_mut().find(|t| t.size == size) {
                     t.key = false;
                 }
+                self.chooser.learn(au.len() as u64, job.pixels);
             }
             None if key => {
                 self.full_key = false;
@@ -315,7 +446,7 @@ impl RegionCoder {
             }
             None => {}
         }
-        self.count(au.len() + job.plan.as_ref().map_or(0, |p| p.header.len()));
+        self.count(au.len() + job.plan.as_ref().map_or(0, |p| p.header.len()), key && job.atlas.is_none());
         match job.plan {
             None => {
                 self.stats.add(Route::Full as u8, au.len());
@@ -360,6 +491,271 @@ fn masked(job: &mut Job) {
         h.copy_within(at + 4..at + 8, at);
     }
     job.atlas = None;
+}
+
+/// The changes from `prev` to `cur` (`tiered`: as [`RegionCoder::new`]'s).
+pub fn analyze(tiered: bool, prev: Nv12, cur: Nv12) -> Option<Plan> {
+    if tiered { regions::analyze_tiered(prev, cur) } else { regions::analyze(prev, cur) }
+}
+
+/// The pixels an atlas picture carries (its copies).
+fn pixels(plan: &Plan) -> u64 {
+    plan.copies.iter().map(|c| c.dst.w as u64 * c.dst.h as u64).sum()
+}
+
+/// Region updates or plain pictures, whichever costs less now. The mode in use is measured over
+/// windows of [`WINDOW_US`]; the other one is known from when it was last used, or estimated.
+/// It starts with plain pictures: region updates are used once they are shown to cost less.
+///
+/// - Plain pictures are still analysed (a millisecond or two at 4K, while the encoder works on
+///   them: plain video's frame rate): what region updates would have sent for them is estimated (moves and inline blocks exactly, atlas pictures at the
+///   bytes per pixel the atlas encoders have been producing), corrected by how the estimate
+///   compared with the rate measured the last time region updates were tried. Region updates are
+///   tried when the estimate is lower; the first window decides: cheaper, they stay; otherwise
+///   back to plain pictures, and the next try waits twice as long (four times if the two cost
+///   about the same: trying again gains little), unless the estimate is less than half the plain
+///   rate.
+/// - Region updates over [`COMPARE_MIN_KBPS`] switch to plain pictures when the plain rate measured
+///   last is lower (5% leeway), or check it again when the content changed (their own rate halved
+///   or doubled since it was measured). A check is judged by its first window like a try (and
+///   waited for the same way); it costs a plain picture referring to an old one, worth it only
+///   when the answer may have changed, so none while the content stays the same.
+/// - A try or a check ends as soon as its window has sent more than the other mode would have in
+///   a whole window, and so does region updates' turn once they have sent more than plain
+///   pictures would: a few pictures, not half a second.
+///
+/// The first plain picture after region updates refers to an old picture of the full-size encoder
+/// and an IDR is sent in either mode: neither is measured.
+struct Chooser {
+    mode: Mode,
+    win: Option<Window>,
+    /// Don't measure the next picture.
+    skip: bool,
+    /// The rate (kbit/s) since the last switch, the windows averaged.
+    rate: Option<u64>,
+    /// After a switch: the rate of the mode left, the first window is judged by it.
+    left: Option<u64>,
+    /// After a switch to region updates: the estimate (uncorrected) it was made on.
+    trial: Option<u64>,
+    /// The plain rate measured last, and the region updates' rate (or estimate) it was measured
+    /// against.
+    plain: Option<(u64, u64)>,
+    /// Per mode: no switch to it before (unless it clearly wins), and how long the next wait is.
+    next: [u64; 2],
+    backoff: [u64; 2],
+    last_switch: Option<u64>,
+    /// Region updates' measured rate over the estimate made from plain pictures (‰, at least 1000:
+    /// they send more pictures a second than plain video does).
+    k: u64,
+    /// Atlas bytes per changed pixel (× 65536).
+    atlas_cost: u64,
+    switches: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Window {
+    start: u64,
+    bytes: u64,
+    frames: u32,
+    /// Plain pictures compared with the one before (while encoding: not quite the ones counted
+    /// in `frames`), what region updates would have sent for them, and how many of those send a
+    /// whole capture too (as much as an average plain picture).
+    estimated: u32,
+    shadow: u64,
+    whole: u32,
+}
+
+impl Window {
+    fn at(start: u64) -> Self {
+        Window { start, bytes: 0, frames: 0, estimated: 0, shadow: 0, whole: 0 }
+    }
+
+    /// What region updates would have sent (bytes) for the pictures counted.
+    fn guess(&self) -> Option<u64> {
+        if self.estimated == 0 || self.frames == 0 {
+            return None;
+        }
+        let shadow = self.shadow + self.whole as u64 * self.bytes / self.frames as u64;
+        Some(shadow * self.frames as u64 / self.estimated as u64)
+    }
+}
+
+impl Chooser {
+    fn new() -> Self {
+        Chooser {
+            mode: Mode::Plain,
+            win: None,
+            skip: false,
+            rate: None,
+            left: None,
+            trial: None,
+            plain: None,
+            next: [0; 2],
+            backoff: [BACKOFF_MIN_US; 2],
+            last_switch: None,
+            k: 1000,
+            atlas_cost: ATLAS_COST_START,
+            switches: 0,
+        }
+    }
+
+    fn count(&mut self, bytes: u64, idr: bool) {
+        if std::mem::take(&mut self.skip) || idr {
+            // The window starts again at the next picture.
+            self.win = None;
+            return;
+        }
+        if let Some(w) = &mut self.win {
+            w.bytes += bytes;
+            w.frames += 1;
+        }
+    }
+
+    fn estimated(&mut self, bytes: u64, whole: bool) {
+        if let Some(w) = &mut self.win {
+            w.estimated += 1;
+            w.shadow += bytes;
+            w.whole += whole as u32;
+        }
+    }
+
+    fn learn(&mut self, bytes: u64, pixels: u64) {
+        if pixels > 0 {
+            let cost = (bytes * 65536 / pixels).min(4 << 16);
+            self.atlas_cost = (self.atlas_cost * 7 + cost) / 8;
+        }
+    }
+
+    /// The rate (kbit/s) the mode in use is held to now: the other one's after a switch, else for
+    /// region updates the plain rate measured last.
+    fn bar(&self) -> Option<u64> {
+        match (self.mode, self.left) {
+            (_, Some(left)) => Some(left),
+            (Mode::Regions, None) => self.plain.map(|(p, _)| p),
+            (Mode::Plain, None) => None,
+        }
+    }
+
+    /// Before each picture: closes the window once it is long enough (or already over the bar),
+    /// and decides.
+    fn tick(&mut self, now: u64) {
+        let Some(w) = self.win else {
+            self.win = Some(Window::at(now));
+            return;
+        };
+        let dt = now.saturating_sub(w.start);
+        // More than the bar allows for a whole window (5% leeway): no need to wait for the rest.
+        let over = w.frames >= WINDOW_MIN_FRAMES / 2
+            && self.bar().is_some_and(|bar| w.bytes * 8_000 * 20 > bar.saturating_mul(WINDOW_US * 21));
+        if dt < WINDOW_US && !over {
+            return;
+        }
+        self.win = Some(Window::at(now));
+        if w.frames < WINDOW_MIN_FRAMES && !over {
+            return;
+        }
+        let r = w.bytes * 8_000 / dt.max(1);
+        let rate = if over { r } else { self.rate.map_or(r, |old| (old + r) / 2) };
+        self.rate = Some(rate);
+        let settled = self.last_switch.is_none_or(|t| now >= t + SETTLE_US);
+        match self.mode {
+            Mode::Regions => {
+                if let Some(plain) = self.left.take() {
+                    if let Some(guess) = self.trial.take() {
+                        self.k = (rate * 1000 / guess.max(1)).clamp(1000, 8000);
+                    }
+                    // What the content costs either way now.
+                    self.plain = Some((plain, rate));
+                    let close = close(rate, plain);
+                    if rate > plain {
+                        return self.judge(Mode::Plain, Mode::Regions, close, now);
+                    }
+                    self.judge(Mode::Regions, Mode::Plain, close, now);
+                    return;
+                }
+                if rate < COMPARE_MIN_KBPS {
+                    return;
+                }
+                let waited = settled && now >= self.next[Mode::Plain as usize];
+                let go = match self.plain {
+                    // More than plain pictures: clearly, at once; a little, not right after a switch.
+                    Some((plain, _)) if rate * 20 > plain * 21 => rate * 2 > plain * 3 || waited,
+                    Some((_, then)) => waited && (rate * 2 < then || rate > then * 2),
+                    None => waited,
+                };
+                if go {
+                    self.switch(Mode::Plain, Some(rate), None, now);
+                }
+            }
+            Mode::Plain => {
+                if let Some(regions) = self.left.take() {
+                    self.plain = Some((rate, regions));
+                    let close = close(rate, regions);
+                    if rate >= regions {
+                        return self.judge(Mode::Regions, Mode::Plain, close, now);
+                    }
+                    self.judge(Mode::Plain, Mode::Regions, close, now);
+                    return;
+                }
+                let Some(shadow) = w.guess() else {
+                    self.plain = Some((rate, self.plain.map_or(rate, |(_, then)| then)));
+                    return;
+                };
+                let raw = shadow * 8_000 / dt.max(1);
+                let guess = raw * self.k / 1000;
+                self.plain = Some((rate, guess));
+                let clear = guess * 2 < rate;
+                if guess * 20 < rate * 19 && settled && (clear || now >= self.next[Mode::Regions as usize]) {
+                    self.switch(Mode::Regions, Some(rate), Some(raw), now);
+                }
+            }
+        }
+    }
+
+    /// A switch was judged: `winner` is used, `loser` waits longer than last time before it's tried
+    /// (a plain rate measured is believed as long); much longer if they cost about the same (`close`):
+    /// trying again would gain little.
+    fn judge(&mut self, winner: Mode, loser: Mode, close: bool, now: u64) {
+        let l = loser as usize;
+        self.next[l] = now + self.backoff[l];
+        self.backoff[l] = (self.backoff[l] * if close { 4 } else { 2 }).min(BACKOFF_MAX_US);
+        self.backoff[winner as usize] = BACKOFF_MIN_US;
+        if self.mode != winner {
+            self.switch(winner, None, None, now);
+        }
+    }
+
+    fn switch(&mut self, to: Mode, left: Option<u64>, trial: Option<u64>, now: u64) {
+        self.mode = to;
+        self.left = left;
+        self.trial = trial;
+        self.rate = None;
+        self.win = Some(Window::at(now));
+        self.skip = to == Mode::Plain;
+        self.last_switch = Some(now);
+        self.switches += 1;
+    }
+
+    /// `mode plain (2 switches) plain 21.5 Mbit/s est ×1.8`
+    fn summary(&mut self) -> String {
+        let mode = match self.mode {
+            Mode::Regions => "regions",
+            Mode::Plain => "plain",
+        };
+        let mut out = format!("mode {mode} ({} switches)", std::mem::take(&mut self.switches));
+        if let Some((p, _)) = self.plain {
+            out += &format!(" plain {:.1} Mbit/s", p as f64 / 1000.0);
+        }
+        if let Some(r) = self.rate {
+            out += &format!(" now {:.1} Mbit/s", r as f64 / 1000.0);
+        }
+        out + &format!(" est ×{:.1} atlas {:.3} B/px", self.k as f64 / 1000.0, self.atlas_cost as f64 / 65536.0)
+    }
+}
+
+/// Two rates within 10% of each other.
+fn close(a: u64, b: u64) -> bool {
+    a.max(b) * 10 <= a.min(b) * 11
 }
 
 /// An atlas encoder's share: twice its area's share of the stream (its pictures are new blocks,

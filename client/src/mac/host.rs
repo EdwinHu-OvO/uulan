@@ -5,7 +5,7 @@
 
 use super::{cstr, take};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, CStr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -13,7 +13,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use uulan_core::files::{self, ClipFiles, Dir};
 use uulan_core::proto::{self, DisplayInfo};
-use uulan_host_core::regions::{Job, RegionCoder, Step};
+use uulan_host_core::regions::{self as host_regions, Job, RegionCoder, Step};
 use uulan_host_core::{
     self as hc, Clipboard, Copied, Cursor, DisplayRequest, FrameOut, Host, HostSession, Input, LinkSource, Privacy, Refusal,
     Service, SessionLink, Video, VideoInfo, VideoSpec, VideoStats,
@@ -77,12 +77,14 @@ struct Ctx {
     regions: Mutex<Option<Regions>>,
 }
 
-/// The region coder of a session and the picture it is encoding (one at a time, on Swift's
-/// region encoder thread).
+/// The region coder of a session and the pictures it is encoding (planned on Swift's region
+/// encoder thread, finished there or in the full-size encoder's output callback).
 struct Regions {
     tiered: bool,
     coder: Option<RegionCoder>,
-    job: Option<Job>,
+    /// The pictures being encoded, oldest first: atlas and masked ones one at a time, the
+    /// full-size encoder's plain ones up to two (the next is planned while one is in flight).
+    jobs: VecDeque<Job>,
     logged_us: u64,
 }
 
@@ -235,7 +237,7 @@ impl HostSession for MacSession {
         *c.plan.lock().unwrap() = Some(Plan { req: spec.req, viewport: spec.viewport, hevc: spec.hevc, rates: spec.rates });
         if spec.regions != 0 {
             let tiered = spec.regions & uulan_core::regions::CAP_TIERS != 0;
-            *c.regions.lock().unwrap() = Some(Regions { tiered, coder: None, job: None, logged_us: 0 });
+            *c.regions.lock().unwrap() = Some(Regions { tiered, coder: None, jobs: VecDeque::new(), logged_us: 0 });
         }
         let v = json_of(unsafe {
             ls_hs_video_start(self.id, spec.hevc, spec.chroma_444, spec.cursor_in_video, spec.audio, spec.regions)
@@ -634,9 +636,10 @@ fn region_log(r: &mut Regions, now: u64) {
     if now.saturating_sub(r.logged_us) >= 5_000_000 {
         if let Some(c) = &mut r.coder {
             if r.logged_us != 0 {
-                hc::log(format!("regions: {} qp {}", c.take_stats().summary(), c.qp()));
+                hc::log(format!("regions: {} qp {} {}", c.take_stats().summary(), c.qp(), c.choice()));
             } else {
                 c.take_stats();
+                c.choice();
             }
         }
         r.logged_us = now;
@@ -644,10 +647,11 @@ fn region_log(r: &mut Regions, now: u64) {
 }
 
 /// What the capture `cur` (`w`×`h`) becomes, against `prev`: the capture sent last (null when
-/// none). Returns 0: nothing to send; 1: a packet was sent as frame `frame_id`; 2: encode, with
-/// `out` (9 values): the atlas width and height (0: the whole capture, full-size encoder), kbps,
-/// whether it must be an IDR, up to two atlas sizes to close first (width, height; 0 none), then
-/// the atlas picture's QP (0: the encoder's rate control at kbps).
+/// none); `busy`: full-size pictures are still being encoded. Returns 0: nothing to send; 1: a
+/// packet was sent as frame `frame_id`; 2: encode, with `out` (9 values): the atlas width and
+/// height (0: the whole capture, full-size encoder), kbps, whether it must be an IDR, up to two
+/// atlas sizes to close first (width, height; 0 none), then the atlas picture's QP (0: the
+/// encoder's rate control at kbps); 3: finish the pictures in flight, then ask again.
 #[no_mangle]
 pub unsafe extern "C" fn uulan_hs_region_plan(
     id: u64,
@@ -659,6 +663,7 @@ pub unsafe extern "C" fn uulan_hs_region_plan(
     kbps: u32,
     capture_us: u64,
     frame_id: u32,
+    busy: bool,
     out: *mut u32,
 ) -> u8 {
     let Some(c) = ctx(id) else { return 0 };
@@ -668,12 +673,29 @@ pub unsafe extern "C" fn uulan_hs_region_plan(
     let Some(r) = g.as_mut() else { return 0 };
     if r.coder.as_ref().is_none_or(|c| c.size() != (w, h)) {
         r.coder = Some(RegionCoder::new(w, h, r.tiered));
+        r.jobs.clear();
     }
     let now = uulan_core::net::now_us();
     region_log(r, now);
+    let step = match r.coder.as_mut().unwrap().begin(prev.is_some(), force_key, kbps, now, busy) {
+        Some(step) => step,
+        None => {
+            // Compared without the lock: the full-size encoder's output, landing meanwhile, takes
+            // it to go out.
+            let tiered = r.tiered;
+            drop(g);
+            let plan = host_regions::analyze(tiered, prev.unwrap(), cur);
+            g = c.regions.lock().unwrap();
+            let Some(r) = g.as_mut() else { return 0 };
+            let Some(coder) = r.coder.as_mut().filter(|c| c.size() == (w, h)) else { return 0 };
+            coder.decide(plan, cur, kbps, now)
+        }
+    };
+    let Some(r) = g.as_mut() else { return 0 };
     let coder = r.coder.as_mut().unwrap();
-    match coder.plan(prev, cur, force_key, kbps, now) {
+    match step {
         Step::Still => 0,
+        Step::Wait => 3,
         Step::Packet(bytes) => {
             coder.commit(frame_id);
             drop(g);
@@ -684,7 +706,7 @@ pub unsafe extern "C" fn uulan_hs_region_plan(
             1
         }
         Step::Encode(job) => {
-            let o = std::slice::from_raw_parts_mut(out, 9);
+            let o = std::slice::from_raw_parts_mut(out, 10);
             o.fill(0);
             let (aw, ah) = job.atlas.unwrap_or((0, 0));
             o[..4].copy_from_slice(&[aw as u32, ah as u32, job.kbps, job.key as u32]);
@@ -693,8 +715,25 @@ pub unsafe extern "C" fn uulan_hs_region_plan(
                 o[5 + 2 * i] = ch as u32;
             }
             o[8] = job.qp as u32;
-            r.job = Some(job);
+            o[9] = job.estimate as u32;
+            r.jobs.push_back(job);
             2
+        }
+    }
+}
+
+/// A plain picture handed to the encoder (out[9] of the plan): `cur` compared with `prev`, for
+/// what region updates would have sent.
+#[no_mangle]
+pub unsafe extern "C" fn uulan_hs_region_estimate(id: u64, prev: *const UulanNv12, cur: *const UulanNv12, w: u16, h: u16) {
+    let Some(c) = ctx(id) else { return };
+    let (Some(prev), Some(cur)) = (UulanNv12::view(prev, w, h), UulanNv12::view(cur, w, h)) else { return };
+    let Some(tiered) = c.regions.lock().unwrap().as_ref().map(|r| r.tiered) else { return };
+    let plan = host_regions::analyze(tiered, prev, cur);
+    let mut g = c.regions.lock().unwrap();
+    if let Some(Regions { coder: Some(coder), .. }) = g.as_mut() {
+        if coder.size() == (w, h) {
+            coder.estimate(plan, cur);
         }
     }
 }
@@ -704,8 +743,9 @@ pub unsafe extern "C" fn uulan_hs_region_plan(
 pub unsafe extern "C" fn uulan_hs_region_pack(id: u64, cur: *const UulanNv12, w: u16, h: u16, atlas: *const UulanNv12) -> bool {
     let Some(c) = ctx(id) else { return false };
     let g = c.regions.lock().unwrap();
-    let Some(Regions { coder: Some(coder), job: Some(job), .. }) = g.as_ref() else { return false };
-    let Some((aw, ah)) = job.atlas else { return false };
+    let Some(Regions { coder: Some(coder), jobs, .. }) = g.as_ref() else { return false };
+    let Some((aw, ah)) = jobs.back().and_then(|j| j.atlas) else { return false };
+    let job = jobs.back().unwrap();
     let (Some(cur), Some((y, ys, uv, uvs))) = (UulanNv12::view(cur, w, h), UulanNv12::planes(atlas, aw, ah)) else { return false };
     coder.pack(job, cur, y, ys, uv, uvs)
 }
@@ -716,25 +756,28 @@ pub unsafe extern "C" fn uulan_hs_region_pack(id: u64, cur: *const UulanNv12, w:
 pub unsafe extern "C" fn uulan_hs_region_unavailable(id: u64, out: *mut u32) -> bool {
     let Some(c) = ctx(id) else { return false };
     let mut g = c.regions.lock().unwrap();
-    let Some(Regions { coder: Some(coder), job: Some(job), .. }) = g.as_mut() else { return false };
+    let Some(Regions { coder: Some(coder), jobs, .. }) = g.as_mut() else { return false };
+    let Some(job) = jobs.back_mut() else { return false };
     coder.unavailable(job, uulan_core::net::now_us());
     let o = std::slice::from_raw_parts_mut(out, 2);
     o.copy_from_slice(&[job.key as u32, job.kbps]);
     true
 }
 
-/// The planned picture's encoder failed: it starts over with an IDR.
+/// The oldest picture being encoded failed: its encoder starts over with an IDR.
 #[no_mangle]
 pub extern "C" fn uulan_hs_region_failed(id: u64) {
     let Some(c) = ctx(id) else { return };
     let mut g = c.regions.lock().unwrap();
-    if let Some(Regions { coder: Some(coder), job: job @ Some(_), .. }) = g.as_mut() {
-        coder.failed(&job.take().unwrap());
+    if let Some(Regions { coder: Some(coder), jobs, .. }) = g.as_mut() {
+        if let Some(job) = jobs.pop_front() {
+            coder.failed(&job);
+        }
     }
 }
 
-/// The planned picture's access unit: sent as frame `frame_id` (true), or not (an IDR was due and
-/// this isn't one: the encoder starts over).
+/// The oldest picture being encoded, its access unit: sent as frame `frame_id` (true), or not (an
+/// IDR was due and this isn't one: the encoder starts over).
 #[no_mangle]
 pub unsafe extern "C" fn uulan_hs_region_finish(
     id: u64,
@@ -747,8 +790,9 @@ pub unsafe extern "C" fn uulan_hs_region_finish(
 ) -> bool {
     let Some(c) = ctx(id) else { return false };
     let mut g = c.regions.lock().unwrap();
-    let Some(Regions { coder: Some(coder), job: job @ Some(_), .. }) = g.as_mut() else { return false };
-    let Some(p) = coder.finish(job.take().unwrap(), bytes_arg(au, len), key) else { return false };
+    let Some(Regions { coder: Some(coder), jobs, .. }) = g.as_mut() else { return false };
+    let Some(job) = jobs.pop_front() else { return false };
+    let Some(p) = coder.finish(job, bytes_arg(au, len), key) else { return false };
     coder.commit(frame_id);
     drop(g);
     let out = c.video.lock().unwrap().clone();

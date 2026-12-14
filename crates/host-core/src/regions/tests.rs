@@ -30,6 +30,16 @@ impl Image {
     }
 }
 
+/// A coder sending region updates whatever they cost (plain pictures believed to cost more than
+/// anything): for the tests of the updates themselves.
+fn regions_coder() -> RegionCoder {
+    let mut c = RegionCoder::new(W as u16, H as u16, true);
+    c.chooser.mode = Mode::Regions;
+    c.chooser.plain = Some((1 << 32, 0));
+    c.chooser.next[Mode::Plain as usize] = u64::MAX;
+    c
+}
+
 fn encode(step: Step) -> Job {
     match step {
         Step::Encode(j) => j,
@@ -39,22 +49,22 @@ fn encode(step: Step) -> Job {
 
 #[test]
 fn starts_with_a_full_idr_and_then_sends_only_changes() {
-    let mut c = RegionCoder::new(W as u16, H as u16, true);
+    let mut c = regions_coder();
     let a = Image::new();
-    let job = encode(c.plan(None, a.view(), false, 80_000, 0));
+    let job = encode(c.plan(None, a.view(), false, 80_000, 0, false));
     assert_eq!((job.atlas, job.key, job.kbps), (None, true, 80_000));
     // An IDR was due: a P picture doesn't do.
     assert!(c.finish(job, &[0, 0, 1, 2], false).is_none());
-    let job = encode(c.plan(None, a.view(), false, 80_000, 0));
+    let job = encode(c.plan(None, a.view(), false, 80_000, 0, false));
     let p = c.finish(job, &[0, 0, 1, 2], true).unwrap();
     assert_eq!(p, Packet { data: vec![0, 0, 1, 2], key: true, region: false });
     c.commit(1);
 
-    assert_eq!(c.plan(Some(a.view()), a.view(), false, 80_000, 0), Step::Still);
+    assert_eq!(c.plan(Some(a.view()), a.view(), false, 80_000, 0, false), Step::Still);
 
     let mut b = Image::new();
     b.noise(300, 200, 400, 300, 7);
-    let job = encode(c.plan(Some(a.view()), b.view(), false, 80_000, 0));
+    let job = encode(c.plan(Some(a.view()), b.view(), false, 80_000, 0, false));
     let size = job.atlas.expect("an atlas picture");
     assert!(job.key && job.close.is_empty());
     assert!(job.kbps >= ATLAS_MIN_KBPS && job.kbps < 80_000);
@@ -76,7 +86,7 @@ fn starts_with_a_full_idr_and_then_sends_only_changes() {
     // The same atlas size again: no IDR.
     let mut d = Image::new();
     d.noise(300, 200, 400, 300, 8);
-    let job = encode(c.plan(Some(b.view()), d.view(), false, 80_000, 0));
+    let job = encode(c.plan(Some(b.view()), d.view(), false, 80_000, 0, false));
     assert_eq!((job.atlas, job.key), (Some(size), false));
     let s = c.take_stats();
     assert_eq!((s.packets[Route::Full as usize], s.packets[Route::Still as usize], s.packets[Route::Atlas as usize]), (1, 1, 1));
@@ -85,36 +95,36 @@ fn starts_with_a_full_idr_and_then_sends_only_changes() {
 
 #[test]
 fn a_keyframe_request_and_a_failed_encoder_start_over() {
-    let mut c = RegionCoder::new(W as u16, H as u16, true);
+    let mut c = regions_coder();
     let a = Image::new();
-    let job = encode(c.plan(None, a.view(), false, 80_000, 0));
+    let job = encode(c.plan(None, a.view(), false, 80_000, 0, false));
     c.finish(job, &[0, 0, 1], true).unwrap();
     c.commit(1);
     let mut b = Image::new();
     b.noise(0, 0, 400, 300, 1);
-    let job = encode(c.plan(Some(a.view()), b.view(), true, 80_000, 0));
+    let job = encode(c.plan(Some(a.view()), b.view(), true, 80_000, 0, false));
     assert_eq!((job.atlas, job.key, job.plan.is_none()), (None, true, true));
     c.finish(job, &[0, 0, 1], true).unwrap();
     c.commit(2);
 
     // Atlas encoder failed: its next picture is an IDR again.
-    let job = encode(c.plan(Some(a.view()), b.view(), false, 80_000, 0));
+    let job = encode(c.plan(Some(a.view()), b.view(), false, 80_000, 0, false));
     let size = job.atlas.unwrap();
     c.failed(&job);
-    let job = encode(c.plan(Some(a.view()), b.view(), false, 80_000, 0));
+    let job = encode(c.plan(Some(a.view()), b.view(), false, 80_000, 0, false));
     assert_eq!((job.atlas, job.key), (Some(size), true));
 }
 
 #[test]
 fn an_atlas_that_cannot_open_goes_masked_and_waits() {
-    let mut c = RegionCoder::new(W as u16, H as u16, true);
+    let mut c = regions_coder();
     let a = Image::new();
-    let job = encode(c.plan(None, a.view(), false, 80_000, 0));
+    let job = encode(c.plan(None, a.view(), false, 80_000, 0, false));
     c.finish(job, &[0, 0, 1], true).unwrap();
     c.commit(1);
     let mut b = Image::new();
     b.noise(64, 64, 500, 400, 3);
-    let mut job = encode(c.plan(Some(a.view()), b.view(), false, 80_000, 10));
+    let mut job = encode(c.plan(Some(a.view()), b.view(), false, 80_000, 10, false));
     assert!(job.atlas.is_some());
     c.unavailable(&mut job, 10);
     assert_eq!((job.atlas, job.key, job.kbps), (None, false, 80_000));
@@ -124,24 +134,24 @@ fn an_atlas_that_cannot_open_goes_masked_and_waits() {
     assert_eq!(update.plan.route, Route::Masked);
     assert!(update.plan.copies.iter().all(|m| (m.src_x, m.src_y) == (m.dst.x, m.dst.y)));
     // Still waiting: masked again, without trying the encoder.
-    let job = encode(c.plan(Some(a.view()), b.view(), false, 80_000, 1_000_000));
+    let job = encode(c.plan(Some(a.view()), b.view(), false, 80_000, 1_000_000, false));
     assert_eq!(job.atlas, None);
-    let job = encode(c.plan(Some(a.view()), b.view(), false, 80_000, 10 + RETRY_US + 1));
+    let job = encode(c.plan(Some(a.view()), b.view(), false, 80_000, 10 + RETRY_US + 1, false));
     assert!(job.atlas.is_some());
 }
 
 #[test]
 fn at_most_three_atlas_encoders_least_recently_used_closed() {
-    let mut c = RegionCoder::new(W as u16, H as u16, true);
+    let mut c = regions_coder();
     let a = Image::new();
-    let job = encode(c.plan(None, a.view(), false, 80_000, 0));
+    let job = encode(c.plan(None, a.view(), false, 80_000, 0, false));
     c.finish(job, &[0, 0, 1], true).unwrap();
     c.commit(1);
     let mut sizes = Vec::new();
     for (i, (w, h)) in [(200, 150), (400, 300), (700, 450), (1000, 700)].into_iter().enumerate() {
         let mut b = Image::new();
         b.noise(0, 0, w, h, i as u32);
-        let job = encode(c.plan(Some(a.view()), b.view(), false, 80_000, 0));
+        let job = encode(c.plan(Some(a.view()), b.view(), false, 80_000, 0, false));
         let size = job.atlas.unwrap();
         assert!(!sizes.contains(&size));
         if i == 3 {
@@ -163,15 +173,15 @@ fn atlas_bitrate_follows_its_area() {
 
 /// A coder past its first IDR (base frame 1), and the atlas size `b` needs against `a` there.
 fn started(a: &Image) -> RegionCoder {
-    let mut c = RegionCoder::new(W as u16, H as u16, true);
-    let job = encode(c.plan(None, a.view(), false, 80_000, 0));
+    let mut c = regions_coder();
+    let job = encode(c.plan(None, a.view(), false, 80_000, 0, false));
     c.finish(job, &[0, 0, 1], true).unwrap();
     c.commit(1);
     c
 }
 
 fn needs(a: &Image, b: &Image) -> (u16, u16) {
-    encode(started(a).plan(Some(a.view()), b.view(), false, 80_000, 0)).atlas.unwrap()
+    encode(started(a).plan(Some(a.view()), b.view(), false, 80_000, 0, false)).atlas.unwrap()
 }
 
 #[test]
@@ -187,15 +197,15 @@ fn an_open_atlas_one_size_up_takes_a_smaller_picture() {
     assert!(bs.0 > ms.0 && ms.0 > ss.0);
     // Two sizes up is too big a picture: the small change opens its own encoder.
     let mut c = started(&a);
-    let job = encode(c.plan(Some(a.view()), big.view(), false, 80_000, 0));
+    let job = encode(c.plan(Some(a.view()), big.view(), false, 80_000, 0, false));
     c.finish(job, &[0, 0, 1], true).unwrap();
-    let job = encode(c.plan(Some(a.view()), small.view(), false, 80_000, 0));
+    let job = encode(c.plan(Some(a.view()), small.view(), false, 80_000, 0, false));
     assert_eq!((job.atlas, job.key), (Some(ss), true));
     // One size up is open (and the small one isn't): the small change goes there, no IDR.
     let mut c = started(&a);
-    let job = encode(c.plan(Some(a.view()), mid.view(), false, 80_000, 0));
+    let job = encode(c.plan(Some(a.view()), mid.view(), false, 80_000, 0, false));
     c.finish(job, &[0, 0, 1], true).unwrap();
-    let job = encode(c.plan(Some(a.view()), small.view(), false, 80_000, 0));
+    let job = encode(c.plan(Some(a.view()), small.view(), false, 80_000, 0, false));
     assert_eq!((job.atlas, job.key), (Some(ms), false));
     let (aw, ah) = (ms.0 as usize, ms.1 as usize);
     let (mut y, mut uv) = (vec![0; aw * ah], vec![0; aw * ah / 2]);
@@ -208,7 +218,7 @@ fn an_open_atlas_one_size_up_takes_a_smaller_picture() {
 /// The viewer's side, lossless: moves from the canvas before, copies from the atlas (or the
 /// full picture, or the inline row).
 fn apply(canvas: &mut Image, data: &[u8], id: u32, atlas: Option<(&[u8], &[u8], usize)>, full: &Image) {
-    let u = regions::Update::decode(data, (W as u32, H as u32), id).expect("a valid packet");
+    let u = regions::Update::decode(data, (W as u32, H as u32), id).unwrap_or_else(|| panic!("a valid packet: id {id} header {:?} len {}", &data[..18.min(data.len())], data.len()));
     let before = Image { y: canvas.y.clone(), uv: canvas.uv.clone() };
     let inline = (u.plan.route == Route::Inline).then(|| regions::unpack_inline(u.data, W as u16, H as u16).unwrap());
     let stride = regions::atlas_size(W as u16, H as u16).0 as usize;
@@ -266,7 +276,7 @@ fn a_moving_window_keeps_the_canvas_exact() {
         }
         img
     };
-    let mut c = RegionCoder::new(W as u16, H as u16, true);
+    let mut c = regions_coder();
     let (mut pos, mut vel) = ((100i32, 80i32), (8i32, 4i32));
     let mut prev: Option<Image> = None;
     let mut canvas = Image { y: vec![0; W * H], uv: vec![0; W * H / 2] };
@@ -287,7 +297,7 @@ fn a_moving_window_keeps_the_canvas_exact() {
         let cur = frame(t, (pos.0 as usize, pos.1 as usize));
         let now = t as u64 * 8_333;
         id += 1;
-        match c.plan(prev.as_ref().map(|p| p.view()), cur.view(), false, 80_000, now) {
+        match c.plan(prev.as_ref().map(|p| p.view()), cur.view(), false, 80_000, now, false) {
             Step::Still => {
                 id -= 1;
                 continue;
@@ -296,6 +306,7 @@ fn a_moving_window_keeps_the_canvas_exact() {
                 routes[data[16] as usize] += 1;
                 apply(&mut canvas, &data, id, None, &cur);
             }
+            Step::Wait => unreachable!("nothing in flight"),
             Step::Encode(job) => match job.atlas {
                 Some((aw, ah)) => {
                     let (aw, ah) = (aw as usize, ah as usize);
@@ -330,9 +341,9 @@ fn a_moving_window_keeps_the_canvas_exact() {
 
 #[test]
 fn the_atlas_qp_follows_the_stream_rate() {
-    let mut c = RegionCoder::new(W as u16, H as u16, true);
+    let mut c = regions_coder();
     let a = Image::new();
-    let job = encode(c.plan(None, a.view(), false, 8_000, 0));
+    let job = encode(c.plan(None, a.view(), false, 8_000, 0, false));
     c.finish(job, &[0; 10], true).unwrap();
     c.commit(1);
     let mut b = Image::new();
@@ -341,7 +352,7 @@ fn the_atlas_qp_follows_the_stream_rate() {
     // 1 MB every 50 ms (160 Mbit/s) against an 8 Mbit/s stream: up to the most.
     for _ in 0..40 {
         now += 50_000;
-        let job = encode(c.plan(Some(a.view()), b.view(), false, 8_000, now));
+        let job = encode(c.plan(Some(a.view()), b.view(), false, 8_000, now, false));
         assert_eq!(job.qp, c.qp());
         assert!(job.atlas.is_some() && job.qp >= ATLAS_QP_MIN);
         let key = job.key;
@@ -351,12 +362,276 @@ fn the_atlas_qp_follows_the_stream_rate() {
     // Then little: back down to the best.
     for _ in 0..100 {
         now += 50_000;
-        let job = encode(c.plan(Some(a.view()), b.view(), false, 8_000, now));
+        let job = encode(c.plan(Some(a.view()), b.view(), false, 8_000, now, false));
         let key = job.key;
         c.finish(job, &[0; 100], key).unwrap();
     }
     assert_eq!(c.qp(), ATLAS_QP_MIN);
     // The full-size encoder keeps its rate control.
-    let job = encode(c.plan(Some(a.view()), b.view(), true, 8_000, now));
+    let job = encode(c.plan(Some(a.view()), b.view(), true, 8_000, now, false));
     assert_eq!((job.atlas, job.qp), (None, 0));
+}
+
+/// A textured desktop, a window to drag over it, a box to play noise in.
+struct Scene {
+    desktop: Image,
+    window: Image,
+}
+
+const WW: usize = 900;
+const WH: usize = 600;
+
+impl Scene {
+    fn new() -> Self {
+        let mut s = 5u32;
+        let y = (0..WW * WH)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                40 + (s >> 25) as u8
+            })
+            .collect();
+        let uv = (0..WW * WH / 2).map(|i| if i % 2 == 0 { 90 + (i / WW / 9 % 5) as u8 * 10 } else { 128 }).collect();
+        Scene { desktop: Image::new(), window: Image { y, uv } }
+    }
+
+    /// The window dragged at 8×4 pixels a picture, bouncing off the edges.
+    fn drag(&self, t: usize) -> Image {
+        let bounce = |p: usize, span: usize| if (p / span) % 2 == 0 { p % span } else { span - p % span };
+        let (px, py) = (bounce(100 + t * 8, W - WW) & !1, bounce(80 + t * 4, H - WH) & !1);
+        let mut img = Image { y: self.desktop.y.clone(), uv: self.desktop.uv.clone() };
+        for row in 0..WH {
+            img.y[(py + row) * W + px..][..WW].copy_from_slice(&self.window.y[row * WW..][..WW]);
+        }
+        for row in 0..WH / 2 {
+            img.uv[(py / 2 + row) * W + px..][..WW].copy_from_slice(&self.window.uv[row * WW..][..WW]);
+        }
+        img
+    }
+
+    /// A video: new noise in a 600×400 box every picture.
+    fn video(&self, t: usize) -> Image {
+        let mut img = Image { y: self.desktop.y.clone(), uv: self.desktop.uv.clone() };
+        img.noise(400, 300, 600, 400, 1 + t as u32);
+        img
+    }
+}
+
+/// A run of pictures through a coder as the encoders would make them (30 a second): an atlas
+/// picture costs `atlas` bytes per 1000 changed pixels, a whole capture `plain` bytes, times the
+/// pictures since the full-size encoder's last one (its reference is that old), an IDR 10 times.
+/// The full-size encoder keeps up to two pictures in flight, as the Mac's does.
+struct Sim {
+    c: RegionCoder,
+    prev: Option<Image>,
+    /// Full-size pictures not finished yet: the job, its capture, its size.
+    flight: std::collections::VecDeque<(Job, Image, usize)>,
+    /// The viewer's picture, checked against each capture.
+    canvas: Image,
+    t: usize,
+    id: u32,
+    last_full: usize,
+    /// Bytes sent, pictures sent as region updates and as plain pictures, all in this run.
+    bytes: u64,
+    regions: u32,
+    plain: u32,
+}
+
+impl Sim {
+    fn new() -> Self {
+        Sim {
+            c: RegionCoder::new(W as u16, H as u16, true),
+            prev: None,
+            flight: Default::default(),
+            canvas: Image { y: vec![0; W * H], uv: vec![0; W * H / 2] },
+            t: 0,
+            id: 0,
+            last_full: 0,
+            bytes: 0,
+            regions: 0,
+            plain: 0,
+        }
+    }
+
+    /// `n` pictures more; returns what plain video alone would have sent for them.
+    fn run(&mut self, n: usize, picture: impl Fn(usize) -> Image, atlas: u64, plain: u64) -> u64 {
+        (self.bytes, self.regions, self.plain) = (0, 0, 0);
+        let mut alone = 0;
+        for _ in 0..n {
+            self.t += 1;
+            let cur = picture(self.t);
+            let now = self.t as u64 * 33_333;
+            let step = loop {
+                let busy = !self.flight.is_empty();
+                match self.c.plan(self.prev.as_ref().map(|p| p.view()), cur.view(), false, 40_000, now, busy) {
+                    Step::Wait => {
+                        assert!(busy, "a wait with nothing in flight");
+                        while !self.flight.is_empty() {
+                            self.land();
+                        }
+                    }
+                    step => break step,
+                }
+            };
+            alone += match &step {
+                Step::Still => 0,
+                Step::Encode(job) if job.key && job.atlas.is_none() => plain * 10,
+                _ => plain,
+            };
+            match step {
+                Step::Still | Step::Wait => continue,
+                Step::Packet(data) => {
+                    assert!(self.flight.is_empty(), "a region update with pictures in flight");
+                    self.bytes += data.len() as u64;
+                    self.regions += 1;
+                    self.id += 1;
+                    apply(&mut self.canvas, &data, self.id, None, &cur);
+                    self.check(&cur);
+                }
+                Step::Encode(job) if job.atlas.is_some() => {
+                    assert!(self.flight.is_empty(), "a region update with pictures in flight");
+                    let (aw, ah) = job.atlas.map(|(w, h)| (w as usize, h as usize)).unwrap();
+                    let (mut y, mut uv) = (vec![0; aw * ah], vec![0; aw * ah / 2]);
+                    assert!(self.c.pack(&job, cur.view(), &mut y, aw, &mut uv, aw));
+                    let size = (job.pixels * atlas / 1000) as usize;
+                    let key = job.key;
+                    let p = self.c.finish(job, &au(size), key).unwrap();
+                    self.bytes += p.data.len() as u64;
+                    self.regions += 1;
+                    self.id += 1;
+                    apply(&mut self.canvas, &p.data, self.id, Some((&y, &uv, aw)), &cur);
+                    self.check(&cur);
+                }
+                Step::Encode(job) => {
+                    let size = if job.key { plain as usize * 10 } else { plain as usize * (self.t - self.last_full).clamp(1, 30) };
+                    self.last_full = self.t;
+                    self.flight.push_back((job, Image { y: cur.y.clone(), uv: cur.uv.clone() }, size));
+                    if self.flight.len() == 2 {
+                        self.land();
+                    }
+                }
+            }
+            self.prev = Some(cur);
+        }
+        while !self.flight.is_empty() {
+            self.land();
+        }
+        alone
+    }
+
+    /// The full-size encoder's oldest picture in flight comes out.
+    fn land(&mut self) {
+        let (job, cur, size) = self.flight.pop_front().unwrap();
+        let key = job.key;
+        let p = self.c.finish(job, &au(size), key).unwrap();
+        self.bytes += p.data.len() as u64;
+        self.id += 1;
+        if p.region {
+            self.regions += 1;
+            apply(&mut self.canvas, &p.data, self.id, None, &cur);
+        } else {
+            self.plain += 1;
+            self.canvas = Image { y: cur.y.clone(), uv: cur.uv.clone() };
+        }
+        self.check(&cur);
+    }
+
+    fn check(&mut self, cur: &Image) {
+        assert!(self.canvas.y == cur.y && self.canvas.uv == cur.uv, "canvas differs after picture {}", self.t);
+        self.c.commit(self.id);
+    }
+}
+
+/// A fake access unit of `size` bytes.
+fn au(size: usize) -> Vec<u8> {
+    let mut au = vec![0; size.max(4)];
+    au[3] = 1; // a start code
+    au
+}
+
+#[test]
+fn plain_pictures_when_they_cost_less() {
+    // A video: every atlas picture new (300 bytes per 1000 pixels: 72 KB), plain pictures predict
+    // it from the one before (20 KB).
+    let scene = Scene::new();
+    let mut sim = Sim::new();
+    // The estimate from the plain pictures is higher: region updates aren't even tried, exactly
+    // what plain video alone sends.
+    let alone = sim.run(900, |t| scene.video(t), 300, 20_000);
+    assert_eq!(sim.c.mode(), Mode::Plain);
+    assert_eq!((sim.regions, sim.bytes), (0, alone));
+}
+
+#[test]
+fn region_updates_when_they_cost_less() {
+    // A dragged window: moves and a few blocks, plain pictures 40 KB each.
+    let scene = Scene::new();
+    let mut sim = Sim::new();
+    let alone = sim.run(450, |t| scene.drag(t), 300, 40_000);
+    assert_eq!(sim.c.mode(), Mode::Regions);
+    // Plain pictures for the first half second only: region updates cost far less, no checks.
+    assert!(sim.regions >= 420, "{} region updates, {} plain", sim.regions, sim.plain);
+    assert!(sim.bytes < alone / 4, "{} vs {alone} plain alone", sim.bytes);
+    let alone = sim.run(450, |t| scene.drag(t), 300, 40_000);
+    assert_eq!(sim.plain, 0);
+    assert!(sim.bytes < alone / 5, "{} vs {alone} plain alone", sim.bytes);
+}
+
+#[test]
+fn back_to_region_updates_when_the_content_changes() {
+    let scene = Scene::new();
+    let mut sim = Sim::new();
+    let mut alone = sim.run(450, |t| scene.video(t), 300, 20_000);
+    let mut bytes = sim.bytes;
+    assert_eq!(sim.c.mode(), Mode::Plain);
+    // A window dragged instead: the estimate from plain pictures says region updates cost less.
+    alone += sim.run(30, |t| scene.drag(t), 300, 40_000);
+    bytes += sim.bytes;
+    assert_eq!(sim.c.mode(), Mode::Regions);
+    alone += sim.run(300, |t| scene.drag(t), 300, 40_000);
+    bytes += sim.bytes;
+    assert!(sim.plain <= 30, "{} plain", sim.plain);
+    // And the video again: plain pictures at once (the plain rate measured is believed).
+    alone += sim.run(60, |t| scene.video(t), 300, 20_000);
+    bytes += sim.bytes;
+    assert_eq!(sim.c.mode(), Mode::Plain);
+    assert!(bytes < alone, "{bytes} vs {alone} plain alone");
+}
+
+#[test]
+fn about_the_same_cost_switches_little() {
+    // Region updates of the dragged window cost about 6.4 KB a picture: plain pictures a little
+    // more or less. Whichever is used, at most a few percent more than plain video alone.
+    let scene = Scene::new();
+    for plain in [6_000, 6_500, 7_000] {
+        let mut sim = Sim::new();
+        let (mut alone, mut bytes) = (0, 0);
+        for _ in 0..3 {
+            alone += sim.run(300, |t| scene.drag(t), 300, plain);
+            bytes += sim.bytes;
+        }
+        assert!(bytes * 100 < alone * 104, "plain {plain}: {bytes} vs {alone} plain alone");
+        assert!(sim.c.chooser.switches <= 6, "plain {plain}: {} switches", sim.c.chooser.switches);
+    }
+}
+
+#[test]
+fn pictures_in_flight_take_one_idr() {
+    let scene = Scene::new();
+    let mut c = RegionCoder::new(W as u16, H as u16, true);
+    let (a, b, d) = (scene.video(1), scene.video(2), scene.video(3));
+    // The IDR, then the next capture while it's in flight: a P picture, not a second IDR.
+    let idr = encode(c.plan(None, a.view(), false, 40_000, 0, false));
+    let next = encode(c.plan(Some(a.view()), b.view(), false, 40_000, 33_333, true));
+    assert!(idr.key && !next.key && next.atlas.is_none());
+    // The IDR comes out a P picture (an encoder that failed): the next capture is an IDR again.
+    assert!(c.finish(idr, &au(10), false).is_none());
+    assert!(c.finish(next, &au(10), false).is_some());
+    let again = encode(c.plan(Some(b.view()), d.view(), false, 40_000, 66_666, true));
+    assert!(again.key);
+    assert_eq!(c.finish(again, &au(10), true).map(|p| (p.key, p.region)), Some((true, false)));
+    c.commit(3);
+    // A keyframe request with a picture in flight: one IDR.
+    let p = encode(c.plan(Some(d.view()), a.view(), true, 40_000, 99_999, false));
+    let q = encode(c.plan(Some(a.view()), b.view(), false, 40_000, 133_333, true));
+    assert!(p.key && !q.key);
 }

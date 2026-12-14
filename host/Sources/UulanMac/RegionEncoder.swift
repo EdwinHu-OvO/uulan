@@ -10,6 +10,10 @@ import VideoToolbox
 /// packed into a small atlas picture, or the whole capture) and when an encoder must start with an
 /// IDR. This keeps the capture sent last and the VideoToolbox encoders, the full-size one and up
 /// to three atlas sizes, and does as told, a capture at a time on its own thread.
+///
+/// Whole captures (plain video, when region updates would cost more) are pipelined as
+/// VideoEncoder does: up to two in flight, the second handed over just before the first is done,
+/// finished in the encoder's output callback. Anything else waits for them (the engine says so).
 final class RegionEncoder: FrameEncoder {
     let width: Int
     let height: Int
@@ -31,6 +35,14 @@ final class RegionEncoder: FrameEncoder {
     private var nextFrameId: UInt32
     private let wake = DispatchSemaphore(value: 0)
     private let stoppedSem = DispatchSemaphore(value: 0)
+
+    // The full-size encoder's pictures in flight and its pace (lock), as VideoEncoder's.
+    private var inFlight = 0
+    private var lastSubmitUs: UInt64 = 0
+    private var lastDoneUs: UInt64 = 0
+    private var svcEstUs: UInt64 = 0
+    /// The full-size encoder failed in its callback: the encode thread opens a new one.
+    private var fullBroken = false
 
     // Stats (lock).
     private var statEncoded = 0
@@ -148,9 +160,21 @@ final class RegionEncoder: FrameEncoder {
             var job: (CVPixelBuffer, CMTime, UInt64, UInt64)?
             if backlogged && pending != nil {
                 timeoutUs = 2_000
-            } else {
-                job = pending
-                pending = nil
+            } else if pending != nil && inFlight < 2 {
+                // With a picture in flight, the next goes to the encoder just before that one is
+                // done (until then a fresher capture may take its place).
+                let lead = VideoEncoder.jitLeadUs
+                var due: UInt64 = 0
+                if inFlight == 1 && lead > 0 && svcEstUs > lead {
+                    due = max(lastSubmitUs, lastDoneUs) &+ svcEstUs &- lead
+                }
+                let now = Clock.nowUs()
+                if now >= due {
+                    job = pending
+                    pending = nil
+                } else {
+                    timeoutUs = Int(min(due - now, 50_000))
+                }
             }
             let force = job != nil && forceKey
             if force { forceKey = false }
@@ -160,7 +184,7 @@ final class RegionEncoder: FrameEncoder {
                 encode(pb, pts: pts, captureUs: cap, enqueuedUs: enq, force: force, fps: fps, kbps: kbps)
             }
         }
-        full?.close()
+        full?.close()   // its last pictures come out first
         full = nil
         for t in atlases.values { t.close() }
         atlases.removeAll()
@@ -184,15 +208,40 @@ final class RegionEncoder: FrameEncoder {
 
         var cur = Self.planes(pb)
         var old = prevLocked ? prev.map(Self.planes) : nil
-        let fid = nextId
-        var plan = [UInt32](repeating: 0, count: 9)
-        let step = withUnsafePointer(to: &cur) { c in
-            if var o = old {
-                return withUnsafePointer(to: &o) { p in
-                    uulan_hs_region_plan(id, p, c, UInt16(width), UInt16(height), force, UInt32(kbps), engineUs(captureUs), fid, &plan)
+        var plan = [UInt32](repeating: 0, count: 10)
+        func ask(busy: Bool) -> UInt8 {
+            let fid = nextId
+            return withUnsafePointer(to: &cur) { c in
+                if var o = old {
+                    return withUnsafePointer(to: &o) { p in
+                        uulan_hs_region_plan(id, p, c, UInt16(width), UInt16(height), force, UInt32(kbps), engineUs(captureUs), fid, busy, &plan)
+                    }
                 }
+                return uulan_hs_region_plan(id, nil, c, UInt16(width), UInt16(height), force, UInt32(kbps), engineUs(captureUs), fid, busy, &plan)
             }
-            return uulan_hs_region_plan(id, nil, c, UInt16(width), UInt16(height), force, UInt32(kbps), engineUs(captureUs), fid, &plan)
+        }
+        /// A full-size encoder that failed in its callback is opened again (its pictures in
+        /// flight come out, or fail, first).
+        func mend() -> Bool {
+            lock.lock()
+            let broken = fullBroken
+            fullBroken = false
+            lock.unlock()
+            if broken {
+                full?.close()
+                full = nil
+            }
+            return broken
+        }
+        lock.lock()
+        let busy = inFlight > 0
+        lock.unlock()
+        var step = ask(busy: busy && !mend())
+        if step == 3 {
+            // Region updates are against the picture sent last: the ones in flight go out first.
+            full?.drain()
+            _ = mend()
+            step = ask(busy: false)
         }
         old = nil
         switch step {
@@ -244,22 +293,108 @@ final class RegionEncoder: FrameEncoder {
             return
         }
         let encStart = Clock.nowUs()
+        if atlasSize == 0 {
+            let submitted = submitFull(track, picture, pts: pts, key: key, fps: fps, kbps: rate, captureUs: captureUs,
+                                       enqueuedUs: enqueuedUs, startUs: startUs, submitUs: encStart)
+            if submitted && plan[9] != 0, let prev {
+                estimate(prev, pb)
+            }
+            return
+        }
         guard let au = track.encode(picture, pts: pts, key: key, fps: fps, kbps: rate, qp: qp) else {
             uulan_hs_region_failed(id)
             drop(track, atlasSize)
             return
         }
+        // An atlas picture: nothing in flight, the frame id is the next.
         let doneUs = Clock.nowUs()
         let ok = au.bytes.withUnsafeBufferPointer { b in
-            uulan_hs_region_finish(id, b.baseAddress, b.count, au.key, engineUs(captureUs), engineUs(doneUs), fid)
+            uulan_hs_region_finish(id, b.baseAddress, b.count, au.key, engineUs(captureUs), engineUs(doneUs), nextId)
         }
         guard ok else {
-            log("HEVC regions: \(atlasSize == 0 ? "full-size" : "atlas") encoder skipped an IDR, starting it over")
+            log("HEVC regions: atlas encoder skipped an IDR, starting it over")
             drop(track, atlasSize)
             return
         }
-        sent(pb, key: au.key && atlasSize == 0, captureUs: captureUs, enqueuedUs: enqueuedUs, startUs: startUs,
-             encodeUs: doneUs - encStart)
+        sent(pb, key: false, captureUs: captureUs, enqueuedUs: enqueuedUs, startUs: startUs, encodeUs: doneUs - encStart)
+    }
+
+    /// A plain picture is with the encoder: the engine compares it with the capture before it
+    /// meanwhile, for what region updates would have sent.
+    private func estimate(_ prev: CVPixelBuffer, _ cur: CVPixelBuffer) {
+        guard CVPixelBufferLockBaseAddress(cur, .readOnly) == kCVReturnSuccess else { return }
+        defer { CVPixelBufferUnlockBaseAddress(cur, .readOnly) }
+        guard CVPixelBufferLockBaseAddress(prev, .readOnly) == kCVReturnSuccess else { return }
+        defer { CVPixelBufferUnlockBaseAddress(prev, .readOnly) }
+        var c = Self.planes(cur)
+        var p = Self.planes(prev)
+        uulan_hs_region_estimate(id, &p, &c, UInt16(width), UInt16(height))
+    }
+
+    /// The whole capture (plain, or masked) to the full-size encoder, finished in its callback:
+    /// the next capture is planned against this one meanwhile. False: not taken.
+    @discardableResult
+    private func submitFull(_ track: Track, _ pb: CVPixelBuffer, pts: CMTime, key: Bool, fps: Int, kbps: Int,
+                            captureUs: UInt64, enqueuedUs: UInt64, startUs: UInt64, submitUs: UInt64) -> Bool {
+        previous = pb
+        lock.lock()
+        inFlight += 1
+        lastSubmitUs = submitUs
+        encQueueSampler.record(startUs > enqueuedUs ? startUs - enqueuedUs : 0)
+        lock.unlock()
+        let ok = track.submit(pb, pts: pts, key: key, fps: fps, kbps: kbps) { [weak self] au in
+            self?.landed(au, captureUs: captureUs, submitUs: submitUs)
+        }
+        guard !ok else { return true }
+        // Not taken: the pictures before it come out, then this one is the engine's oldest.
+        track.drain()
+        lock.lock()
+        inFlight -= 1
+        lock.unlock()
+        uulan_hs_region_failed(id)
+        drop(track, 0)
+        previous = nil
+        return false
+    }
+
+    /// A whole capture came out of the full-size encoder (VideoToolbox's thread, in order).
+    private func landed(_ au: (bytes: [UInt8], key: Bool)?, captureUs: UInt64, submitUs: UInt64) {
+        let doneUs = Clock.nowUs()
+        lock.lock()
+        // Engine time: from when it could start (submitted, or the one before done).
+        let begin = max(submitUs, lastDoneUs)
+        if let au, !au.key, doneUs > begin, doneUs - begin < 50_000 {
+            svcEstUs = svcEstUs == 0 ? doneUs - begin : (svcEstUs * 4 + doneUs - begin) / 5
+        }
+        lastDoneUs = doneUs
+        let fid = nextFrameId
+        lock.unlock()
+        var ok = false
+        if let au {
+            ok = au.bytes.withUnsafeBufferPointer { b in
+                uulan_hs_region_finish(id, b.baseAddress, b.count, au.key, engineUs(captureUs), engineUs(doneUs), fid)
+            }
+            if !ok { log("HEVC regions: full-size encoder skipped an IDR, starting it over") }
+        } else {
+            uulan_hs_region_failed(id)
+        }
+        let now = Clock.nowUs()
+        lock.lock()
+        // Still in flight while it was finished: a capture planned meanwhile waited for it.
+        inFlight -= 1
+        if ok, let au {
+            nextFrameId &+= 1
+            statEncoded += 1
+            if au.key { statKeyframes += 1 }
+            encodeSampler.record(doneUs > submitUs ? doneUs - submitUs : 0)
+            pipelineSampler.record(now > captureUs ? now - captureUs : 0)
+        } else {
+            fullBroken = true
+        }
+        let signal = running && pending != nil && !wakePending
+        if signal { wakePending = true }
+        lock.unlock()
+        if signal { wake.signal() }
     }
 
     /// The packet went out: `pb` is the base now.
@@ -397,6 +532,33 @@ final class RegionEncoder: FrameEncoder {
             // The picture now, not after the next ones.
             VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: pts)
             return box.au
+        }
+
+        /// Hands `pb` over and returns: `done` gets its access unit (nil: none) on VideoToolbox's
+        /// thread, pictures in order. False: not taken (`done` isn't called).
+        func submit(_ pb: CVPixelBuffer, pts: CMTime, key: Bool, fps: Int, kbps: Int,
+                    done: @escaping ((bytes: [UInt8], key: Bool)?) -> Void) -> Bool {
+            VTSession.setRate(session, from: self.kbps, to: kbps)
+            self.kbps = kbps
+            if fps != self.fps {
+                _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
+                self.fps = fps
+            }
+            let props: CFDictionary? = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary : nil
+            let st = VTCompressionSessionEncodeFrame(
+                session, imageBuffer: pb, presentationTimeStamp: pts, duration: .invalid,
+                frameProperties: props, infoFlagsOut: nil
+            ) { status, flags, sbuf in
+                guard status == noErr, !flags.contains(.frameDropped), let sbuf else { return done(nil) }
+                done(VTSession.annexB(sbuf, hevc: true))
+            }
+            if st != noErr { log("HEVC regions: VTCompressionSessionEncodeFrame failed: \(st)") }
+            return st == noErr
+        }
+
+        /// Returns once the pictures handed over have come out.
+        func drain() {
+            VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
         }
 
         func close() {
