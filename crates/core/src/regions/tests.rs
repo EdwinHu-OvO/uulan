@@ -254,6 +254,50 @@ fn tiered_inline_multiple_rows_and_legacy_rejection() {
 
 /// Three runs over identical synthetic NV12 captures. Includes the first full
 /// intra picture, region metadata and any fallback images. No network framing.
+/// Text-like rows in a `w`×`h` box at (`x0`, `y0`), scrolled up `scroll` rows: the same glyphs on
+/// every line, each line shifted (code, tables), so most patches repeat all over.
+fn text(img: &mut Image, x0: usize, y0: usize, w: usize, h: usize, scroll: usize) {
+    for row in 0..h {
+        let y = row + scroll;
+        let line = y / 18;
+        for col in 0..w {
+            let glyph = ((col + (line % 3) * 40) / 9) % 7;
+            img.y[(y0 + row) * img.stride + x0 + col] =
+                if y % 18 < 12 && (col / 3 + glyph) % 4 != 0 { 40 + (glyph * 25) as u8 } else { 230 };
+        }
+    }
+}
+
+/// The pixels a plan sends as new (not moved).
+fn sent(plan: &Plan) -> usize {
+    plan.copies.iter().map(|c| c.dst.w as usize * c.dst.h as usize).sum()
+}
+
+#[test]
+fn repeated_text_moves_instead_of_being_sent_again() {
+    let (w, h) = (1920, 1080);
+    // A window of repeated text dragged 8 right and 4 down.
+    let mut prev = Image::new(w, h, 0);
+    prev.window(0, 0, w, h, 3);
+    let mut cur = Image::new(w, h, 0);
+    cur.window(0, 0, w, h, 3);
+    text(&mut prev, 300, 200, 900, 600, 0);
+    text(&mut cur, 308, 204, 900, 600, 0);
+    let plan = analyze_tiered(prev.view(), cur.view()).unwrap();
+    let (moved, new) = (plan.moves.len(), sent(&plan));
+    check_plan(&prev, &cur, plan.route, plan);
+    assert!(moved > 0 && new < 900 * 600 / 10, "{new} pixels sent");
+    // A page of it scrolled 7 rows: only the new rows at the bottom are new.
+    let mut prev = Image::new(w, h, 0);
+    let mut cur = Image::new(w, h, 0);
+    text(&mut prev, 0, 40, w, 1000, 100);
+    text(&mut cur, 0, 40, w, 1000, 107);
+    let plan = analyze_tiered(prev.view(), cur.view()).unwrap();
+    let new = sent(&plan);
+    check_plan(&prev, &cur, plan.route, plan);
+    assert!(new < w * 64, "{new} pixels sent");
+}
+
 #[test]
 #[ignore = "requires UULAN_TEST_FFMPEG with hevc_nvenc and NVIDIA hardware"]
 fn nvenc_drag_payload_comparison() {

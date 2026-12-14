@@ -352,11 +352,24 @@ impl<'a> Nv12<'a> {
     }
 }
 
+/// The most move vectors tried per picture (the one moving the most blocks first).
+const VECTORS: usize = 3;
+/// Samples that look for the nearest place with their content, per picture.
+const NEAR_SAMPLES: usize = 1024;
+
 // Coprime sampling steps cover all dx/dy phases in a 143x143 textured region.
 // Collisions can only cost compression. Every proposed copy is checked byte for byte.
-fn motion(prev: Nv12, cur: Nv12, dirty: &[Rect]) -> Option<(i32, i32)> {
+//
+// Each sample of `cur` votes for the last place in `prev` with the same content. Repeated content
+// (text, code, tables, patterns) has it in many places, the last rarely the one it came from, and
+// the votes scatter: then some samples (at most NEAR_SAMPLES, spread over the changes) also vote
+// for the nearest place with it, a few sample rows around. For the samples whose source was
+// sampled (one in 169, the steps being 11 and 13) that is the true vector, nearer than any
+// repetition. The vectors voted most are ranked by how many of (a sample of) the changed blocks
+// they move.
+fn motion(prev: Nv12, cur: Nv12, dirty: &[Rect]) -> Vec<(i32, i32)> {
     if dirty.len() < 48 {
-        return None;
+        return Vec::new();
     }
     let hash = |image: Nv12, x: usize, y: usize| {
         // One short horizontal run is highly ambiguous on text and can land
@@ -375,54 +388,185 @@ fn motion(prev: Nv12, cur: Nv12, dirty: &[Rect]) -> Option<(i32, i32)> {
         let s = a.rotate_left(7) ^ b.rotate_left(23) ^ c.rotate_left(37) ^ d.rotate_left(53);
         Some((s.wrapping_mul(0x9e3779b97f4a7c15) >> 48) as usize)
     };
-    let mut table = vec![u32::MAX; 65536];
-    for y in (0..prev.height.saturating_sub(11)).step_by(13) {
-        for x in (0..prev.width.saturating_sub(15)).step_by(13) {
+    // A sample's content at `p` in `prev`: its vector, if it really is (16 pixels of three rows).
+    let vector = |x: usize, y: usize, p: u32| {
+        let (px, py) = ((p & 65535) as usize, (p >> 16) as usize);
+        let d = (px as i32 - x as i32, py as i32 - y as i32);
+        if d == (0, 0) || d.0.abs() > 768 || d.1.abs() > 768 {
+            return None;
+        }
+        let a = y * cur.ys + x;
+        let b = py * prev.ys + px;
+        let same = cur.y[a..a + 16] == prev.y[b..b + 16]
+            && cur.y[a + cur.ys..a + cur.ys + 16] == prev.y[b + prev.ys..b + prev.ys + 16]
+            && cur.y[a + 7 * cur.ys..a + 7 * cur.ys + 16] == prev.y[b + 7 * prev.ys..b + 7 * prev.ys + 16];
+        same.then_some(d)
+    };
+    let norm = |(dx, dy): (i32, i32)| (dx.unsigned_abs() + dy.unsigned_abs()) as usize;
+    let rows = || (0..prev.height.saturating_sub(11)).step_by(13);
+    let cols = || (0..prev.width.saturating_sub(15)).step_by(13);
+    // Every sample of `cur` in the changes, in order.
+    let each = |f: &mut dyn FnMut(usize, usize)| {
+        for r in dirty {
+            let (x0, y0) = (r.x as usize, r.y as usize);
+            for y in ((y0.div_ceil(11) * 11)..(y0 + r.h as usize).min(cur.height.saturating_sub(11))).step_by(11) {
+                for x in ((x0.div_ceil(11) * 11)..(x0 + r.w as usize).min(cur.width.saturating_sub(15))).step_by(11) {
+                    f(x, y);
+                }
+            }
+        }
+    };
+    // The buffers stay with the thread (an encoder's): fresh ones each picture fault pages in.
+    thread_local! {
+        static BUFFERS: std::cell::RefCell<(Vec<u32>, Vec<u32>, Vec<u32>)> = Default::default();
+    }
+    let (mut table, mut start, mut places) = BUFFERS.take();
+    // The last sample of `prev` with each content (y << 16 | x).
+    table.clear();
+    table.resize(65536, u32::MAX);
+    for y in rows() {
+        for x in cols() {
             if let Some(k) = hash(prev, x, y) {
                 table[k] = ((y as u32) << 16) | x as u32;
             }
         }
     }
-    let mut votes = HashMap::<(i32, i32), usize>::new();
-    let mut best = (1, None);
-    for r in dirty {
-        let (x0, y0) = (r.x as usize, r.y as usize);
-        for y in ((y0.div_ceil(11) * 11)..(y0 + r.h as usize).min(cur.height.saturating_sub(11)))
-            .step_by(11)
-        {
-            for x in ((x0.div_ceil(11) * 11)..(x0 + r.w as usize).min(cur.width.saturating_sub(15)))
-                .step_by(11)
-            {
-                let Some(k) = hash(cur, x, y) else { continue };
-                let p = table[k];
-                if p == u32::MAX {
-                    continue;
-                }
-                let (px, py) = ((p & 65535) as usize, (p >> 16) as usize);
-                let d = (px as i32 - x as i32, py as i32 - y as i32);
-                if d == (0, 0) || d.0.abs() > 768 || d.1.abs() > 768 {
-                    continue;
-                }
-                let a = y * cur.ys + x;
-                let b = py * prev.ys + px;
-                if cur.y[a..a + 16] != prev.y[b..b + 16]
-                    || cur.y[a + cur.ys..a + cur.ys + 16] != prev.y[b + prev.ys..b + prev.ys + 16]
-                    || cur.y[a + 7 * cur.ys..a + 7 * cur.ys + 16]
-                        != prev.y[b + 7 * prev.ys..b + 7 * prev.ys + 16]
-                {
-                    continue;
-                }
-                // Count every sample: repeated text (code, tables) gives a wrong vector its
-                // first dozen votes before the true one, which then wins by far.
-                let v = votes.entry(d).or_default();
-                *v += 1;
-                if *v > best.0 {
-                    best = (*v, Some(d));
+    let mut far = HashMap::<(i32, i32), usize>::new();
+    let mut samples = 0;
+    each(&mut |x, y| {
+        samples += 1;
+        let Some(k) = hash(cur, x, y) else { return };
+        if let Some(d) = (table[k] != u32::MAX).then(|| vector(x, y, table[k])).flatten() {
+            *far.entry(d).or_default() += 1;
+        }
+    });
+    let found: usize = far.values().sum();
+    let scattered = found >= 32 && far.values().max().is_some_and(|&n| n * 2 < found);
+    let mut near = HashMap::<(i32, i32), usize>::new();
+    if scattered {
+        // Every sample of `prev` by content, each content's in raster order: k's are
+        // places[start[k]..start[k + 1]].
+        start.clear();
+        start.resize(65538, 0);
+        for y in rows() {
+            for x in cols() {
+                if let Some(k) = hash(prev, x, y) {
+                    start[k + 2] += 1;
                 }
             }
         }
+        for k in 2..start.len() {
+            start[k] += start[k - 1];
+        }
+        places.clear();
+        places.resize(start[65537] as usize, 0);
+        for y in rows() {
+            for x in cols() {
+                if let Some(k) = hash(prev, x, y) {
+                    let at = &mut start[k + 1];
+                    places[*at as usize] = ((y as u32) << 16) | x as u32;
+                    *at += 1;
+                }
+            }
+        }
+        // The nearest place in `list` with the content at (x, y): sample rows nearest first, in
+        // each the places nearest first, at most 6 rows up and down and 8 places compared.
+        let nearest = |x: usize, y: usize, list: &[u32]| {
+            let mut best: Option<(i32, i32)> = None;
+            let mut tried = 0;
+            let row = |r: usize| {
+                let y0 = ((r * 13) as u32) << 16;
+                let lo = list.partition_point(|&p| p < y0);
+                &list[lo..lo + list[lo..].partition_point(|&p| p < y0 + (1 << 16))]
+            };
+            let first = y / 13;
+            for o in 0..6 {
+                for r in [first.checked_sub(o), Some(first + o + 1)].into_iter().flatten() {
+                    let dy = (r * 13).abs_diff(y);
+                    if best.is_some_and(|b| dy >= norm(b)) {
+                        continue;
+                    }
+                    let places = row(r);
+                    let i = places.partition_point(|&p| ((p & 65535) as usize) < x);
+                    let (mut left, mut right) = (i, i);
+                    while tried < 8 {
+                        let l = left.checked_sub(1).map(|j| (places[j], x - (places[j] & 65535) as usize));
+                        let r = places.get(right).map(|&p| (p, (p & 65535) as usize - x));
+                        let (p, dx) = match (l, r) {
+                            (Some(l), Some(r)) if l.1 <= r.1 => {
+                                left -= 1;
+                                l
+                            }
+                            (_, Some(r)) => {
+                                right += 1;
+                                r
+                            }
+                            (Some(l), None) => {
+                                left -= 1;
+                                l
+                            }
+                            (None, None) => break,
+                        };
+                        if best.is_some_and(|b| dx + dy >= norm(b)) {
+                            break;
+                        }
+                        tried += 1;
+                        if let Some(d) = vector(x, y, p) {
+                            best = Some(d);
+                        }
+                    }
+                }
+            }
+            best
+        };
+        let every = (samples / NEAR_SAMPLES).max(1);
+        let mut n = 0;
+        each(&mut |x, y| {
+            n += 1;
+            if n % every != 0 {
+                return;
+            }
+            let Some(k) = hash(cur, x, y) else { return };
+            if let Some(d) = nearest(x, y, &places[start[k] as usize..start[k + 1] as usize]) {
+                *near.entry(d).or_default() += 1;
+            }
+        });
     }
-    best.1
+    BUFFERS.set((table, start, places));
+    let top = |votes: HashMap<(i32, i32), usize>| {
+        let mut v: Vec<_> = votes.into_iter().filter(|&(_, n)| n >= 2).collect();
+        v.sort_unstable_by_key(|&(d, n)| (std::cmp::Reverse(n), norm(d), d));
+        v.into_iter().take(4).map(|(d, _)| d)
+    };
+    let mut candidates: Vec<(i32, i32)> = top(far).collect();
+    for d in top(near) {
+        if !candidates.contains(&d) {
+            candidates.push(d);
+        }
+    }
+    if candidates.len() <= 1 {
+        return candidates;
+    }
+    // Ranked by the blocks they move, of up to 256 changed ones.
+    let step = (dirty.len() / 256).max(1);
+    let mut ranked: Vec<((i32, i32), usize)> = candidates
+        .into_iter()
+        .map(|d| {
+            let moved = dirty
+                .iter()
+                .step_by(step)
+                .filter(|r| {
+                    let (x, y) = (r.x as i32 + d.0, r.y as i32 + d.1);
+                    x >= 0 && y >= 0 && cur.matches(prev, **r, x as usize, y as usize)
+                })
+                .count();
+            (d, moved)
+        })
+        .filter(|&(_, moved)| moved > 0)
+        .collect();
+    ranked.sort_unstable_by_key(|&(d, moved)| (std::cmp::Reverse(moved), norm(d), d));
+    let most = ranked.first().map_or(0, |&(_, m)| m);
+    ranked.into_iter().take(VECTORS).filter(|&(_, m)| m * 8 >= most).map(|(d, _)| d).collect()
 }
 
 // Build horizontal runs, then fuse vertically adjacent runs where source pitch agrees.
@@ -561,17 +705,18 @@ fn plan_regions(prev: Nv12, cur: Nv12, tiered: bool) -> Option<Plan> {
     let mut plan = Plan::plain(Route::Moves);
     plan.tier = tiered.then_some(0);
     let legacy = atlas_size(w as u16, h as u16);
-    let vector = motion(prev, cur, &dirty);
+    let vectors = motion(prev, cur, &dirty);
     let shifted = |dst: Rect| {
-        let (dx, dy) = vector?;
-        let (x, y) = (dst.x as i32 + dx, dst.y as i32 + dy);
-        (x >= 0 && y >= 0 && cur.matches(prev, dst, x as usize, y as usize)).then_some(Move {
-            src_x: x as u16,
-            src_y: y as u16,
-            dst,
+        vectors.iter().find_map(|&(dx, dy)| {
+            let (x, y) = (dst.x as i32 + dx, dst.y as i32 + dy);
+            (x >= 0 && y >= 0 && cur.matches(prev, dst, x as usize, y as usize)).then_some(Move {
+                src_x: x as u16,
+                src_y: y as u16,
+                dst,
+            })
         })
     };
-    if vector.is_some() {
+    if !vectors.is_empty() {
         dirty.retain(|&dst| {
             if let Some(m) = shifted(dst) {
                 merge(&mut plan.moves, m);
