@@ -86,7 +86,7 @@ final class InputInjector {
     private func heldFlagsLocked(inherited: CGEventFlags) -> CGEventFlags {
         var f = modifiers
         for kc in pressedKeys { f.formUnion(KeyMap.deviceFlag(kc)) }
-        if capsLockOn() ?? inherited.contains(.maskAlphaShift) { f.insert(.maskAlphaShift) }
+        if capsLockLocked(inherited: inherited) { f.insert(.maskAlphaShift) }
         return f
     }
 
@@ -342,9 +342,28 @@ final class InputInjector {
         return on
     }
 
+    /// Caps Lock as the viewer set it, while the Mac doesn't keep it: with no keyboard attached
+    /// (a Mac mini used only remotely) IOHIDSystem accepts the change and still reads back off.
+    /// Dropped as soon as the Mac's own state agrees again (a keyboard is plugged in, or it was
+    /// only slow), so a local Caps Lock press is followed again from then on.
+    private var softCapsLock: Bool?
+
+    private func capsLockLocked(inherited: CGEventFlags) -> Bool {
+        let system = capsLockOn()
+        if let soft = softCapsLock {
+            if system == soft { softCapsLock = nil } else { return soft }
+        }
+        return system ?? inherited.contains(.maskAlphaShift)
+    }
+
     private func toggleCapsLock() {
-        guard let on = capsLockOn() else { return }
-        IOHIDSetModifierLockState(hid, 1, !on)
+        let target = !capsLockLocked(inherited: [])
+        if hid != 0 { IOHIDSetModifierLockState(hid, 1, target) }
+        let system = capsLockOn()
+        softCapsLock = system == target ? nil : target
+        if softCapsLock != nil {
+            log("Caps Lock: the Mac kept \(system.map { $0 ? "on" : "off" } ?? "unknown") (no keyboard attached?), typing with it \(target ? "on" : "off")")
+        }
     }
 }
 
