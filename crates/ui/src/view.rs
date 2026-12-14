@@ -70,8 +70,6 @@ pub struct MainView {
     custom_mbps: Entity<InputState>,
     resolution: Entity<SelectState<Choices>>,
     codec: Entity<SelectState<Choices>>,
-    encoder_gpu: Entity<SelectState<Choices>>,
-    encoder_gpu_ids: Vec<String>,
     display: Entity<SelectState<Choices>>,
     /// Display ids behind the `display` choices.
     display_ids: Vec<u32>,
@@ -91,7 +89,6 @@ pub struct MainView {
     seen_hevc: Option<bool>,
     seen_resolution: Resolution,
     seen_codec: CodecPref,
-    seen_encoder_gpu: String,
     seen_display_id: u32,
     /// We minimized this window for a session and should bring it back when it ends.
     minimized_for_session: bool,
@@ -132,22 +129,6 @@ impl MainView {
         let res_ix = Resolution::ALL.iter().position(|r| *r == settings.resolution).unwrap_or(0);
         let codec_ix = CodecPref::ALL.iter().position(|c| *c == settings.codec).unwrap_or(0);
         let custom = settings.custom_mbps.to_string();
-        let seen_encoder_gpu = s.cfg.host.encoder_gpu.clone();
-        let mut encoder_gpu_ids = vec!["output".to_string()];
-        let mut encoder_gpu_items: Choices = vec!["跟随输出显卡".into()];
-        for gpu in s.host_encoder_gpus() {
-            encoder_gpu_ids.push(gpu.id);
-            encoder_gpu_items.push(gpu.name.into());
-        }
-        let encoder_gpu_ix = match encoder_gpu_ids.iter().position(|id| *id == seen_encoder_gpu) {
-            Some(ix) => ix,
-            None if seen_encoder_gpu.is_empty() => 0,
-            None => {
-                encoder_gpu_ids.push(seen_encoder_gpu.clone());
-                encoder_gpu_items.push("已保存的 GPU（当前不可用）".into());
-                encoder_gpu_ids.len() - 1
-            }
-        };
 
         let addr = cx.new(|cx| InputState::new(window, cx).placeholder("被控端 IP，例如 192.168.1.20"));
         let password = cx.new(|cx| InputState::new(window, cx).placeholder("被控端显示的密码").masked(true));
@@ -157,7 +138,6 @@ impl MainView {
         let codec_items: Choices = CodecPref::ALL.iter().map(|c| codec_label(*c, hevc).into()).collect();
         let codec = cx.new(|cx| SelectState::new(codec_items, Some(IndexPath::new(codec_ix)), window, cx));
         let display = cx.new(|cx| SelectState::new(Choices::new(), None, window, cx));
-        let encoder_gpu = cx.new(|cx| SelectState::new(encoder_gpu_items, Some(IndexPath::new(encoder_gpu_ix)), window, cx));
 
         {
             // Without "留在托盘", closing the main window quits (stopping the host too).
@@ -242,14 +222,6 @@ impl MainView {
                 });
             }
         }));
-        subs.push(cx.subscribe_in(&encoder_gpu, window, |this, select, ev: &SelectEvent<Choices>, _, cx| {
-            let SelectEvent::Confirm(Some(_)) = ev else { return };
-            let ix = select.read(cx).selected_index(cx).map(|i| i.row);
-            if let Some(id) = ix.and_then(|i| this.encoder_gpu_ids.get(i)).cloned() {
-                this.seen_encoder_gpu = id.clone();
-                this.state.update(cx, |s, cx| s.host_set_encoder_gpu(&id, cx));
-            }
-        }));
 
         let mut v = MainView {
             state,
@@ -258,8 +230,6 @@ impl MainView {
             custom_mbps,
             resolution,
             codec,
-            encoder_gpu,
-            encoder_gpu_ids,
             display,
             display_ids: Vec::new(),
             show_host_password: false,
@@ -272,7 +242,6 @@ impl MainView {
             seen_hevc: hevc,
             seen_resolution: settings.resolution,
             seen_codec: settings.codec,
-            seen_encoder_gpu,
             seen_display_id,
             host_pw_error: None,
             minimized_for_session: false,
@@ -383,7 +352,6 @@ impl MainView {
         let hevc = s.hevc;
         let res = s.cfg.settings.resolution;
         let codec_pref = s.cfg.settings.codec;
-        let encoder_gpu = s.cfg.host.encoder_gpu.clone();
         if let Some((a, p)) = auto {
             self.pick(&a, p, window, cx);
         } else {
@@ -407,11 +375,6 @@ impl MainView {
             self.seen_resolution = res;
             let ix = Resolution::ALL.iter().position(|r| *r == res).map(IndexPath::new);
             self.resolution.update(cx, |sel, cx| sel.set_selected_index(ix, window, cx));
-        }
-        if encoder_gpu != self.seen_encoder_gpu {
-            self.seen_encoder_gpu = encoder_gpu.clone();
-            let ix = self.encoder_gpu_ids.iter().position(|id| *id == encoder_gpu).map(IndexPath::new);
-            self.encoder_gpu.update(cx, |sel, cx| sel.set_selected_index(ix, window, cx));
         }
         if epoch != self.seen_epoch {
             self.seen_epoch = epoch;
@@ -711,14 +674,11 @@ impl MainView {
         let remember = s.remember;
 
         let size = settings.resolution.estimate(native);
-        let regions = settings.codec == CodecPref::HevcRegions;
         let hevc = settings.use_hevc(size, hevc_ok.unwrap_or(true));
-        let chroma_444 = hevc && !regions && settings.chroma_444;
+        let chroma_444 = hevc && settings.chroma_444;
         let kbps = settings.bitrate_kbps(size);
         let mut hints: Vec<&'static str> = Vec::new();
-        if regions {
-            hints.push("HEVC 局部更新仅支持新版 Mac 被控端。拖窗时复用已显示的内容，优先编码变化区域。使用 4:2:0，最高 400 Mbit/s。");
-        } else if size.0 as u64 * size.1 as u64 > 2560 * 1600 && !hevc {
+        if size.0 as u64 * size.1 as u64 > 2560 * 1600 && !hevc {
             hints.push("提示：4K 建议用 HEVC。Mac 的 H.264 编码 4K 一帧约 23 ms，HEVC 约 10 ms。");
         }
         if hevc && hevc_ok == Some(false) {
@@ -726,20 +686,17 @@ impl MainView {
         }
         if settings.chroma_444 && settings.codec == CodecPref::H264 {
             hints.push("提示：4:4:4 清晰文字仅支持 H.265 (HEVC)，当前选择了 H.264，连接时会自动回退 4:2:0。");
-        } else if !regions && settings.chroma_444 && hevc_ok == Some(false) {
+        } else if settings.chroma_444 && hevc_ok == Some(false) {
             hints.push("这台电脑不支持 HEVC 硬件解码，4:4:4 清晰文字无法生效，连接时会自动回退 4:2:0。");
         }
         if kbps > 150_000 {
             hints.push("码率很高：需要千兆有线网络。Wi-Fi 下建议「超清」或更低。");
         }
 
-        if settings.fps == uulan_core::config::FPS_UNCAPPED {
-            hints.push("不限帧时按被控端实际供帧速度推流，Windows 会暂时关闭垂直同步。");
-        }
         let fps_ix = FPS_CHOICES.iter().position(|f| *f == settings.fps);
         let fps_group = segmented(
             "fps",
-            FPS_CHOICES.iter().map(|&f| if f == uulan_core::config::FPS_UNCAPPED { "不限帧".into() } else { f.to_string() }).collect(),
+            FPS_CHOICES.iter().map(|f| f.to_string()).collect(),
             fps_ix,
             busy,
             &theme,
@@ -794,11 +751,15 @@ impl MainView {
                 .text_sm()
                 .text_color(theme.muted_foreground)
                 .child(format!(
-                    "预计 {}×{} @ {}  ·  {}  ·  约 {:.0} Mbit/s",
+                    "预计 {}×{} @ {} fps  ·  {}  ·  约 {:.0} Mbit/s",
                     size.0,
                     size.1,
-                    uulan_core::config::fps_label(settings.fps),
-                    uulan_core::net::codec_label(regions, hevc, chroma_444),
+                    settings.fps,
+                    match (hevc, chroma_444) {
+                        (true, true) => "HEVC 4:4:4",
+                        (true, false) => "HEVC",
+                        (false, _) => "H.264",
+                    },
                     kbps as f64 / 1000.0
                 ))
                 .into_any_element(),
@@ -857,7 +818,7 @@ impl MainView {
                             h_flex()
                                 .gap_2()
                                 .child(Input::new(&self.custom_mbps).disabled(busy).w(px(90.)))
-                                .child(div().text_sm().text_color(theme.muted_foreground).child("Mbit/s（2–400，受主机限制）")),
+                                .child(div().text_sm().text_color(theme.muted_foreground).child("Mbit/s（2–400）")),
                             &theme,
                         ))
                     })
@@ -1357,7 +1318,6 @@ impl MainView {
         let ui = s.cfg.ui.clone();
         let busy = s.running.is_some();
         let (autostart_on, autostart_busy, autostart_error) = (s.autostart, s.autostart_busy, s.autostart_error.clone());
-        let host_supported = s.host_supported();
         type Set = fn(&mut uulan_core::config::Config, bool);
         let toggle = |id: &'static str, label: &'static str, tip: &'static str, value: bool, set: Set, first: bool, cx: &mut Context<Self>| {
             setting_row(
@@ -1390,11 +1350,8 @@ impl MainView {
         );
         let chroma_no_hevc = s.hevc == Some(false);
         let chroma_h264 = st.codec == CodecPref::H264;
-        let chroma_experimental = st.codec == CodecPref::HevcRegions;
-        let chroma_disabled = busy || chroma_no_hevc || chroma_h264 || chroma_experimental;
-        let chroma_tip = if chroma_experimental {
-            "HEVC 局部更新使用 4:2:0，切回普通 HEVC 后可设置 4:4:4"
-        } else if chroma_no_hevc {
+        let chroma_disabled = busy || chroma_no_hevc || chroma_h264;
+        let chroma_tip = if chroma_no_hevc {
             "这台电脑不支持 HEVC 硬件解码，无法开启 4:4:4"
         } else if chroma_h264 {
             "当前在「设备」页选择了 H.264，仅 H.265 (HEVC) 支持 4:4:4"
@@ -1449,17 +1406,6 @@ impl MainView {
                     &theme,
                 ))),
             )
-            .when(cfg!(windows) && host_supported, |page| {
-                page.child(
-                    v_flex().gap_2().child(section("被控端编码", &theme)).child(group(&theme).child(setting_row(
-                        "编码 GPU",
-                        Some("HEVC 4:2:0 可使用非输出显卡编码。下次被控连接生效".into()),
-                        Select::new(&self.encoder_gpu).w(px(320.)),
-                        true,
-                        &theme,
-                    ))),
-                )
-            })
             .child(
                 v_flex().gap_2().child(section_with_hint("远程会话", "下次连接生效，会话中可在工具条里改", &theme)).child(
                     group(&theme)
@@ -1469,7 +1415,7 @@ impl MainView {
                             "4:4:4 清晰文字（办公/代码）",
                             Some(chroma_tip.into()),
                             Switch::new("chroma_444")
-                                .checked(st.chroma_444 && !chroma_no_hevc && !chroma_h264 && !chroma_experimental)
+                                .checked(st.chroma_444 && !chroma_no_hevc && !chroma_h264)
                                 .small()
                                 .disabled(chroma_disabled)
                                 .on_click(cx.listener(|this, c: &bool, _, cx| {

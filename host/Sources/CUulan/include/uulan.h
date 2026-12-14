@@ -32,29 +32,9 @@ typedef void (*uulan_release_cb)(void *ctx);
 
 void uulan_free_string(char *s);
 
-// 0 full, 1 unchanged, 2 moves, 3 atlas, 4 masked full, 5 inline NV12.
-// Size is atlas width << 16 | height (zero for all other routes). Free headers with uulan_free_bytes.
-uint8_t *uulan_region_prepare(const uint8_t *py, size_t pys, const uint8_t *puv, size_t puvs,
-    const uint8_t *cy, size_t cys, const uint8_t *cuv, size_t cuvs, uint16_t w, uint16_t h,
-    uint32_t base, bool tiered, uint8_t *route, uint32_t *size, size_t *len);
-// Call on the same capture, with separate writable atlas planes and their actual dimensions.
-bool uulan_region_pack(const uint8_t *header, size_t len, uint32_t base,
-    const uint8_t *cy, size_t cys, const uint8_t *cuv, size_t cuvs, uint16_t w, uint16_t h,
-    uint8_t *ay, size_t ays, uint8_t *auv, size_t auvs, uint16_t aw, uint16_t ah);
-
-// BGRA surfaces must expose stride * (height - 1) + width * 4 bytes.
-// Analyze status 0 = video fallback, 1 = unchanged, 2 = update. Free with uulan_free_bytes.
-uint8_t *uulan_desktop_analyze(const uint8_t *previous, size_t previous_stride,
-    const uint8_t *current, size_t current_stride, uint16_t width, uint16_t height,
-    uint32_t base, uint32_t budget_us, uint8_t *status, size_t *len);
-// Source and destination allocations must be distinct. Invalid updates leave destination intact.
-bool uulan_desktop_apply(const uint8_t *data, size_t len,
-    const uint8_t *previous, size_t previous_stride, uint8_t *destination, size_t destination_stride,
-    uint16_t width, uint16_t height, uint32_t base);
-
 /// Blocking connect. `params`: JSON {host, port, password, width, height, fps, kbps, hevc, audio,
 /// clipboard, chroma_444, display_id, cursor_in_video, viewport_w, viewport_h, screen_w, screen_h,
-/// screen_scale, desktop_updates}. NULL on failure, reason in *err.
+/// screen_scale}. NULL on failure, reason in *err.
 UulanNet *uulan_net_connect(const char *params, char **err);
 /// HelloAck as JSON (see uulan_net_info in crates/mobile-ffi/src/lib.rs).
 char *uulan_net_info(const UulanNet *h);
@@ -171,13 +151,12 @@ uint64_t uulan_hs_now_us(void);
 bool uulan_hs_plan(uint64_t id, uint32_t native_w, uint32_t native_h, uint32_t *out);
 /// One encoded access unit (timestamps in uulan_hs_now_us time, 0 unknown).
 void uulan_hs_frame(uint64_t id, const uint8_t *data, size_t len, bool key, uint64_t capture_us,
-                    uint64_t encode_done_us, uint32_t frame_id, bool desktop);
+                    uint64_t encode_done_us, uint32_t frame_id);
 /// Interleaved s16 PCM, `samples` values in all.
 void uulan_hs_audio(uint64_t id, const int16_t *pcm, size_t samples, uint8_t channels, uint32_t rate,
                     uint64_t capture_us);
 /// How long the video waiting to be sent takes at the pacing rate.
 uint64_t uulan_hs_backlog_us(uint64_t id);
-uint64_t uulan_hs_queued_frame_us(uint64_t id, size_t bytes);
 /// In ls_hs_video_resize, before the new encoder takes a frame: its first frame id and whether it
 /// is 4:4:4 (the viewer hears the new size first).
 void uulan_hs_announce(uint64_t id, uint32_t first_id, bool chroma_444);

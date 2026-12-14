@@ -18,7 +18,6 @@ pub struct Options {
     pub port: u16,
     pub password: String,
     pub max_fps: u32,
-    pub allow_uncapped: bool,
     pub max_kbps: u32,
     /// Upper bound of the UDP pacing rate (Mbit/s).
     pub pace_max_mbps: u32,
@@ -34,7 +33,6 @@ impl Default for Options {
             port: DEFAULT_PORT,
             password: String::new(),
             max_fps: 240,
-            allow_uncapped: true,
             max_kbps: 400_000,
             pace_max_mbps: crate::adapt::pace::MAX_MBPS,
             discovery: true,
@@ -51,8 +49,6 @@ pub struct Status {
     pub fps: u32,
     pub kbps: u32,
     pub hevc: bool,
-    pub codec: &'static str,
-    pub uncapped: bool,
     pub display: String,
     pub audio: bool,
 }

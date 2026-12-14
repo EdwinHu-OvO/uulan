@@ -37,9 +37,6 @@ RequestExecutionLevel admin
 !ifndef OUTFILE
   !define OUTFILE "..\dist\uulan-setup.exe"
 !endif
-!ifndef FFMPEG
-  !define FFMPEG "..\dist"
-!endif
 !define ICON "uulan.ico"
 !define REGKEY "Software\uulan"
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\uulan"
@@ -148,11 +145,6 @@ Section "uulan（必需）" SecMain
       Abort
     ${EndIf}
   SetOverwrite on
-  File "${FFMPEG}\avcodec-62.dll"
-  File "${FFMPEG}\avutil-60.dll"
-  File "${FFMPEG}\swresample-6.dll"
-  File "${FFMPEG}\FFmpeg-LICENSE.txt"
-  File "${FFMPEG}\FFmpeg-NOTICE.txt"
   File "/oname=uulan.ico" "${ICON}"
 !ifdef VDD
   SetOutPath "$INSTDIR\vdd"
@@ -259,11 +251,6 @@ Section "-setup"
   ${AndIf} $OldDir != $INSTDIR
     DetailPrint "正在删除原来位置的 uulan：$OldDir"
     Delete /REBOOTOK "$OldDir\uulan.exe"
-    Delete /REBOOTOK "$OldDir\avcodec-62.dll"
-    Delete /REBOOTOK "$OldDir\avutil-60.dll"
-    Delete /REBOOTOK "$OldDir\swresample-6.dll"
-    Delete "$OldDir\FFmpeg-LICENSE.txt"
-    Delete "$OldDir\FFmpeg-NOTICE.txt"
     Delete "$OldDir\uulan.ico"
     Delete "$OldDir\uninstall.exe"
     RMDir /r /REBOOTOK "$OldDir\vdd"
@@ -430,11 +417,6 @@ Section "Uninstall"
   Pop $0
 
   Delete /REBOOTOK "$INSTDIR\uulan.exe"
-  Delete /REBOOTOK "$INSTDIR\avcodec-62.dll"
-  Delete /REBOOTOK "$INSTDIR\avutil-60.dll"
-  Delete /REBOOTOK "$INSTDIR\swresample-6.dll"
-  Delete "$INSTDIR\FFmpeg-LICENSE.txt"
-  Delete "$INSTDIR\FFmpeg-NOTICE.txt"
   Delete "$INSTDIR\uulan.ico"
   RMDir /r "$INSTDIR\vdd"
   Delete "$INSTDIR\uninstall.exe"

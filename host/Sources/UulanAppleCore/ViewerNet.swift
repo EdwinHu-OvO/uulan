@@ -49,11 +49,6 @@ public struct RemoteDisplay: Equatable, Identifiable, Hashable, Sendable {
 }
 
 public struct ViewerParams: Equatable, Sendable {
-    #if os(macOS)
-    public var desktopUpdates = true
-    #else
-    public var desktopUpdates = false
-    #endif
     public var host: String
     public var port: UInt16
     public var password: String
@@ -123,7 +118,6 @@ public struct ViewerParams: Equatable, Sendable {
             lhs.audio == rhs.audio &&
             lhs.clipboard == rhs.clipboard &&
             lhs.chroma444 == rhs.chroma444 &&
-            lhs.desktopUpdates == rhs.desktopUpdates &&
             lhs.displayId == rhs.displayId &&
             lhs.cursorInVideo == rhs.cursorInVideo &&
             lhs.viewport?.width == rhs.viewport?.width &&
@@ -156,7 +150,6 @@ public struct ViewerInfo: Equatable, Sendable {
     public var cursorInVideo = false
     /// The host takes loss / RTT reports (U_TELEMETRY) and adapts the bitrate to them.
     public var telemetry = false
-    public var desktopUpdates = false
     public var displayId: UInt32 = 0
     public var displays: [RemoteDisplay] = []
     public var hostName = ""
@@ -175,8 +168,6 @@ public struct VideoFrame: Sendable {
     public let id: UInt32
     public let key: Bool
     public let data: [UInt8]
-    /// Negotiated desktop payloads carry UDR1. Video access units use Annex B start codes.
-    public var desktop: Bool { data.starts(with: [0x55, 0x44, 0x52, 0x31]) }
 
     public init(id: UInt32, key: Bool, data: [UInt8]) {
         self.id = id
@@ -577,9 +568,6 @@ public final class ViewerSession {
             "audio": p.audio, "clipboard": p.clipboard, "chroma_444": p.hevc && p.chroma444 && hevc444Supported(),
             "display_id": Int(p.displayId), "cursor_in_video": p.cursorInVideo,
         ]
-        #if os(macOS)
-        req["desktop_updates"] = p.desktopUpdates
-        #endif
         if let v = p.viewport, v.width > 0, v.height > 0 {
             req["viewport_w"] = v.width
             req["viewport_h"] = v.height
@@ -622,7 +610,6 @@ public final class ViewerSession {
         info.fileBrowse = bool("file_browse")
         info.cursorInVideo = bool("cursor_in_video")
         info.telemetry = bool("telemetry")
-        info.desktopUpdates = bool("desktop_updates")
         info.displayId = UInt32(truncatingIfNeeded: int("display_id"))
         info.displays = (o["displays"] as? [[String: Any]] ?? []).map { d in
             RemoteDisplay(id: (d["id"] as? NSNumber)?.uint32Value ?? 0,

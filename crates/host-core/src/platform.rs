@@ -93,8 +93,6 @@ pub trait HostSession: Send + Sync {
     fn displays(&self) -> Vec<DisplayInfo>;
     /// The display streamed: id and name.
     fn display(&self) -> (u32, String);
-    /// Nominal codec rate when capture has no software frame limiter.
-    fn display_hz(&self) -> Option<u32> { None }
     /// A new viewer wants `req`, and this session must end before displays are set up for it
     /// (its screens are dark, or it holds a virtual display of another size).
     fn blocks_display_setup(&self, _req: &DisplayRequest) -> bool {
@@ -132,7 +130,6 @@ pub trait HostSession: Send + Sync {
 
 /// How to open the video pipeline.
 pub struct VideoSpec {
-    pub stream_caps: u32,
     pub req: (u32, u32),
     /// The viewer's window: start at its size.
     pub viewport: Option<(u32, u32)>,
@@ -163,26 +160,9 @@ pub struct VideoInfo {
     pub adapter: String,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct DesktopStats {
-    pub display_hz: u64,
-    pub source_frames: u64,
-    pub updates: u32,
-    pub unchanged: u32,
-    pub atlas: u64,
-    pub inline: u64,
-    pub masked: u64,
-    pub moves: u64,
-    pub full: u64,
-    pub pixels: u64,
-    pub prepare: StageSummary,
-    pub sizes: [u64; 8],
-}
-
 /// Counters since the last `take_stats` (the 500 ms control tick).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VideoStats {
-    pub desktop: DesktopStats,
     /// Pictures offered to the encoder at the stream's frame rate (what `superseded` is a share
     /// of). Not the ones a capture faster than that rate leaves out on purpose.
     pub captured: u32,

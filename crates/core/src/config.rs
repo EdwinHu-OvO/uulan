@@ -123,17 +123,12 @@ impl Quality {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CodecPref {
-    #[serde(alias = "Metal")] // Preserve the rest of a profile saved with the retired codec.
     Auto,
     H264,
     Hevc,
-    HevcRegions,
 }
 
 impl CodecPref {
-    #[cfg(windows)]
-    pub const ALL: [CodecPref; 4] = [CodecPref::Auto, CodecPref::H264, CodecPref::Hevc, CodecPref::HevcRegions];
-    #[cfg(not(windows))]
     pub const ALL: [CodecPref; 3] = [CodecPref::Auto, CodecPref::H264, CodecPref::Hevc];
 
     pub fn id(self) -> &'static str {
@@ -141,7 +136,6 @@ impl CodecPref {
             CodecPref::Auto => "Auto",
             CodecPref::H264 => "H264",
             CodecPref::Hevc => "Hevc",
-            CodecPref::HevcRegions => "HevcRegions",
         }
     }
 
@@ -150,49 +144,11 @@ impl CodecPref {
             CodecPref::Auto => "自动",
             CodecPref::H264 => "H.264",
             CodecPref::Hevc => "HEVC (H.265)",
-            CodecPref::HevcRegions => "HEVC 局部更新（实验性）",
         }
     }
 }
 
-/// Local setting only. The wire and the hardware still receive a positive nominal rate.
-pub const FPS_UNCAPPED: u16 = 0;
-pub const FPS_CHOICES: [u16; 6] = [30, 60, 90, 120, 144, FPS_UNCAPPED];
-
-pub fn fps_label(fps: u16) -> String {
-    if fps == FPS_UNCAPPED { "不限帧".into() } else { format!("{fps} fps") }
-}
-
-// A previous build rejects the entire config (including saved hosts) on an unknown
-// codec. Keep its codec field readable when switching between experimental builds.
-mod stored_codec {
-    use super::CodecPref;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    #[derive(Serialize, Deserialize)]
-    struct Choice {
-        codec: Option<CodecPref>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        experimental_hevc_regions: Option<bool>,
-    }
-
-    pub fn serialize<S: Serializer>(codec: &CodecPref, serializer: S) -> Result<S::Ok, S::Error> {
-        let regions = *codec == CodecPref::HevcRegions;
-        Choice {
-            codec: Some(if regions { CodecPref::Hevc } else { *codec }),
-            experimental_hevc_regions: regions.then_some(true),
-        }.serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<CodecPref, D::Error> {
-        let choice = Choice::deserialize(deserializer)?;
-        Ok(match choice.codec.unwrap_or(CodecPref::Auto) {
-            CodecPref::Hevc if cfg!(windows) && choice.experimental_hevc_regions == Some(true) => CodecPref::HevcRegions,
-            CodecPref::HevcRegions if !cfg!(windows) => CodecPref::Hevc,
-            codec => codec,
-        })
-    }
-}
+pub const FPS_CHOICES: [u16; 5] = [30, 60, 90, 120, 144];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -200,9 +156,7 @@ pub struct Settings {
     pub resolution: Resolution,
     pub fps: u16,
     pub quality: Quality,
-    #[serde(deserialize_with = "load_custom_mbps")]
     pub custom_mbps: u32,
-    #[serde(flatten, with = "stored_codec")]
     pub codec: CodecPref,
     pub chroma_444: bool,
     pub audio: bool,
@@ -243,23 +197,12 @@ impl Default for Settings {
     }
 }
 
-fn load_custom_mbps<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
-    // Older profiles could request more than the video encoders support.
-    Ok(u32::deserialize(d)?.clamp(2, 400))
-}
-
 impl Settings {
-    pub fn present_vsync(&self) -> bool {
-        self.vsync && self.fps != FPS_UNCAPPED
-    }
-
     pub fn bitrate_kbps(&self, size: (u32, u32)) -> u32 {
         if self.quality == Quality::Custom {
             return self.custom_mbps.clamp(2, 400) * 1000;
         }
-        // Keep preset quality comparable to the highest fixed desktop choice.
-        let rate = if self.fps == FPS_UNCAPPED { 144 } else { self.fps };
-        let px = size.0 as f64 * size.1 as f64 * rate as f64;
+        let px = size.0 as f64 * size.1 as f64 * self.fps as f64;
         ((px * self.quality.bpp() / 1000.0) as u32).clamp(3_000, 400_000)
     }
 
@@ -269,7 +212,7 @@ impl Settings {
     pub fn use_hevc(&self, size: (u32, u32), hevc_available: bool) -> bool {
         match self.codec {
             CodecPref::H264 => false,
-            CodecPref::Hevc | CodecPref::HevcRegions => true,
+            CodecPref::Hevc => true,
             CodecPref::Auto => hevc_available && (self.chroma_444 || size.0 as u64 * size.1 as u64 > 2560 * 1600),
         }
     }
@@ -284,7 +227,7 @@ impl Settings {
             fps: self.fps,
             bitrate_kbps: self.bitrate_kbps(size),
             hevc,
-            chroma_444: self.chroma_444 && hevc && self.codec != CodecPref::HevcRegions,
+            chroma_444: self.chroma_444 && hevc,
             cursor_in_video: self.cursor_in_video,
             audio: self.audio,
             clipboard: self.clipboard,
@@ -317,18 +260,11 @@ pub struct HostConfig {
     pub enabled: bool,
     pub password: String,
     pub port: u16,
-    /// Windows HEVC 4:2:0 encoder adapter, or "output" to use the capture adapter.
-    pub encoder_gpu: String,
 }
 
 impl Default for HostConfig {
     fn default() -> Self {
-        HostConfig {
-            enabled: false,
-            password: String::new(),
-            port: crate::proto::DEFAULT_PORT,
-            encoder_gpu: "output".into(),
-        }
+        HostConfig { enabled: false, password: String::new(), port: crate::proto::DEFAULT_PORT }
     }
 }
 
@@ -633,68 +569,10 @@ mod tests {
     }
 
     #[test]
-    fn uncapped_keeps_preset_budget_and_vsync_preference() {
-        let mut s = Settings { fps: 144, vsync: true, ..Default::default() };
-        let budget = s.bitrate_kbps((1920,1080));
-        assert!(s.present_vsync());
-        s.fps = FPS_UNCAPPED;
-        let mut s: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
-        assert_eq!(s.bitrate_kbps((1920,1080)), budget);
-        assert!(!s.present_vsync());
-        s.fps = 120;
-        assert!(s.present_vsync());
-    }
-
-    #[test]
-    fn codec_settings_remain_readable_by_previous_builds() {
-        let mut cfg = Config::default();
-        cfg.remember(SavedHost { addr: "mac.local".into(), ..SavedHost::default() });
-        for codec in CodecPref::ALL {
-            cfg.settings.codec = codec;
-            let json = serde_json::to_value(&cfg).unwrap();
-            let legacy = if codec == CodecPref::HevcRegions { "Hevc" } else { codec.id() };
-            assert_eq!(json["settings"]["codec"], legacy);
-            let restored: Config = serde_json::from_value(json).unwrap();
-            assert_eq!(restored.settings.codec, codec);
-            assert_eq!(restored.hosts[0].addr, "mac.local");
-        }
-    }
-
-    #[test]
-    fn retired_codec_migrates_without_losing_hosts_or_other_settings() {
-        for codec in ["Auto", "Metal"] {
-            let config: Config = serde_json::from_value(serde_json::json!({
-                "settings": {"codec": codec, "experimental_metal": true, "fps": 0, "quality": "Custom", "custom_mbps": 800},
-                "hosts": [{"addr": "mac.local"}]
-            })).unwrap();
-            assert_eq!(config.hosts[0].addr, "mac.local");
-            assert_eq!(config.settings.codec, CodecPref::Auto);
-            assert_eq!(config.settings.fps, FPS_UNCAPPED);
-            assert_eq!(config.settings.custom_mbps, 400);
-            assert_eq!(config.settings.bitrate_kbps((3840, 2160)), 400_000);
-            let saved = serde_json::to_value(config).unwrap();
-            assert_eq!(saved["settings"]["codec"], "Auto");
-            assert!(saved["settings"].get("experimental_metal").is_none());
-        }
-    }
-
-    #[test]
     fn old_settings_json_defaults_chroma_444_false() {
         let cfg: Config = serde_json::from_str(r#"{"settings":{"fps":60}}"#).unwrap();
         assert_eq!(cfg.settings.fps, 60);
         assert!(!cfg.settings.chroma_444);
-    }
-
-    #[test]
-    fn host_encoder_gpu_defaults_and_round_trips() {
-        let mut cfg: Config = serde_json::from_str(r#"{"host":{"enabled":true,"password":"123456"}}"#).unwrap();
-        assert_eq!(cfg.host.encoder_gpu, "output");
-        cfg.host.encoder_gpu = "pci:1002:13c0:00000000:00:0".into();
-        let saved = serde_json::to_string(&cfg).unwrap();
-        let restored: Config = serde_json::from_str(&saved).unwrap();
-        assert_eq!(restored.host.encoder_gpu, cfg.host.encoder_gpu);
-        assert!(restored.host.enabled);
-        assert_eq!(restored.host.password, "123456");
     }
 
     #[test]

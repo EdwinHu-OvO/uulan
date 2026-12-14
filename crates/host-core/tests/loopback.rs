@@ -78,11 +78,7 @@ impl HostSession for FakeSession {
                 let mut data = vec![(id % 251) as u8; 3000 + (id as usize % 7) * 1000];
                 data[..4].copy_from_slice(&id.to_le_bytes());
                 let t = net::now_us();
-                if !key && spec.stream_caps & uulan_core::regions::CAP_REGIONS != 0 {
-                    out.send_desktop(data, t, t, id);
-                } else {
-                    out.send_frame(data, key, t, t, id);
-                }
+                out.send_frame(data, key, t, t, id);
                 v2.encoded.fetch_add(1, Relaxed);
                 std::thread::sleep(Duration::from_millis(1000 / v2.fps.load(Relaxed).max(1) as u64));
             }
@@ -214,31 +210,6 @@ fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
         assert!(t.elapsed() < Duration::from_secs(5), "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(10));
     }
-}
-
-#[test]
-fn stream_extensions_keep_host_caps_and_deliver_region_frames() {
-    use uulan_core::config::{CodecPref, FPS_UNCAPPED};
-    let host = Arc::new(FakeHost { seen: Arc::default() });
-    let opts = Options { port: 0, password: "pw".into(), discovery: false, ..Default::default() };
-    let server = Server::start(host, opts).unwrap();
-    let mut p = params("pw");
-    p.fps = FPS_UNCAPPED;
-    let client = net::connect_windows("127.0.0.1", server.port(), &p, CodecPref::HevcRegions).unwrap();
-    assert_eq!(client.info.caps, CAP_PRIVACY_COVER | CAP_SMALL_PACKETS | CAP_STREAM_RESIZE);
-    assert!(client.info.uncapped && client.info.hevc_regions && client.info.region_tiers);
-    client.signal_video_ready();
-    let start = Instant::now();
-    loop {
-        assert!(start.elapsed() < Duration::from_secs(5));
-        let frame = client.frames.recv_timeout(Duration::from_secs(2)).unwrap();
-        if !frame.key {
-            assert!(frame.desktop);
-            assert_eq!(u32::from_le_bytes(frame.data[..4].try_into().unwrap()), frame.id);
-            break;
-        }
-    }
-    server.disconnect();
 }
 
 #[test]

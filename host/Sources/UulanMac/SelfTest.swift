@@ -144,23 +144,12 @@ private final class SelfTest {
         v.audio = true
         v.clipboard = clipboard
         v.chroma444 = chroma444
-        // The 4:4:4 test inspects the decoder's native YUV output format.
-        v.desktopUpdates = !chroma444
         return v
     }
 
     // MARK: the test
 
     private func run() -> Int32 {
-        if ProcessInfo.processInfo.environment["UULAN_HEVC_REGIONS_SELFTEST"] == "1" {
-            do {
-                try HEVCRegionEncoder.selfTest { self.note($0) }
-                check(true, "HEVC 局部更新硬件编解码和参考帧恢复")
-            } catch {
-                check(false, "HEVC 局部更新", String(describing: error))
-            }
-            return finish()
-        }
         let hevc = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
         say("uulan 本机自测：被控端和控制端都在这台 Mac 上，经 127.0.0.1:\(port) 连接（\(hevc ? "HEVC" : "H.264")）")
         guard CGPreflightScreenCaptureAccess() else {
@@ -206,7 +195,6 @@ private final class SelfTest {
             check(i.width > 0 && i.height > 0 && !i.displays.isEmpty && i.peerIP == "127.0.0.1" && i.hostOS == P.osMac,
                   "连接", "\(ms(since: t0)) ms，\(i.width)×\(i.height) @\(i.fps) \(i.hevc ? "HEVC" : "H.264") " +
                   "\(i.kbps / 1000) Mbit/s，显示器 \(i.displays.count) 个，被控端「\(i.hostName)」")
-            check(i.desktopUpdates, "脏矩形和像素复用能力协商")
             let pa = Probe(hevc: i.hevc)
             pa.attach(sa)
             t0 = Clock.nowUs()
@@ -735,7 +723,6 @@ private final class SelfTestDecoder {
     private var format: CMVideoFormatDescription?
     private let lock = NSLock()
     private let chroma444: Bool
-    private let desktop: DesktopVideoDecoder?
     private var decoded = 0
     private var errors = 0
     private var size = (0, 0)
@@ -743,7 +730,6 @@ private final class SelfTestDecoder {
 
     init(hevc: Bool, chroma444: Bool = false) {
         self.chroma444 = chroma444
-        desktop = chroma444 ? nil : DesktopVideoDecoder()
         builder = SampleBuilder(hevc: hevc, chroma444: chroma444)
     }
 
@@ -763,18 +749,6 @@ private final class SelfTestDecoder {
     }
 
     private func decodeNow(_ f: VideoFrame) {
-        if let desktop {
-            guard let image = desktop.decode(f, builder: builder) else {
-                failed()
-                return
-            }
-            lock.lock()
-            decoded += 1
-            size = (CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image))
-            pixelFormat = CVPixelBufferGetPixelFormatType(image)
-            lock.unlock()
-            return
-        }
         guard let sb = builder.build(f), let fmt = builder.format else { return }
         if session == nil || format.map({ !CMFormatDescriptionEqual($0, otherFormatDescription: fmt) }) ?? true {
             if let s = session { VTDecompressionSessionInvalidate(s) }

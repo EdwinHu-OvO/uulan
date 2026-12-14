@@ -25,7 +25,6 @@ use uulan_host_core::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_AYUV;
 
 pub struct WinHost {
-    pub encoder_gpu: Arc<Mutex<String>>,
     pub name: String,
 }
 
@@ -94,7 +93,6 @@ impl Host for WinHost {
         let l = link.clone();
         let inj = Arc::new(Injector::new(display.rect, Box::new(move |app: Option<&str>| l.input_blocked(app))));
         Ok(Box::new(WinSession {
-            encoder_gpu: self.encoder_gpu.lock().unwrap().clone(),
             link,
             all,
             home: display,
@@ -128,7 +126,6 @@ impl Files for WinFiles {
 }
 
 struct WinSession {
-    encoder_gpu: String,
     link: Arc<SessionLink>,
     all: Vec<Display>,
     /// The monitor picked at Hello, streamed again when 熄屏 ends.
@@ -158,11 +155,6 @@ impl HostSession for WinSession {
 
     fn start_video(&self, spec: VideoSpec, out: FrameOut) -> Result<Arc<dyn Video>> {
         let ctl = Arc::new(VideoCtl {
-            encoder_gpu: self.encoder_gpu.clone(),
-            desktop: (spec.stream_caps & uulan_core::desktop::CAP_DESKTOP != 0).then(|| Mutex::new(DesktopState::default())),
-            desktop_updates: AtomicU32::new(0),
-            desktop_unchanged: AtomicU32::new(0),
-            uncapped: spec.stream_caps & CAP_UNCAPPED != 0,
             link: self.link.clone(),
             stop: AtomicBool::new(false),
             keyframe: AtomicBool::new(false),
@@ -425,22 +417,8 @@ struct Resize {
     done: SyncSender<Result<()>>,
 }
 
-#[derive(Default)]
-struct DesktopState {
-    pixels: Vec<u8>,
-    size: (u32, u32),
-    id: u32,
-    // Capture timestamp correlates asynchronous encoder output with its source pixels.
-    pending: Option<(u64, Vec<u8>, (u32, u32), Instant)>,
-}
-
 /// Shared by the engine (WinVideo) and the video thread.
 struct VideoCtl {
-    encoder_gpu: String,
-    desktop: Option<Mutex<DesktopState>>,
-    desktop_updates: AtomicU32,
-    desktop_unchanged: AtomicU32,
-    uncapped: bool,
     link: Arc<SessionLink>,
     stop: AtomicBool,
     keyframe: AtomicBool,
@@ -509,11 +487,6 @@ impl Video for WinVideo {
         // The encoder keeps a running sum of its time: an average per tick, no percentile.
         let enc_sum = d[4];
         VideoStats {
-            desktop: DesktopStats {
-                updates: c.desktop_updates.swap(0, Relaxed),
-                unchanged: c.desktop_unchanged.swap(0, Relaxed),
-                ..Default::default()
-            },
             captured: d[0] as u32,
             superseded: d[1] as u32,
             encoded: d[2] as u32,
@@ -534,7 +507,6 @@ impl Video for WinVideo {
 type Pipeline = (Capture, Encoder, (u32, u32), (u32, u32), [u128; 2]);
 
 struct Setup<'a> {
-    frames: FrameOut,
     ctl: &'a VideoCtl,
     spec: &'a VideoSpec,
     next_id: Arc<AtomicU32>,
@@ -565,7 +537,6 @@ impl Setup<'_> {
             let enc = Encoder::new(
                 &cap.device,
                 cap.vendor,
-                &self.ctl.encoder_gpu,
                 size.0,
                 size.1,
                 fps,
@@ -619,30 +590,8 @@ fn video_main(ctl: Arc<VideoCtl>, display: Display, spec: VideoSpec, frames: Fra
     }
     uulan_host_core::udp::raise_priority();
     let next_id = Arc::new(AtomicU32::new(1));
-    let out: Output = {
-        let frames = frames.clone();
-        let ctl = ctl.clone();
-        Arc::new(move |e: Encoded| {
-            if let Some(state) = &ctl.desktop {
-                let mut state = state.lock().unwrap();
-                if let Some((t, pixels, size, _)) = state.pending.take() {
-                    if t == e.capture_us {
-                        state.pixels = pixels;
-                        state.size = size;
-                        state.id = e.id;
-                    } else {
-                        state.pixels.clear();
-                    }
-                } else {
-                    state.pixels.clear();
-                }
-                frames.send_frame(e.data, e.key, e.capture_us, now_us(), e.id);
-            } else {
-                frames.send_frame(e.data, e.key, e.capture_us, now_us(), e.id);
-            }
-        })
-    };
-    let setup = Setup { frames, ctl: &ctl, spec: &spec, next_id: next_id.clone(), out };
+    let out: Output = Arc::new(move |e: Encoded| frames.send_frame(e.data, e.key, e.capture_us, now_us(), e.id));
+    let setup = Setup { ctl: &ctl, spec: &spec, next_id: next_id.clone(), out };
     let (cap, enc, base, cur, ms) = match setup.open(&display, spec.viewport, None) {
         Ok(x) => x,
         Err(e) => {
@@ -744,11 +693,6 @@ fn video_loop(
     cur: &mut (u32, u32),
     setup: &Setup,
 ) -> Result<Option<Display>> {
-    if let Some(state) = &ctl.desktop {
-        *state.lock().unwrap() = DesktopState::default();
-    }
-    let mut force_full = true;
-    let mut desktop_enabled = ctl.desktop.is_some() && !enc_slot.as_ref().unwrap().software;
     let mut pending: Option<u64> = None;
     // The pending picture was due, but the encoder had no room for it.
     let mut pending_blocked = false;
@@ -764,10 +708,6 @@ fn video_loop(
         if let Some(r) = resize {
             let chroma_444 = enc_slot.as_ref().is_some_and(|e| e.chroma_444);
             *enc_slot = None; // drained and shut down: no more ids from the old size
-            if let Some(state) = &ctl.desktop {
-                *state.lock().unwrap() = DesktopState::default();
-            }
-            force_full = true;
             let first = setup.next_id.load(Relaxed);
             let want_444 = chroma_444 && cap.can_output(DXGI_FORMAT_AYUV, r.size);
             if chroma_444 && !want_444 {
@@ -776,7 +716,6 @@ fn video_loop(
             let made = Encoder::new(
                 &cap.device,
                 cap.vendor,
-                &ctl.encoder_gpu,
                 r.size.0,
                 r.size.1,
                 r.fps,
@@ -815,7 +754,7 @@ fn video_loop(
         if ctl.rate_changed.swap(false, Relaxed) {
             enc.set_rate(fps, ctl.kbps.load(Relaxed));
         }
-        let interval = capture_interval(ctl.uncapped, fps == HIDDEN_FPS, fps);
+        let interval = Duration::from_secs_f64(1.0 / fps as f64);
         let timeout = match pending {
             Some(_) => {
                 let rem = next_due.saturating_duration_since(Instant::now());
@@ -858,7 +797,6 @@ fn video_loop(
             pending = Some(now_us());
         }
         if ctl.keyframe.swap(false, Relaxed) {
-            force_full = true;
             enc.request_keyframe();
             // A still screen produces no new frames: re-send the last picture as the keyframe.
             if pending.is_none() && cap.has_image() {
@@ -869,75 +807,6 @@ fn video_loop(
             if !enc.wait_ready(Duration::from_millis(2)) {
                 pending_blocked = true;
             } else {
-                if desktop_enabled {
-                    let mut state = ctl.desktop.as_ref().unwrap().lock().unwrap();
-                    if let Some((_, _, _, submitted)) = &state.pending {
-                        if submitted.elapsed() < uulan_core::desktop::FRAME_BUDGET * 2 {
-                            pending_blocked = true;
-                            std::thread::yield_now();
-                            continue;
-                        }
-                        // Some MFTs need more input before returning their first output.
-                        // Release the single-frame gate and use their regular video pipeline.
-                        *state = DesktopState::default();
-                        desktop_enabled = false;
-                        log("desktop updates disabled: encoder output needs additional input");
-                    }
-                }
-                let analysis_start = Instant::now();
-                let mut desktop_pixels = None;
-                if desktop_enabled {
-                    match cap.desktop_pixels(
-                        cur.0,
-                        cur.1,
-                        analysis_start + uulan_core::desktop::FRAME_BUDGET,
-                    ) {
-                        Ok(p) => desktop_pixels = p,
-                        Err(e) => {
-                            log(format!("desktop updates disabled: {e:#}"));
-                            desktop_enabled = false;
-                        }
-                    }
-                }
-                if let (Some(reference), Some(pixels)) = (&ctl.desktop, desktop_pixels.as_ref()) {
-                    let mut reference = reference.lock().unwrap();
-                    if !force_full && reference.pending.is_none() && reference.size == *cur {
-                        let deadline = (analysis_start + uulan_core::desktop::FRAME_BUDGET)
-                            .min(Instant::now() + uulan_core::desktop::MATCH_BUDGET);
-                        if let Some(plan) = uulan_core::desktop::analyze(
-                            &reference.pixels,
-                            pixels,
-                            cur.0 as u16,
-                            cur.1 as u16,
-                            &cap.motion_hints(*cur),
-                            deadline,
-                        ) {
-                            if !plan.unchanged() {
-                                let data = plan.encode(reference.id, cur.0 as u16, cur.1 as u16, pixels);
-                                let delivery = Duration::from_micros(setup.frames.queued_frame_us(data.len()));
-                                if analysis_start.elapsed() + delivery < uulan_core::desktop::FRAME_BUDGET {
-                                    let id = setup.next_id.fetch_add(1, Relaxed);
-                                    setup.frames.send_desktop(data, t, now_us(), id);
-                                    reference.pixels = desktop_pixels.take().unwrap();
-                                    reference.id = id;
-                                    ctl.captured.fetch_add(1, Relaxed);
-                                    ctl.desktop_updates.fetch_add(1, Relaxed);
-                                    pending_blocked = false;
-                                    pending = None;
-                                    next_due = analysis_start + interval;
-                                    continue;
-                                }
-                            } else {
-                                ctl.captured.fetch_add(1, Relaxed);
-                                ctl.desktop_unchanged.fetch_add(1, Relaxed);
-                                pending_blocked = false;
-                                pending = None;
-                                next_due = analysis_start + interval;
-                                continue;
-                            }
-                        }
-                    }
-                }
                 // No GPU video processor or encoder: the CPU converts, the software MFT encodes.
                 let converted = if enc.software { None } else { Some(cap.convert(cur.0, cur.1, enc.chroma_444)) };
                 let tex = match converted {
@@ -951,7 +820,6 @@ fn video_loop(
                         *enc_slot = Some(Encoder::new(
                             &cap.device,
                             cap.vendor,
-                            &ctl.encoder_gpu,
                             cur.0,
                             cur.1,
                             fps,
@@ -971,26 +839,9 @@ fn video_loop(
                 };
                 ctl.enc_queue.lock().unwrap().record(now_us().saturating_sub(t));
                 match tex {
-                    Some(tex) => {
-                        if let Some(state) = &ctl.desktop {
-                            let mut state = state.lock().unwrap();
-                            // Keep at most one reference in flight. Additional video output
-                            // invalidates it until a later correlated capture completes.
-                            state.pending = desktop_enabled.then(|| {
-                                (t, desktop_pixels.unwrap_or_default(), *cur, Instant::now())
-                            });
-                            state.pixels.clear();
-                        }
-                        enc.submit(&tex, t)?;
-                    }
-                    None => {
-                        if let Some(state) = &ctl.desktop {
-                            *state.lock().unwrap() = DesktopState::default();
-                        }
-                        enc.submit_nv12(cap.convert_cpu(cur.0, cur.1)?, t)?;
-                    }
+                    Some(tex) => enc.submit(&tex, t)?,
+                    None => enc.submit_nv12(cap.convert_cpu(cur.0, cur.1)?, t)?,
                 }
-                force_full = false;
                 ctl.captured.fetch_add(1, Relaxed);
                 pending = None;
                 pending_blocked = false;
@@ -1000,19 +851,4 @@ fn video_loop(
         }
     }
     Ok(None)
-}
-
-fn capture_interval(uncapped: bool, hidden: bool, fps: u32) -> Duration {
-    if uncapped && !hidden { Duration::ZERO } else { Duration::from_secs_f64(1.0 / fps as f64) }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn uncapped_does_not_add_a_delay_to_visible_frames() {
-        assert_eq!(capture_interval(true, false, 240), Duration::ZERO);
-        assert_eq!(capture_interval(false, false, 100), Duration::from_millis(10));
-        assert_eq!(capture_interval(true, true, HIDDEN_FPS), Duration::from_millis(100));
-    }
 }

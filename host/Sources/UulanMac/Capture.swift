@@ -20,9 +20,6 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private let queue = DispatchQueue(label: "uulan.capture", qos: .userInteractive)
     private let configQueue = DispatchQueue(label: "uulan.capture.cfg", qos: .userInitiated)
     private let onFrame: FrameHandler
-    private let preferNative: Bool
-    private let uncapped: Bool
-    private var sourceFrames = 0
 
     private let lock = NSLock()
     private var delaySampler = StageSampler(capacity: 512)
@@ -52,29 +49,18 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     struct IntervalStats {
         let frames: Int
-        let sourceFrames, displayHz: Int
         let delaySumUs: UInt64
         let delayAvgUs: UInt64
         let delayP95Us: UInt64
         let delayMaxUs: UInt64
     }
 
-    init(preferNative: Bool = false, uncapped: Bool = false, onFrame: @escaping FrameHandler) {
-        self.preferNative = preferNative
-        self.uncapped = uncapped
+    init(onFrame: @escaping FrameHandler) {
         self.onFrame = onFrame
     }
 
-    // Native SCK delivery and local throttling are independent. Keep SCK
-    // native throughout an uncapped session, including across sleep/resume.
-    // Minimize/restore only changes the local gate, never the source clock.
-    func pacing(fps: Int, displayHz: Int) -> (native: Bool, localUs: UInt64) {
-        if uncapped {
-            return (true, fps == P.hiddenFps ? 1_000_000 / UInt64(P.hiddenFps) : 0)
-        }
-        let fractional = (preferNative && fps > 60) ||
-            (displayHz > 0 && fps > displayHz / 2 && fps < displayHz)
-        return (fractional, fractional ? 1_000_000 / UInt64(max(1, fps)) : 0)
+    private static func needsFractionalPacing(targetFps: Int, displayHz: Int) -> Bool {
+        displayHz > 0 && targetFps > (displayHz / 2) && targetFps < displayHz
     }
 
     static func shareableContent() throws -> SCShareableContent {
@@ -157,7 +143,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     func start(display: SCDisplay, width: Int, height: Int, fps: Int, showCursor: Bool, audio: Bool = false, chroma444: Bool = false) throws {
         let hz = displayRefreshRate(display.displayID)
         let clampedFps = max(10, fps)
-        let timing = pacing(fps: clampedFps, displayHz: hz)
+        let useFractional = Self.needsFractionalPacing(targetFps: clampedFps, displayHz: hz)
 
         lock.lock()
         let excluding = !excludedIDs.isEmpty
@@ -171,7 +157,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             cfg.height = height
             // On e.g. 144 Hz displays, minimumFrameInterval=1/90 or 1/100 falls between 1 and 2 vblanks
             // and collapses SCK to 72 fps. Capture at native refresh (.zero) and pace fractionally instead.
-            cfg.minimumFrameInterval = timing.native ? .zero : CMTime(value: 1, timescale: CMTimeScale(clampedFps))
+            cfg.minimumFrameInterval = useFractional ? .zero : CMTime(value: 1, timescale: CMTimeScale(clampedFps))
             cfg.pixelFormat = pixelFormat
             if pixelFormat != kCVPixelFormatType_32BGRA {
                 cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
@@ -197,7 +183,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             displayHz = hz
             activeFps = clampedFps
             pixelFormat = fmt
-            pacingIntervalUs = timing.localUs
+            pacingIntervalUs = useFractional ? (1_000_000 / UInt64(clampedFps)) : 0
             nextDueUs = 0
             lastPixelBuffer = nil
             lastFrameArrivalUs = 0
@@ -249,7 +235,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             ? "444v"
             : (cfg.pixelFormat == kCVPixelFormatType_32BGRA ? "BGRA" : "420v")
         log("capture: display \(display.displayID) (\(hz)Hz) -> \(width)x\(height) @\(clampedFps)fps \(fmtLabel) " +
-            "pacing=\(uncapped ? "uncapped" : (timing.native ? "fractional" : "sck")), cursor in video=\(showCursor), audio=\(audio)")
+            "pacing=\(useFractional ? "fractional" : "sck"), cursor in video=\(showCursor), audio=\(audio)")
     }
 
     /// Dynamically updates capture FPS via SCStream.updateConfiguration on a serial queue,
@@ -262,18 +248,19 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             self.lock.lock()
             let s = self.stream
             let hz = self.displayHz
-            let (native, desiredPacing) = self.pacing(fps: clamped, displayHz: hz)
+            let useFractional = Self.needsFractionalPacing(targetFps: clamped, displayHz: hz)
+            let desiredPacing: UInt64 = useFractional ? (1_000_000 / UInt64(clamped)) : 0
             let already = self.activeFps == clamped && self.pacingIntervalUs == desiredPacing
             self.activeFps = clamped
-            if native {
+            if useFractional {
                 self.pacingIntervalUs = desiredPacing
                 self.nextDueUs = 0
             }
             self.lock.unlock()
             guard let s = s, let cfg = self.streamConfig, !already else { return }
-            let newInterval = native ? CMTime.zero : CMTime(value: 1, timescale: CMTimeScale(clamped))
+            let newInterval = useFractional ? CMTime.zero : CMTime(value: 1, timescale: CMTimeScale(clamped))
             // Stepping between fractional rates (e.g. 90 <-> 100 fps on 144 Hz) keeps SCK at .zero with zero hitch.
-            if native && CMTimeCompare(cfg.minimumFrameInterval, newInterval) == 0 {
+            if useFractional && CMTimeCompare(cfg.minimumFrameInterval, newInterval) == 0 {
                 return
             }
             cfg.minimumFrameInterval = newInterval
@@ -287,7 +274,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                         self.lock.unlock()
                         log("capture: updateConfiguration(@\(clamped)fps) failed (\(err.localizedDescription)), using fractional pacing fallback")
                         return
-                    } else if !native {
+                    } else if !useFractional {
                         self.pacingIntervalUs = 0
                         self.nextDueUs = 0
                     }
@@ -396,10 +383,8 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     func takeIntervalStats() -> IntervalStats {
         lock.lock()
         let s = delaySampler.take()
-        let raw = sourceFrames, hz = displayHz
-        sourceFrames = 0
         lock.unlock()
-        return IntervalStats(frames: s.count, sourceFrames: raw, displayHz: hz, delaySumUs: s.sumUs, delayAvgUs: s.avgUs, delayP95Us: s.p95Us, delayMaxUs: s.maxUs)
+        return IntervalStats(frames: s.count, delaySumUs: s.sumUs, delayAvgUs: s.avgUs, delayP95Us: s.p95Us, delayMaxUs: s.maxUs)
     }
 
     // MARK: SCStreamOutput
@@ -424,7 +409,6 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         var pts = CMSampleBufferGetPresentationTimeStamp(sb)
 
         lock.lock()
-        sourceFrames += 1
         if pacingIntervalUs > 0 {
             // 500 us jitter tolerance prevents 144 Hz vblank drops at 90/100/120 fps where
             // exact vblank multiples have only 0.5-1.7 us nominal margin.
@@ -553,8 +537,8 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         let hz = displayRefreshRate(id)
-        let timing = pacing(fps: fps, displayHz: hz)
-        cfg.minimumFrameInterval = timing.native ? .zero : CMTime(value: 1, timescale: CMTimeScale(fps))
+        let fractional = Self.needsFractionalPacing(targetFps: fps, displayHz: hz)
+        cfg.minimumFrameInterval = fractional ? .zero : CMTime(value: 1, timescale: CMTimeScale(fps))
         let s = SCStream(filter: makeFilter(display: display, content: content).0, configuration: cfg, delegate: self)
         do {
             try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
@@ -586,7 +570,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         stream = s
         displayHz = hz
-        pacingIntervalUs = timing.localUs
+        pacingIntervalUs = fractional ? 1_000_000 / UInt64(fps) : 0
         nextDueUs = 0
         lastPixelBuffer = nil
         lastFrameArrivalUs = 0

@@ -93,12 +93,6 @@ pub struct PermissionWarning {
     pub detail: &'static str,
 }
 
-/// A hardware adapter available for host-side encoding.
-pub struct EncoderGpu {
-    pub id: String,
-    pub name: String,
-}
-
 /// The platform's host ("允许被控").
 pub trait HostBackend: Send + Sync {
     /// Starts listening. `on_status` receives the current viewer ("ip · size · display") or None,
@@ -110,12 +104,6 @@ pub trait HostBackend: Send + Sync {
     fn disconnect(&self);
     /// Takes effect for the next connection.
     fn set_password(&self, password: &str);
-    /// Available host encoding adapters. Empty on platforms without adapter selection.
-    fn encoder_gpus(&self) -> Vec<EncoderGpu> {
-        Vec::new()
-    }
-    /// Takes effect for the next connection.
-    fn set_encoder_gpu(&self, _id: &str) {}
     /// Permissions the host needs and whether they are granted (empty: none needed).
     fn permissions(&self) -> Vec<Permission> {
         Vec::new()

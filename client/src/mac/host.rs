@@ -26,7 +26,7 @@ extern "C" {
     fn ls_hs_displays() -> *mut c_char;
     fn ls_hs_open(id: u64, token: u32, fd: i32, peer: *const c_char, display_id: u32, req_w: u32, req_h: u32, fps: u32, sw: u16, sh: u16, sc: u16) -> *mut c_char;
     fn ls_hs_close(id: u64);
-    fn ls_hs_video_start(id: u64, hevc: bool, chroma_444: bool, cursor_in_video: bool, audio: bool, stream_caps: u32) -> *mut c_char;
+    fn ls_hs_video_start(id: u64, hevc: bool, chroma_444: bool, cursor_in_video: bool, audio: bool) -> *mut c_char;
     fn ls_hs_video_rate(id: u64, fps: u32, kbps: u32);
     fn ls_hs_video_resize(id: u64, w: u32, h: u32, fps: u32, kbps: u32) -> *mut c_char;
     fn ls_hs_video_keyframe(id: u64);
@@ -196,7 +196,6 @@ impl Host for MacPlatform {
         }
         Ok(Box::new(MacSession {
             id,
-            display_hz: v["display_hz"].as_u64().map(|hz| hz as u32),
             display: (v["display_id"].as_u64().unwrap_or(0) as u32, v["name"].as_str().unwrap_or("").to_string()),
         }))
     }
@@ -204,7 +203,6 @@ impl Host for MacPlatform {
 
 struct MacSession {
     id: u64,
-    display_hz: Option<u32>,
     display: (u32, String),
 }
 
@@ -212,8 +210,6 @@ impl HostSession for MacSession {
     fn displays(&self) -> Vec<DisplayInfo> {
         displays()
     }
-
-    fn display_hz(&self) -> Option<u32> { self.display_hz }
 
     fn display(&self) -> (u32, String) {
         self.display.clone()
@@ -223,7 +219,7 @@ impl HostSession for MacSession {
         let c = ctx(self.id).ok_or_else(|| anyhow::anyhow!("session stopped during startup"))?;
         *c.video.lock().unwrap() = Some(out);
         *c.plan.lock().unwrap() = Some(Plan { req: spec.req, viewport: spec.viewport, hevc: spec.hevc, rates: spec.rates });
-        let v = json_of(unsafe { ls_hs_video_start(self.id, spec.hevc, spec.chroma_444, spec.cursor_in_video, spec.audio, spec.stream_caps) });
+        let v = json_of(unsafe { ls_hs_video_start(self.id, spec.hevc, spec.chroma_444, spec.cursor_in_video, spec.audio) });
         if let Some(e) = swift_error(&v) {
             return Err(e);
         }
@@ -333,16 +329,10 @@ impl Video for MacVideo {
     }
 
     fn take_stats(&self) -> VideoStats {
-        // Layout shared with HostAdapters.swift stats().
-        let mut a = [0u64; 43];
+        let mut a = [0u64; 20];
         unsafe { ls_hs_video_stats(self.id, a.as_mut_ptr(), a.len()) };
         let stage = |i: usize| hc::stats::StageSummary { count: a[i], sum_us: a[i + 1], avg_us: a[i + 2], p95_us: a[i + 3], max_us: a[i + 4] };
         VideoStats {
-            desktop: hc::DesktopStats {
-                display_hz: a[20], source_frames: a[21], updates: a[22] as u32, unchanged: a[23] as u32,
-                atlas: a[24], inline: a[25], masked: a[26], moves: a[27], full: a[28], pixels: a[29],
-                prepare: stage(30), sizes: a[35..43].try_into().unwrap(),
-            },
             captured: a[0] as u32,
             encoded: a[1] as u32,
             superseded: a[2] as u32,
@@ -580,16 +570,11 @@ pub unsafe extern "C" fn uulan_hs_plan(id: u64, native_w: u32, native_h: u32, ou
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn uulan_hs_frame(id: u64, data: *const u8, len: usize, key: bool, capture_us: u64, encode_done_us: u64, frame_id: u32, desktop: bool) {
+pub unsafe extern "C" fn uulan_hs_frame(id: u64, data: *const u8, len: usize, key: bool, capture_us: u64, encode_done_us: u64, frame_id: u32) {
     let Some(c) = ctx(id) else { return };
     let out = c.video.lock().unwrap().clone();
     if let Some(out) = out {
-        let data = bytes_arg(data, len).to_vec();
-        if desktop {
-            out.send_desktop(data, capture_us, encode_done_us, frame_id);
-        } else {
-            out.send_frame(data, key, capture_us, encode_done_us, frame_id);
-        }
+        out.send_frame(bytes_arg(data, len).to_vec(), key, capture_us, encode_done_us, frame_id);
     }
 }
 
@@ -604,11 +589,6 @@ pub unsafe extern "C" fn uulan_hs_audio(id: u64, pcm: *const i16, samples: usize
     if let Some(out) = out {
         out.send_audio(std::slice::from_raw_parts(pcm, samples), channels, rate, capture_us);
     }
-}
-
-#[no_mangle]
-pub extern "C" fn uulan_hs_queued_frame_us(id: u64, bytes: usize) -> u64 {
-    ctx(id).and_then(|c| c.video.lock().unwrap().as_ref().map(|o| o.queued_frame_us(bytes))).unwrap_or(0)
 }
 
 #[no_mangle]
@@ -724,8 +704,7 @@ pub unsafe extern "C" fn uulan_host_notice(token: u32, text: *const c_char) {
 static SERVER: Mutex<Option<Arc<hc::Server>>> = Mutex::new(None);
 
 fn status_text(s: &hc::Status) -> String {
-    let fps = if s.uncapped { "不限帧".into() } else { format!("{} fps", s.fps) };
-    format!("{} · {}×{} @ {} · {} · {}", s.peer, s.size.0, s.size.1, fps, s.codec, s.display)
+    format!("{} · {}×{} @ {} fps · {}", s.peer, s.size.0, s.size.1, s.fps, s.display)
 }
 
 /// Starts the host, or (running already) takes the new password and status callback and turns
@@ -753,7 +732,7 @@ fn start_with(
             if ask {
                 unsafe { ls_request_permissions() };
             }
-            let opts = hc::Options { port, password: password.to_string(), max_fps: 240, max_kbps: 400_000, telemetry_log, ..Default::default() };
+            let opts = hc::Options { port, password: password.to_string(), max_fps: 144, max_kbps: 400_000, telemetry_log, ..Default::default() };
             let s = hc::Server::start(Arc::new(MacPlatform), opts)?;
             hc::log(format!("name: {}", computer_name()));
             for d in displays() {

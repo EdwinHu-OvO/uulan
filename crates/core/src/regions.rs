@@ -1,8 +1,44 @@
 //! HEVC region updates. Compare the original NV12 captures, never the lossy
 //! HEVC reference pictures. A move reads the viewer's previous canvas exactly once.
-use crate::desktop::{Move, Rect};
 use crate::proto::{Reader, Writer};
 use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+}
+
+impl Rect {
+    pub fn valid(self, width: u16, height: u16) -> bool {
+        self.w > 0
+            && self.h > 0
+            && self.x as u32 + self.w as u32 <= width as u32
+            && self.y as u32 + self.h as u32 <= height as u32
+    }
+
+    pub(crate) fn write(self, w: &mut Writer) {
+        w.u16(self.x).u16(self.y).u16(self.w).u16(self.h);
+    }
+
+    pub(crate) fn read(r: &mut Reader<'_>) -> Option<Self> {
+        Some(Self {
+            x: r.u16()?,
+            y: r.u16()?,
+            w: r.u16()?,
+            h: r.u16()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Move {
+    pub src_x: u16,
+    pub src_y: u16,
+    pub dst: Rect,
+}
 
 pub const CAP_REGIONS: u32 = 8;
 pub const CAP_TIERS: u32 = 16;

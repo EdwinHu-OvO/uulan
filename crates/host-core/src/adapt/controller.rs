@@ -104,17 +104,12 @@ impl AdaptiveController {
     /// `width`×`height`: the session's stream size; `req_fps`: what the viewer asked for;
     /// `negotiated_*`: the ceilings after the host's limits.
     pub fn new(width: u32, height: u32, req_fps: u32, negotiated_fps: u32, negotiated_kbps: u32, now_us: u64) -> Self {
-        Self::for_stream(width, height, req_fps, negotiated_fps, negotiated_kbps, now_us, false)
-    }
-
-    pub fn for_stream(width: u32, height: u32, req_fps: u32, negotiated_fps: u32, negotiated_kbps: u32, now_us: u64, experimental: bool) -> Self {
         let ceiling_fps = negotiated_fps.max(10);
         let ceiling_kbps = negotiated_kbps.max(2_000);
         let is_4k = width as u64 * height as u64 > 2560 * 1600;
         let floor_kbps = if is_4k && ceiling_kbps >= 8_000 { 8_000 } else { ceiling_kbps.min(2_000) };
 
-        // Zero requests unpaced capture. Keep a single nominal codec rate for bitrate math.
-        let low = if req_fps == 0 { ceiling_fps } else { req_fps.clamp(10, 30) };
+        let low = req_fps.clamp(10, 30);
         let high = ceiling_fps;
         let mut ladder: Vec<u32> = BASE_LADDER.iter().copied().filter(|&f| f >= low && f <= high).collect();
         if !ladder.contains(&low) {
@@ -132,7 +127,7 @@ impl AdaptiveController {
         let fps = ladder[rung];
         // 80 Mbit/s at 4K avoids a first-keyframe burst flooding the link; the ceiling still
         // allows probing upward when clean.
-        let net_cap_kbps = if is_4k && !experimental { ceiling_kbps.min(80_000) } else { ceiling_kbps };
+        let net_cap_kbps = if is_4k { ceiling_kbps.min(80_000) } else { ceiling_kbps };
         let kbps = coupled(fps, ceiling_fps, net_cap_kbps, ceiling_kbps, floor_kbps);
         AdaptiveController {
             ladder,
@@ -471,19 +466,6 @@ mod tests {
         let r = c.tick(&q, t).unwrap();
         assert_eq!((r.reason, r.new_kbps), (REASON_NETWORK, 80_000));
         assert!(c.last_net_bad());
-    }
-
-    #[test]
-    fn uncapped_keeps_codec_rate_under_encoder_pressure() {
-        let mut c = AdaptiveController::for_stream(3840, 2160, 0, 144, 160_000, 0, true);
-        assert_eq!(c.kbps(), 160_000);
-        let mut m = busy(144);
-        m.enc_frames = 60;
-        m.enc_superseded = 84;
-        for t in 1..=12 {
-            c.tick(&m, t * 1_000_000);
-            assert_eq!(c.fps(), 144);
-        }
     }
 
     #[test]

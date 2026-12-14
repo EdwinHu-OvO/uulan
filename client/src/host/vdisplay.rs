@@ -56,7 +56,7 @@ pub struct Spec {
 impl Spec {
     /// The viewer's screen (pixels, scaled down to `req` when the viewer asked for a smaller fixed
     /// stream size so the GPU doesn't render 4K only to downsample to 2K); without one (older
-    /// viewers), the requested stream size, else 1920x1080. Supports 60 / 120 / 144 / 240 Hz.
+    /// viewers), the requested stream size, else 1920x1080. Supports 60 / 120 / 144 Hz.
     pub fn new(screen: Option<(u16, u16, u16)>, req: (u32, u32), fps: u32) -> Spec {
         let (mut w, mut h, mut scale) = match screen {
             Some((w, h, s)) if w > 0 && h > 0 => (w as u32, h as u32, s.max(100)),
@@ -72,20 +72,22 @@ impl Spec {
         let fit = (7680.0 / w as f64).min(4320.0 / h as f64).min(1.0);
         w = ((w as f64 * fit) as u32).max(640) & !1;
         h = ((h as f64 * fit) as u32).max(480) & !1;
-        let hz = if fps > 144 { 240 } else if fps > 120 { 144 } else if fps > 60 { 120 } else { 60 };
+        let hz = if fps > 120 { 144 } else if fps > 60 { 120 } else { 60 };
         Spec { width: w, height: h, hz, scale }
     }
 }
 
-fn refresh_rates(hz: u32) -> impl Iterator<Item = u32> {
-    std::iter::once(hz).chain([144, 120, 60].into_iter().filter(move |&r| r < hz))
-}
-
 /// vdd_settings.xml with `s` as the only size: first at `s.hz` (the preferred mode Windows picks
-/// for a new monitor), then lower rates as fallbacks.
+/// for a new monitor), then 120 Hz (if higher) and 60 Hz as fallbacks.
 fn settings_xml(s: Spec) -> String {
+    let mut rates = vec![s.hz];
+    for r in [120u32, 60] {
+        if !rates.contains(&r) {
+            rates.push(r);
+        }
+    }
     let mut modes = String::new();
-    for hz in refresh_rates(s.hz) {
+    for hz in rates {
         modes += &format!(
             "    <resolution><width>{}</width><height>{}</height><refresh_rate>{}</refresh_rate></resolution>\n",
             s.width, s.height, hz
@@ -562,13 +564,19 @@ fn current_mode(device: &str) -> Option<(u32, u32, u32)> {
         .then_some((dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency))
 }
 
-/// Switches monitor `device` (\\.\DISPLAYn) to `s`, trying s.hz then lower rates. Returns the rate.
+/// Switches monitor `device` (\\.\DISPLAYn) to `s`, trying s.hz then 120 Hz then 60 Hz. Returns the rate.
 fn set_mode(device: &str, s: Spec) -> Result<u32> {
     use windows::Win32::Graphics::Gdi::*;
     super::desktop::follow();
     let name = wide(device);
+    let mut rates = vec![s.hz];
+    for r in [120u32, 60] {
+        if !rates.contains(&r) {
+            rates.push(r);
+        }
+    }
     let mut last = DISP_CHANGE_SUCCESSFUL;
-    for hz in refresh_rates(s.hz) {
+    for hz in rates {
         let dm = DEVMODEW {
             dmSize: std::mem::size_of::<DEVMODEW>() as u16,
             dmFields: DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY,
@@ -677,8 +685,6 @@ mod tests {
         // Native stream request keeps full 4K @ 200%.
         let s = Spec::new(Some((3840, 2160, 200)), (0, 0), 120);
         assert_eq!(s, Spec { width: 3840, height: 2160, hz: 120, scale: 200 });
-        let fast = Spec::new(None, (3840, 2160), 240);
-        assert_eq!(refresh_rates(fast.hz).collect::<Vec<_>>(), [240, 144, 120, 60]);
         // 1080p viewer asking for 60 fps.
         let s = Spec::new(Some((1920, 1080, 100)), (2560, 1440), 60);
         assert_eq!(s, Spec { width: 1920, height: 1080, hz: 60, scale: 100 });

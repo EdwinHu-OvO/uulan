@@ -1,4 +1,0 @@
-# Keep the Mac build scripts and patch usable in a Windows checkout copied to macOS.
-tools/*.sh text eol=lf
-# A blank context line in a unified diff consists of a single space.
-tools/ffmpeg-videotoolbox.patch text eol=lf whitespace=-blank-at-eol

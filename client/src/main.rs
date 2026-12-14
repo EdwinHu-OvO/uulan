@@ -45,10 +45,9 @@ usage: uulan                      open the main window
   --res R             native | 4k | 1944p | 1800p | 2k | 1080p | 720p  (default: launcher setting)
   --width W --height H
                       exact stream size (the host keeps the aspect ratio, never upscales)
-  --fps N|unlimited   frame rate cap, 0 or unlimited for uncapped capture
+  --fps N             frame rate cap
   --bitrate KBPS      video bitrate (default: from the quality preset)
-  --codec auto|h264|hevc|hevc-regions
-                      hevc-regions: experimental (Windows GUI to Mac only)
+  --codec auto|h264|hevc
   --display ID        host display id (default: main display)
   --screen WxH[@PCT]  the screen to tell the host about (pixels, scale in percent; default: the
                       one the window opens on): a host with no monitor of its own makes a
@@ -59,7 +58,7 @@ usage: uulan                      open the main window
   --no-swap-ctrl-cmd  send Ctrl as Control (default: Ctrl<->Win swapped so
                       Ctrl+C/V on Windows is Cmd+C/V on the Mac)
   --fullscreen        start in borderless fullscreen
-  --vsync             wait for vblank when presenting (fixed FPS only)
+  --vsync             wait for vblank when presenting
   --headless          receive and print stats only (no window)
   --dump FILE         with --headless: write the elementary stream to FILE
   --seconds N         with --headless: exit after N seconds
@@ -104,7 +103,6 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
     let mut screen = None;
     let (mut w, mut h) = (None, None);
     let mut bitrate = None;
-    let mut explicit_codec = false;
     let mut headless = !cfg!(any(windows, target_os = "macos"));
     let mut dump = None;
     let mut seconds = None;
@@ -144,19 +142,13 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
             }
             "--width" => w = Some(val("--width")?.parse::<u16>()?),
             "--height" => h = Some(val("--height")?.parse::<u16>()?),
-            "--fps" => s.fps = match val("--fps")?.to_ascii_lowercase().as_str() {
-                "unlimited" | "uncapped" | "max" => config::FPS_UNCAPPED,
-                value => value.parse()?,
-            },
+            "--fps" => s.fps = val("--fps")?.parse()?,
             "--bitrate" => bitrate = Some(val("--bitrate")?.parse::<u32>()?),
             "--codec" => {
-                explicit_codec = true;
                 s.codec = match val("--codec")?.to_ascii_lowercase().as_str() {
                     "auto" => CodecPref::Auto,
                     "h264" | "avc" => CodecPref::H264,
                     "hevc" | "h265" => CodecPref::Hevc,
-                    #[cfg(windows)]
-                    "hevc-regions" | "uhr1" | "uhr2" => CodecPref::HevcRegions,
                     c => bail!("unknown codec {c}"),
                 }
             }
@@ -188,13 +180,6 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
         print!("{USAGE}");
         return Ok(None);
     };
-    if s.codec == CodecPref::HevcRegions && (headless || !cfg!(windows)) {
-        if explicit_codec {
-            bail!("HEVC region updates require the Windows viewer window. Use --codec auto for headless mode.");
-        }
-        // A saved graphical preference must not disable headless recording.
-        s.codec = CodecPref::Auto;
-    }
     let saved = cfg.host(&host, port);
     let password = match password.or_else(|| saved.map(|h| h.password.clone()).filter(|p| !p.is_empty())) {
         Some(p) => p,
@@ -210,7 +195,7 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
         (None, None) => None,
         _ => bail!("--width and --height go together"),
     };
-    if bitrate.is_some_and(|b| b < 500) {
+    if s.fps == 0 || bitrate.is_some_and(|b| b < 500) {
         bail!("stream parameters out of range");
     }
     Ok(Some(Cli {
@@ -482,11 +467,7 @@ fn run_host(args: &[String]) -> Result<()> {
         match a.as_str() {
             "--port" => o.port = val("--port")?.parse()?,
             "--password" => o.password = val("--password")?,
-            "--max-fps" => {
-                let cap = val("--max-fps")?.parse::<u16>()?;
-                if cap < 10 { bail!("--max-fps must be at least 10"); }
-                o.max_fps = Some(u32::from(cap));
-            }
+            "--max-fps" => o.max_fps = val("--max-fps")?.parse()?,
             "--debug" => std::env::set_var("UULAN_ENC_DEBUG", "1"),
             x => bail!("unknown host option {x}\n\n{USAGE}"),
         }
@@ -504,14 +485,6 @@ fn fail(msg: &str) -> ! {
     std::process::exit(1);
 }
 
-#[test]
-fn cli_can_select_uncapped_or_return_to_fixed_fps() {
-    for (arg, expected) in [("0", 0), ("unlimited", 0), ("120", 120)] {
-        let cli = parse_args(vec!["127.0.0.1".into(), "--password".into(), "test".into(), "--fps".into(), arg.into()]).unwrap().unwrap();
-        assert_eq!(cli.req.settings.fps, expected);
-    }
-}
-
 fn run_cli(cli: Cli) -> Result<()> {
     let mut cli = cli;
     cli.req.resolve_native();
@@ -526,7 +499,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             if i.hevc { "HEVC" } else { "H.264" },
             i.width,
             i.height,
-            if i.uncapped { "uncapped".into() } else { i.fps.to_string() },
+            i.fps,
             i.bitrate_kbps,
             i.audio,
             i.clipboard

@@ -29,18 +29,14 @@ if [[ ${1:-} != --no-build ]]; then
 fi
 [[ -x $BIN ]] || { echo "no $BIN: build first"; exit 1; }
 
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' client/Cargo.toml | head -1 | tr -d '\r')
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' client/Cargo.toml | head -1)
 build=$(date +%Y%m%d%H%M)
 
 tmp=$DIST/.uulan.app.tmp
 rm -rf $tmp
-mkdir -p $tmp/Contents/MacOS $tmp/Contents/Resources $tmp/Contents/Frameworks
-for lib in libavcodec.62.dylib libavutil.60.dylib; do
-  cp -X $ROOT/target/release/$lib $tmp/Contents/Frameworks/
-done
-cp -X $ROOT/target/release/FFmpeg-{LICENSE,NOTICE}.txt $tmp/Contents/Resources/
-cp -X $BIN $tmp/Contents/MacOS/uulan
-cp -X client/macos/AppIcon.icns $tmp/Contents/Resources/
+mkdir -p $tmp/Contents/MacOS $tmp/Contents/Resources
+cp $BIN $tmp/Contents/MacOS/uulan
+cp client/macos/AppIcon.icns $tmp/Contents/Resources/
 # 开机启动 (SMAppService.agent): starts the app in the menu bar at login.
 mkdir -p $tmp/Contents/Library/LaunchAgents
 cp client/macos/login.plist $tmp/Contents/Library/LaunchAgents/io.github.jizizr.uulan.login.plist
@@ -76,11 +72,6 @@ fi
 if [[ -z $id ]]; then
   id=$(security find-identity -v -p codesigning | awk '/"(Apple Development|Developer ID Application):/ {print $2; exit}')
 fi
-for lib in $tmp/Contents/Frameworks/*.dylib; do
-  codesign --force --sign "${id:--}" $kc_args --timestamp=none $lib
-done
-# Remove AppleDouble sidecars before sealing the bundle on exFAT.
-dot_clean -m $tmp
 if [[ -n $id ]]; then
   codesign --force --sign "$id" $kc_args --timestamp=none $tmp
   how="signed ($(codesign -dvv $tmp 2>&1 | sed -n 's/^Authority=\([^:]*\).*/\1/p' | head -1))"
@@ -88,7 +79,7 @@ else
   codesign --force --sign - $tmp
   how="ad-hoc signed: Screen Recording / Accessibility must be allowed again after each update"
 fi
-codesign --verify --deep --strict $tmp
+codesign --verify --strict $tmp
 
 # Swap in. For a running app macOS checks Screen Recording against its executable, which must
 # still exist, and the bundle at the path it was launched from, which must carry the same
@@ -109,9 +100,7 @@ if [[ -e $APP ]]; then
 else
   mv $tmp $APP
 fi
-cp -X $APP/Contents/Frameworks/*.dylib $DIST/
-cp -X $APP/Contents/Resources/FFmpeg-{LICENSE,NOTICE}.txt $DIST/
-cp -X $BIN $DIST/.uulan.tmp && mv -f $DIST/.uulan.tmp $DIST/uulan
+cp $BIN $DIST/.uulan.tmp && mv -f $DIST/.uulan.tmp $DIST/uulan
 echo "dist/uulan.app $version ($build), ${UULAN_BUNDLE_ID:-io.github.jizizr.uulan}, $how"
 if [[ -n $running ]]; then
   echo "uulan (pid ${running% }) still runs the previous build: quit and reopen it to use this one"

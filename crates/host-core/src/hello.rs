@@ -5,7 +5,6 @@ use uulan_core::proto::*;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hello {
     pub version: u16,
-    pub stream_caps: u32,
     /// Requested stream size (0x0 = the display's own).
     pub req: (u32, u32),
     pub fps: u32,
@@ -58,20 +57,7 @@ impl Hello {
             password,
             viewport,
             screen,
-            stream_caps: r.u32().unwrap_or(0),
         })
-    }
-
-    /// Stream extensions have their own namespace, separate from host feature bits.
-    pub fn grant_stream(&self, os: u8, allow_uncapped: bool) -> u32 {
-        use uulan_core::{desktop::CAP_DESKTOP, regions::{CAP_REGIONS, CAP_TIERS}};
-        let req = self.stream_caps;
-        let codec = if os == OS_MAC && self.hevc && req & CAP_REGIONS != 0 {
-            CAP_REGIONS | (req & CAP_TIERS)
-        } else {
-            req & CAP_DESKTOP
-        };
-        codec | if allow_uncapped { req & CAP_UNCAPPED } else { 0 }
     }
 
     /// For tests and tools: the bytes a viewer sends.
@@ -91,11 +77,6 @@ impl Hello {
         w.u16(vp.0 as u16).u16(vp.1 as u16);
         if let Some((sw, sh, sc)) = self.screen {
             w.u16(sw).u16(sh).u16(sc);
-        } else if self.stream_caps != 0 {
-            w.u16(0).u16(0).u16(0);
-        }
-        if self.stream_caps != 0 {
-            w.u32(self.stream_caps);
         }
         w.0
     }
@@ -180,7 +161,6 @@ mod tests {
     fn hello_round_trip_and_trailers() {
         let h = Hello {
             version: VERSION,
-            stream_caps: 0,
             req: (1920, 1080),
             fps: 60,
             kbps: 50_000,
@@ -192,18 +172,6 @@ mod tests {
             screen: Some((2560, 1440, 200)),
         };
         assert_eq!(Hello::parse(&h.encode()), Ok(h.clone()));
-        let mut ext = Hello { screen: None, stream_caps: CAP_STREAM_TRAILER | CAP_UNCAPPED | 24, ..h.clone() };
-        assert_eq!(Hello::parse(&ext.encode()), Ok(ext.clone()));
-        assert_eq!(ext.grant_stream(OS_MAC, true), CAP_UNCAPPED | 24);
-        assert_eq!(ext.grant_stream(OS_MAC, false), 24);
-        assert_eq!(ext.grant_stream(OS_WINDOWS, true), CAP_UNCAPPED);
-        ext.stream_caps = 3;
-        assert_eq!(ext.grant_stream(OS_MAC, true), 1);
-        // Bits 1 and 2 are retired. Never grant them, even to an older viewer.
-        ext.stream_caps = 6;
-        assert_eq!(ext.grant_stream(OS_MAC, true), 0);
-        ext.stream_caps |= CAP_UNCAPPED | CAP_STREAM_TRAILER;
-        assert_eq!(ext.grant_stream(OS_MAC, true), CAP_UNCAPPED);
         let mut old = h.encode();
         old.truncate(old.len() - 10); // a viewer without trailers
         let p = Hello::parse(&old).unwrap();

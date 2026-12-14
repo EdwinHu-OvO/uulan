@@ -12,7 +12,6 @@ mod cursor;
 pub(crate) mod d3d11va;
 mod decode_test;
 mod decoder;
-mod desktop;
 mod hevc;
 pub(crate) mod instance;
 mod renderer;
@@ -614,9 +613,6 @@ pub const WM_APP_CLIP_IMAGE: u32 = WM_APP + 13;
 
 /// A connection's video, handed to the render thread.
 pub struct Stream {
-    pub hevc_regions: bool,
-    pub region_tiers: bool,
-    pub desktop_updates: bool,
     pub frames: Receiver<Frame>,
     pub video: (u32, u32),
     pub hevc: bool,
@@ -707,7 +703,7 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
         params.chroma_444 = false;
     }
     log_crumb(&format!("connect_start {}:{} screen {:?}", req.addr, req.port, req.screen));
-    let client = match crate::net::connect_windows(&req.addr, req.port, &params, req.settings.codec) {
+    let client = match crate::net::connect(&req.addr, req.port, &params) {
         Ok(c) => c,
         Err(e) => {
             let msg = format!("{e:#}");
@@ -717,8 +713,8 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
         }
     };
     log_crumb(&format!(
-        "connect_ok {}x{}@{} {} kbps codec={} telem={}",
-        client.info.width, client.info.height, client.info.fps, client.info.bitrate_kbps, client.info.codec_label(), client.info.telemetry
+        "connect_ok {}x{}@{} {} kbps hevc={} telem={}",
+        client.info.width, client.info.height, client.info.fps, client.info.bitrate_kbps, client.info.hevc, client.info.telemetry
     ));
     end.host_name = Some(client.info.host_name.clone());
     end.displays = client.info.displays.clone();
@@ -778,7 +774,7 @@ fn session(req: SessionRequest, ctl: SessionCtl, client: Client) -> Result<windo
         resized: AtomicBool::new(false),
         stream_size: AtomicU64::new(0),
         quit: AtomicBool::new(false),
-        vsync: AtomicBool::new(req.settings.present_vsync()),
+        vsync: AtomicBool::new(req.settings.vsync),
         fatal: Mutex::new(None),
         events: Mutex::new(VecDeque::new()),
         decoder_name: Mutex::new(String::new()),
@@ -847,8 +843,6 @@ struct FrameTiming {
 }
 
 struct Current {
-    desktop: Option<desktop::Desktop>,
-    regions: Option<desktop::Regions>,
     s: Stream,
     decoder: decoder::Decoder,
     last_id: Option<u32>,
@@ -861,10 +855,6 @@ struct Current {
 
 impl Current {
     fn flush_decoder(&mut self) {
-        if let Some(r) = &mut self.regions { r.invalidate(); }
-        if let Some(d) = &mut self.desktop {
-            d.invalidate();
-        }
         self.decoder.flush();
         self.pending.clear();
         self.last_id = None;
@@ -914,13 +904,8 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
             drop(cur.take());
             renderer.invalidate_inputs();
             log_crumb(&format!("decoder_new_start {}x{}@{} hevc={}", s.video.0, s.video.1, s.fps, s.hevc));
-            let decoder = if s.hevc_regions {
-                decoder::Decoder::open(&renderer.device, true, s.video.0, s.video.1, s.fps, decoder::Backend::D3d11va)
-                    .context("HEVC 局部更新需要 D3D11VA 硬件解码，请尝试普通 HEVC")?
-            } else {
-                decoder::Decoder::new(&renderer.device, s.hevc, s.video.0, s.video.1, s.fps)
-                    .map_err(|e| decoder_error(e, s.hevc))?
-            };
+            let decoder = decoder::Decoder::new(&renderer.device, s.hevc, s.video.0, s.video.1, s.fps)
+                .map_err(|e| decoder_error(e, s.hevc))?;
             log_crumb(&format!("decoder_new_ok {}", decoder.name));
             *shared.decoder_name.lock().unwrap() = decoder.name.to_string();
             s.stats.flag_vsync.store(shared.vsync.load(Relaxed), Relaxed);
@@ -931,16 +916,6 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
             first_decode_logged = false;
             first_present_logged = false;
             cur = Some(Current {
-                regions: if s.hevc_regions {
-                    Some(desktop::Regions::new(&renderer.device, s.video, s.fps)?)
-                } else {
-                    None
-                },
-                desktop: if s.desktop_updates {
-                    Some(desktop::Desktop::new(&renderer.device)?)
-                } else {
-                    None
-                },
                 s,
                 decoder,
                 last_id: None,
@@ -957,7 +932,7 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
             c.s.stats.flag_vsync.store(renderer.vsync, Relaxed);
             c.s.stats.flag_tearing.store(renderer.tearing(), Relaxed);
 
-            match c.s.frames.recv_timeout(Duration::from_millis(6)) {
+            match c.s.frames.recv_timeout(Duration::from_millis(8)) {
                 Ok(f) => batch.push(f),
                 Err(RecvTimeoutError::Timeout) => {
                     if c.skip_until_key {
@@ -1040,12 +1015,7 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                     }
                     let (w, h) = ((ps >> 48) as u32, ((ps >> 32) & 0xFFFF) as u32);
                     log_crumb(&format!("stream_resize {}x{} -> {}x{} at frame {}", c.s.video.0, c.s.video.1, w, h, f.id));
-                    let d = if c.s.hevc_regions {
-                        c.regions = Some(desktop::Regions::new(&renderer.device, (w,h), c.s.fps)?);
-                        decoder::Decoder::open(&renderer.device, true, w, h, c.s.fps, decoder::Backend::D3d11va)?
-                    } else {
-                        decoder::Decoder::new(&renderer.device, c.s.hevc, w, h, c.s.fps)?
-                    };
+                    let d = decoder::Decoder::new(&renderer.device, c.s.hevc, w, h, c.s.fps)?;
                     *shared.decoder_name.lock().unwrap() = d.name.to_string();
                     c.decoder = d;
                     c.s.video = (w, h);
@@ -1073,61 +1043,20 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                 let decode_start = now_us();
                 c.s.stats.record_queue_wait(decode_start.saturating_sub(f.assembled_us));
                 let timing = FrameTiming { id: f.id, capture_us: f.capture_us };
-                if f.key {
-                    if let Some(r) = &mut c.regions { r.invalidate(); }
-                }
-                if f.desktop {
-                    let result = match (&mut c.desktop, &mut c.regions) {
-                        (Some(_), Some(_)) if f.data.starts_with(b"UHR2") != c.s.region_tiers =>
-                            Err(anyhow::anyhow!("unexpected HEVC region protocol version")),
-                        (Some(canvas), Some(regions)) => regions.apply(canvas, &mut c.decoder, &f.data, f.id),
-                        (Some(canvas), None) => uulan_core::desktop::Update::decode(&f.data)
-                            .context("invalid desktop update").and_then(|update| canvas.update(&update, f.id)),
-                        _ => Err(anyhow::anyhow!("desktop updates were not negotiated")),
-                    };
-                    match result {
-                        Ok(d) => {
-                            c.errors = 0;
-                            newest = Some((d, timing));
-                            c.s.stats.record_decode(now_us().saturating_sub(decode_start));
-                        }
-                        Err(e) => {
-                            log_crumb(&format!("desktop update rejected: {e:#}"));
-                            c.flush_decoder();
-                            c.skip_until_key = true;
-                            newest = None;
-                            c.s.input.request_keyframe_throttled();
-                        }
-                    }
-                    continue;
-                }
                 let sample_time = (f.id as i64) * 10_000;
                 c.pending.push_back((sample_time, timing));
                 while c.pending.len() > 32 {
                     c.pending.pop_front();
                 }
-                let decoded = c.decoder.decode(&f.data, f.id).and_then(|decoded| {
-                    if c.s.hevc_regions && decoded.is_none() {
-                        anyhow::bail!("missing full HEVC region picture");
-                    }
-                    decoded
-                        .map(|d| {
-                            let timing = c.match_output(d.sample_time, timing);
-                            let composed = match &mut c.desktop {
-                                Some(desktop) => desktop.video(&d, video, timing.id)?,
-                                None => d,
-                            };
-                            Ok((composed, timing))
-                        })
-                        .transpose()
-                });
+                let decoded = c.decoder.decode(&f.data, f.id);
                 let took = now_us().saturating_sub(decode_start);
                 if took > 50_000 {
                     log_crumb(&format!("slow decode: frame {} key={} {} bytes took {} ms", f.id, f.key, f.data.len(), took / 1000));
                 }
                 match decoded {
-                    Ok(Some((d, out_timing))) => {
+                    Ok(Some(d)) => {
                         let decode_end = now_us();
+                        let out_timing = c.match_output(d.sample_time, timing);
                         c.s.stats.record_mft_queued(f.id.saturating_sub(out_timing.id));
                         c.s.stats.record_decode(decode_end.saturating_sub(decode_start));
                         if !first_decode_logged {
