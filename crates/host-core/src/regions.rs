@@ -23,8 +23,16 @@
 //! text the block search can't follow, video, gradients: every changed block is sent as new, where
 //! plain HEVC predicts it from the previous picture), so the coder measures what it sends and
 //! switches to plain pictures ([`Mode::Plain`]) when they are cheaper; see [`Chooser`].
+//!
+//! A block is sent once, when it changes: in an atlas picture at a QP of 24 or more (and up to 40
+//! while the link is short), in a masked picture at whatever the rate control gave it, or in a
+//! whole picture (the IDR at the start: the stream's rate for a whole screen at once). Plain video
+//! sharpens what stays the same with every picture after; here nothing sends it again, and icons
+//! or text stay blurred. So the coder keeps what the viewer's canvas has (per 8 px block, the QP
+//! it was sent at) and, once a blurred block has stopped changing, sends it again sharp:
+//! [`RegionCoder::refine`], on the platform's timer ([`RegionCoder::refine_due`]).
 
-use uulan_core::regions::{self, Nv12, Plan, Route};
+use uulan_core::regions::{self, Nv12, Plan, Rect, Route};
 
 /// Atlas encoders open at once (the viewer keeps as many decoders).
 pub const MAX_ATLAS: usize = 3;
@@ -55,6 +63,20 @@ const BACKOFF_MAX_US: u64 = 64_000_000;
 const SETTLE_US: u64 = 2_000_000;
 /// Atlas bytes per changed pixel (× 65536) before any atlas was measured.
 const ATLAS_COST_START: u64 = 13_000;
+/// A block sent above this QP is sent again at it once it stops changing ([`RegionCoder::refine`]).
+pub const REFINE_QP: u8 = 14;
+/// What a block the full-size encoder's rate control sent (a masked or a whole picture) counts as.
+const RATE_CONTROLLED: u8 = 51;
+/// How long a blurred block must stay the same before it is sent again.
+const REFINE_AFTER_US: u64 = 200_000;
+/// Refinement takes at most this share of the stream's rate (percent), a picture at a time with
+/// at most [`REFINE_MAX_BLOCKS`] blocks (an atlas of 768×512 at most) and a twentieth of a second
+/// of the share (a capture after it waits that long at most), and waits as long as the share needs
+/// to carry it before the next.
+const REFINE_SHARE: u64 = 25;
+const REFINE_MAX_BLOCKS: usize = 4096;
+/// Refinement's bytes per pixel (× 65536) before any was measured.
+const REFINE_COST_START: u64 = 40_000;
 
 /// What the coder sends while the screen changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +118,8 @@ pub struct Job {
     /// Once the picture is with the encoder, [`analyze`] the capture against the one before and
     /// give the coder the result ([`RegionCoder::estimate`]): what region updates would send.
     pub estimate: bool,
+    /// Blocks sent again sharp ([`RegionCoder::refine`]), not a capture.
+    refine: bool,
 }
 
 /// What to send for a finished picture.
@@ -135,6 +159,27 @@ pub struct RegionCoder {
     sent: Option<(u64, u64)>,
     stats: RouteStats,
     chooser: Chooser,
+    canvas: Canvas,
+    /// The latest time planned at (µs).
+    clock: u64,
+}
+
+/// What the viewer's canvas has, per 8 px block: how sharp, and since when.
+struct Canvas {
+    cols: usize,
+    /// The QP the block was sent at (0: inline, or a picture of plain video: as sharp as plain
+    /// video gets it).
+    qp: Vec<u8>,
+    /// When it last changed (ms, wrapping).
+    changed: Vec<u32>,
+    /// Blocks above [`REFINE_QP`].
+    blurred: usize,
+    /// No refinement before this (µs): the share of the rate the last one took.
+    next: u64,
+    /// The soonest a blurred block may be due (µs; maybe sooner than one is).
+    due: u64,
+    /// Refinement's bytes per pixel (× 65536).
+    cost: u64,
 }
 
 /// Packets and bytes per route (`Route as usize`) since the last `take_stats`.
@@ -142,6 +187,8 @@ pub struct RegionCoder {
 pub struct RouteStats {
     pub packets: [u32; 6],
     pub bytes: [u64; 6],
+    /// Of those, refinement's ([`RegionCoder::refine`]): packets and bytes.
+    pub refined: (u32, u64),
 }
 
 impl RouteStats {
@@ -163,6 +210,8 @@ impl RouteStats {
                 b => format!("{name} {n}/{}KB", b.div_ceil(1024)),
             });
         }
+        let (n, b) = self.refined;
+        out.push(format!("refined {n}/{}KB", b.div_ceil(1024)));
         out.join(" ")
     }
 }
@@ -181,6 +230,8 @@ impl RegionCoder {
             sent: None,
             stats: RouteStats::default(),
             chooser: Chooser::new(),
+            canvas: Canvas::new(w, h),
+            clock: 0,
         }
     }
 
@@ -206,6 +257,7 @@ impl RegionCoder {
     /// are encoded first and compared while the encoder works: see [`Job::estimate`]). None:
     /// [`analyze`] them, a millisecond or two at 4K, without the lock, then [`decide`](Self::decide).
     pub fn begin(&mut self, has_prev: bool, force_key: bool, kbps: u32, now_us: u64, busy: bool) -> Option<Step> {
+        self.clock = now_us;
         if force_key {
             self.full_key = true;
         }
@@ -250,6 +302,7 @@ impl RegionCoder {
                 let bytes = plan.header(base, self.w, self.h);
                 self.stats.add(Route::Moves as u8, bytes.len());
                 self.count(bytes.len(), false);
+                self.canvas.mark(&bytes, self.w, self.h, 0, now_us);
                 return Step::Packet(bytes);
             }
             _ => {}
@@ -257,10 +310,16 @@ impl RegionCoder {
         if let Some(bytes) = regions::inline(&plan, cur, base) {
             self.stats.add(bytes[16], bytes.len());
             self.count(bytes.len(), false);
+            self.canvas.mark(&bytes, self.w, self.h, 0, now_us);
             return Step::Packet(bytes);
         }
+        self.job(plan, base, kbps, now_us, false)
+    }
+
+    /// An atlas picture for `plan` (or, if that size can't be opened now, a masked one; none for
+    /// a refinement).
+    fn job(&mut self, mut plan: Plan, base: u32, kbps: u32, now_us: u64, refine: bool) -> Step {
         self.retry.retain(|&(_, until)| until > now_us);
-        let mut plan = plan;
         if plan.route == Route::Atlas {
             self.reuse(&mut plan);
         }
@@ -276,12 +335,13 @@ impl RegionCoder {
             plan: Some(PlanBytes { header }),
             pixels: 0,
             estimate: false,
+            refine,
         };
         match atlas {
             Some(size) if !self.retry.iter().any(|&(s, _)| s == size) => {
                 job.atlas = Some(size);
                 job.kbps = atlas_kbps(kbps, size, (self.w, self.h));
-                job.qp = self.qp;
+                job.qp = if refine { REFINE_QP } else { self.qp };
                 job.pixels = pixels(&plan);
                 job.key = match self.tracks.iter().position(|t| t.size == size) {
                     Some(i) => {
@@ -299,9 +359,59 @@ impl RegionCoder {
                     }
                 };
             }
+            _ if refine => return Step::Still,
             _ => masked(&mut job),
         }
         Step::Encode(job)
+    }
+
+    /// Sends again, sharp, blocks the viewer got blurred that have stopped changing (see the
+    /// module's docs), from `cur`: the capture sent last. A few go inline, more in an atlas
+    /// picture at [`REFINE_QP`] (a masked one would be no sharper: they wait instead). `busy`, the
+    /// result and the steps after it are as [`plan`](Self::plan)'s; the platform asks again after
+    /// [`refine_due`](Self::refine_due).
+    pub fn refine(&mut self, cur: Nv12, kbps: u32, now_us: u64, busy: bool) -> Step {
+        self.clock = now_us;
+        let (Some(base), false) = (self.base, self.full_key) else { return Step::Still };
+        if !self.tiered || self.canvas.blurred == 0 || now_us < self.canvas.next.max(self.canvas.due) {
+            return Step::Still;
+        }
+        if busy {
+            return Step::Wait;
+        }
+        // A picture carries a twentieth of a second of the share.
+        let budget = kbps as u64 * REFINE_SHARE / 16;
+        let most = (budget * 1024 / self.canvas.cost.max(1)).clamp(64, REFINE_MAX_BLOCKS as u64) as usize;
+        let blocks = self.canvas.settled(most, self.w, self.h, now_us);
+        if blocks.is_empty() {
+            return Step::Still;
+        }
+        let plan = regions::refinement(&blocks, self.w, self.h);
+        if plan.route == Route::Atlas {
+            if let Some(bytes) = regions::inline(&plan, cur, base) {
+                self.stats.add(Route::Inline as u8, bytes.len());
+                self.stats.refined.0 += 1;
+                self.stats.refined.1 += bytes.len() as u64;
+                self.count(bytes.len(), false);
+                self.canvas.mark(&bytes, self.w, self.h, 0, now_us);
+                self.canvas.spent(bytes.len() as u64, kbps, now_us);
+                return Step::Packet(bytes);
+            }
+            let guess = pixels(&plan) * self.canvas.cost / 65536;
+            if let step @ Step::Encode(_) = self.job(plan, base, kbps, now_us, true) {
+                self.canvas.spent(guess, kbps, now_us);
+                return step;
+            }
+        }
+        // Its atlas encoder can't be opened now (or they fit none): later.
+        self.canvas.next = now_us + REFINE_AFTER_US;
+        Step::Still
+    }
+
+    /// When to call [`refine`](Self::refine) next (µs from now), while blocks are blurred.
+    pub fn refine_due(&self, now_us: u64) -> Option<u64> {
+        (self.tiered && self.canvas.blurred > 0 && self.base.is_some() && !self.full_key)
+            .then(|| self.canvas.next.max(self.canvas.due).saturating_sub(now_us).max(1_000))
     }
 
     /// No encoder of the size needed, but one of the next size up: the picture goes there (its
@@ -327,6 +437,7 @@ impl RegionCoder {
             plan: None,
             pixels: 0,
             estimate: false,
+            refine: false,
         }
     }
 
@@ -433,7 +544,12 @@ impl RegionCoder {
                 if let Some(t) = self.tracks.iter_mut().find(|t| t.size == size) {
                     t.key = false;
                 }
-                self.chooser.learn(au.len() as u64, job.pixels);
+                if job.refine {
+                    self.canvas.learn(au.len() as u64, job.pixels);
+                    self.canvas.spent(au.len() as u64, job.stream_kbps, self.clock);
+                } else {
+                    self.chooser.learn(au.len() as u64, job.pixels);
+                }
             }
             None if key => {
                 self.full_key = false;
@@ -450,6 +566,13 @@ impl RegionCoder {
         match job.plan {
             None => {
                 self.stats.add(Route::Full as u8, au.len());
+                // Plain video's pictures: as sharp as plain video gets (the next ones sharpen what
+                // stays). An IDR, or a whole picture among region updates: the rate spent once.
+                if job.estimate && !key {
+                    self.canvas.clear();
+                } else {
+                    self.canvas.blur(self.clock);
+                }
                 Some(Packet { data: au.to_vec(), key, region: false })
             }
             Some(PlanBytes { mut header }) => {
@@ -458,6 +581,16 @@ impl RegionCoder {
                 }
                 header.extend_from_slice(au);
                 self.stats.add(header[16], header.len());
+                if job.refine {
+                    self.stats.refined.0 += 1;
+                    self.stats.refined.1 += header.len() as u64;
+                }
+                // A refinement that went masked is no sharper than what the viewer has.
+                match (job.atlas, job.refine) {
+                    (Some(_), _) => self.canvas.mark(&header, self.w, self.h, job.qp, self.clock),
+                    (None, false) => self.canvas.mark(&header, self.w, self.h, RATE_CONTROLLED, self.clock),
+                    (None, true) => {}
+                }
                 Some(Packet { data: header, key: false, region: true })
             }
         }
@@ -477,6 +610,135 @@ impl RegionCoder {
         self.base = None;
         self.full_key = true;
     }
+}
+
+impl Canvas {
+    fn new(w: u16, h: u16) -> Self {
+        let (cols, rows) = ((w as usize).div_ceil(8), (h as usize).div_ceil(8));
+        Canvas {
+            cols,
+            qp: vec![0; cols * rows],
+            changed: vec![0; cols * rows],
+            blurred: 0,
+            next: 0,
+            due: u64::MAX,
+            cost: REFINE_COST_START,
+        }
+    }
+
+    /// A picture of plain video replaced it.
+    fn clear(&mut self) {
+        self.qp.fill(0);
+        self.blurred = 0;
+        self.due = u64::MAX;
+    }
+
+    /// A whole picture sent once replaced it.
+    fn blur(&mut self, now_us: u64) {
+        self.qp.fill(RATE_CONTROLLED);
+        self.changed.fill((now_us / 1000) as u32);
+        self.blurred = self.qp.len();
+        self.due = self.due.min(now_us + REFINE_AFTER_US);
+    }
+
+    fn set(&mut self, i: usize, qp: u8, now_us: u64) {
+        match (self.qp[i] > REFINE_QP, qp > REFINE_QP) {
+            (false, true) => {
+                self.blurred += 1;
+                self.due = self.due.min(now_us + REFINE_AFTER_US);
+            }
+            (true, false) => self.blurred -= 1,
+            _ => {}
+        }
+        self.qp[i] = qp;
+        self.changed[i] = (now_us / 1000) as u32;
+    }
+
+    /// The viewer pasted `packet` (a region packet as sent, on a `w`×`h` canvas): its copies are
+    /// as sharp as `qp` now, its moves as the blocks they came from.
+    fn mark(&mut self, packet: &[u8], w: u16, h: u16, qp: u8, now_us: u64) {
+        let Some(base) = packet.get(4..8) else { return };
+        let base = u32::from_le_bytes(base.try_into().unwrap());
+        let Some(update) = regions::Update::decode(packet, (w as u32, h as u32), base.wrapping_add(1)) else { return };
+        // Moves read the canvas as it was before the packet.
+        let mut moved = Vec::new();
+        for m in &update.plan.moves {
+            let (dx, dy) = (m.src_x as i64 - m.dst.x as i64, m.src_y as i64 - m.dst.y as i64);
+            for (i, r) in blocks(self.cols, m.dst) {
+                let (x, y) = (r.x as i64 + dx, r.y as i64 + dy);
+                let mut worst = 0;
+                for by in y / 8..=(y + r.h as i64 - 1) / 8 {
+                    for bx in x / 8..=(x + r.w as i64 - 1) / 8 {
+                        worst = worst.max(self.qp[by as usize * self.cols + bx as usize]);
+                    }
+                }
+                moved.push((i, worst));
+            }
+        }
+        for (i, q) in moved {
+            self.set(i, q, now_us);
+        }
+        for c in &update.plan.copies {
+            for (i, _) in blocks(self.cols, c.dst) {
+                self.set(i, qp, now_us);
+            }
+        }
+    }
+
+    /// Up to `most` blurred blocks unchanged for [`REFINE_AFTER_US`], in raster order (on a
+    /// `w`×`h` canvas); and when to look again.
+    fn settled(&mut self, most: usize, w: u16, h: u16, now_us: u64) -> Vec<Rect> {
+        let now = (now_us / 1000) as u32;
+        let after = (REFINE_AFTER_US / 1000) as u32;
+        let mut out = Vec::new();
+        let mut soonest = u32::MAX; // ms
+        for (i, (&qp, &changed)) in self.qp.iter().zip(&self.changed).enumerate() {
+            if qp <= REFINE_QP {
+                continue;
+            }
+            let age = now.wrapping_sub(changed);
+            if age < after {
+                soonest = soonest.min(after - age);
+            } else if out.len() == most {
+                soonest = 0;
+            } else {
+                let (x, y) = (i % self.cols * 8, i / self.cols * 8);
+                out.push(Rect { x: x as u16, y: y as u16, w: (w as usize - x).min(8) as u16, h: (h as usize - y).min(8) as u16 });
+            }
+        }
+        // The ones taken are due again if their picture doesn't make it.
+        self.due = match soonest {
+            u32::MAX if out.is_empty() => u64::MAX,
+            u32::MAX => now_us + REFINE_AFTER_US,
+            ms => now_us + ms as u64 * 1000,
+        };
+        out
+    }
+
+    /// A refinement of `bytes` went out: the next waits as long as the share of `kbps` needs to
+    /// carry it.
+    fn spent(&mut self, bytes: u64, kbps: u32, now_us: u64) {
+        self.next = now_us + bytes * 800_000 / (kbps.max(1) as u64 * REFINE_SHARE);
+    }
+
+    fn learn(&mut self, bytes: u64, pixels: u64) {
+        if pixels >= 4096 {
+            self.cost = (self.cost * 3 + bytes * 65536 / pixels) / 4;
+        }
+    }
+}
+
+/// The 8 px blocks of `r` (on the grid): index in a canvas `cols` blocks wide, and the block.
+fn blocks(cols: usize, r: Rect) -> impl Iterator<Item = (usize, Rect)> {
+    let (x0, x1) = (r.x as usize / 8, (r.x as usize + r.w as usize).div_ceil(8));
+    let (y0, y1) = (r.y as usize / 8, (r.y as usize + r.h as usize).div_ceil(8));
+    let (right, bottom) = (r.x as usize + r.w as usize, r.y as usize + r.h as usize);
+    (y0..y1).flat_map(move |by| {
+        (x0..x1).map(move |bx| {
+            let (x, y) = (bx * 8, by * 8);
+            (by * cols + bx, Rect { x: x as u16, y: y as u16, w: (right - x).min(8) as u16, h: (bottom - y).min(8) as u16 })
+        })
+    })
 }
 
 /// A full-size picture of which the viewer pastes only the listed blocks: the copies' sources are

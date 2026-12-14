@@ -787,6 +787,15 @@ fn plan_regions(prev: Nv12, cur: Nv12, tiered: bool) -> Option<Plan> {
     Some(bounded(layout(&dirty, BLOCK, w, h, plan)))
 }
 
+/// An atlas picture's plan (UHR2) sending `blocks` again as they are now: 8 px blocks of the
+/// canvas, in raster order, that the viewer got blurred and that have stopped changing (the
+/// host's refinement). Not an atlas route if they don't fit one.
+pub fn refinement(blocks: &[Rect], w: u16, h: u16) -> Plan {
+    let mut plan = Plan::plain(Route::Moves);
+    plan.tier = Some(0);
+    bounded(layout(blocks, 8, w as usize, h as usize, plan))
+}
+
 fn bounded(plan: Plan) -> Plan {
     if plan.copies.len() + plan.moves.len() > MAX_RUNS {
         Plan::plain(Route::Full)

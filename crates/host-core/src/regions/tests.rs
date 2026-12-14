@@ -635,3 +635,183 @@ fn pictures_in_flight_take_one_idr() {
     let q = encode(c.plan(Some(a.view()), b.view(), false, 40_000, 133_333, true));
     assert!(p.key && !q.key);
 }
+
+/// Runs `step` for `cur` on `canvas` as the viewer would, the encoders lossy: every pixel of an
+/// atlas, masked or IDR picture comes out `blur` brighter, except refinements' (as good as the
+/// source) and plain video's (sharpened by the pictures before it).
+/// Returns the route and whether it was a refinement.
+fn lossy(c: &mut RegionCoder, step: Step, canvas: &mut Image, cur: &Image, id: &mut u32, blur: u8) -> Option<(u8, bool)> {
+    let blurred = |img: &Image| Image { y: img.y.iter().map(|v| v.saturating_add(blur)).collect(), uv: img.uv.clone() };
+    *id += 1;
+    let route = match step {
+        Step::Still => {
+            *id -= 1;
+            return None;
+        }
+        Step::Wait => unreachable!("nothing in flight"),
+        Step::Packet(data) => {
+            apply(canvas, &data, *id, None, cur);
+            (data[16], false)
+        }
+        Step::Encode(job) => {
+            let (refine, key) = (job.refine, job.key);
+            match job.atlas {
+                Some((aw, ah)) => {
+                    let (aw, ah) = (aw as usize, ah as usize);
+                    let (mut y, mut uv) = (vec![0; aw * ah], vec![0; aw * ah / 2]);
+                    assert!(c.pack(&job, cur.view(), &mut y, aw, &mut uv, aw));
+                    if !refine {
+                        y.iter_mut().for_each(|v| *v = v.saturating_add(blur));
+                    }
+                    let p = c.finish(job, &[0, 0, 0, 1, 2], key).unwrap();
+                    apply(canvas, &p.data, *id, Some((&y, &uv, aw)), cur);
+                    (p.data[16], refine)
+                }
+                None => {
+                    let p = c.finish(job, &[0, 0, 0, 1, 2], key).unwrap();
+                    if p.region {
+                        apply(canvas, &p.data, *id, None, &if refine { Image { y: cur.y.clone(), uv: cur.uv.clone() } } else { blurred(cur) });
+                        (p.data[16], refine)
+                    } else {
+                        *canvas = if p.key { blurred(cur) } else { Image { y: cur.y.clone(), uv: cur.uv.clone() } };
+                        (Route::Full as u8, false)
+                    }
+                }
+            }
+        }
+    };
+    c.commit(*id);
+    Some(route)
+}
+
+#[test]
+fn blurred_blocks_are_sent_again_sharp_once_they_stop_changing() {
+    // A window moving (moves carry its blurred blocks along) with a counter changing in it, then
+    // still: everything the lossy atlas pictures sent comes back exact, the counter only once it
+    // stops.
+    let desktop = Image::new();
+    let frame = |t: usize, x: usize| {
+        let mut img = Image { y: desktop.y.clone(), uv: desktop.uv.clone() };
+        img.noise(x, 200, 300, 200, 7); // the window: the same content, moved
+        img.noise(x + 16, 216, 160, 48, 1000 + t as u32); // its counter (too much to go inline)
+        img
+    };
+    let mut c = regions_coder();
+    let mut canvas = Image { y: vec![0; W * H], uv: vec![0; W * H / 2] };
+    let mut id = 0;
+    let mut prev: Option<Image> = None;
+    let mut now = 0;
+    let mut refinements = 0;
+    for t in 0..60 {
+        let cur = frame(t, 100 + 8 * t.min(30));
+        now = t as u64 * 8_333;
+        let step = c.plan(prev.as_ref().map(|p| p.view()), cur.view(), false, 80_000, now, false);
+        lossy(&mut c, step, &mut canvas, &cur, &mut id, 3);
+        // Blocks still changing aren't refined yet; the window, still from picture 30 on, is.
+        if let Some(due) = c.refine_due(now) {
+            assert!(due >= 1_000);
+            let step = c_refine(&mut c, &cur, now);
+            if lossy(&mut c, step, &mut canvas, &cur, &mut id, 3).is_some() {
+                refinements += 1;
+            }
+        }
+        prev = Some(cur);
+    }
+    assert!(canvas.y != prev.as_ref().unwrap().y, "the counter is still blurred");
+    // Still from now on: the platform's timer.
+    let cur = prev.unwrap();
+    let mut rounds = 0;
+    while let Some(due) = c.refine_due(now) {
+        now += due;
+        let step = c_refine(&mut c, &cur, now);
+        if let Some((route, refine)) = lossy(&mut c, step, &mut canvas, &cur, &mut id, 3) {
+            assert!(refine || route == Route::Inline as u8, "route {route}");
+            refinements += 1;
+        }
+        rounds += 1;
+        assert!(rounds < 50, "refinement never ends");
+    }
+    assert!(canvas.y == cur.y && canvas.uv == cur.uv, "the canvas is exact once refined");
+    assert!(refinements >= 2, "{refinements}");
+    // Nothing more to do: refine sends nothing.
+    assert_eq!(c.refine(cur.view(), 80_000, now + 10_000_000, false), Step::Still);
+}
+
+fn c_refine(c: &mut RegionCoder, cur: &Image, now: u64) -> Step {
+    c.refine(cur.view(), 80_000, now, false)
+}
+
+#[test]
+fn refinement_waits_its_share_of_the_rate() {
+    // A big blurred area on a slow stream: a picture at a time, as far apart as a quarter of the
+    // rate needs to carry them.
+    let a = Image::new();
+    let mut b = Image::new();
+    b.noise(0, 0, 1200, 800, 5);
+    let mut c = regions_coder();
+    let mut canvas = Image { y: vec![0; W * H], uv: vec![0; W * H / 2] };
+    let mut id = 0;
+    let kbps = 8_000;
+    let step = c.plan(None, a.view(), false, kbps, 0, false);
+    lossy(&mut c, step, &mut canvas, &a, &mut id, 3);
+    c.canvas.clear(); // only the change to refine here
+    let step = c.plan(Some(a.view()), b.view(), false, kbps, 10_000, false);
+    assert_eq!(lossy(&mut c, step, &mut canvas, &b, &mut id, 3), Some((Route::Atlas as u8, false)));
+    // Not before it has been still for a while.
+    assert_eq!(c.refine(b.view(), kbps, 100_000, false), Step::Still);
+    assert_eq!(c.refine_due(100_000), Some(110_000));
+    let mut now = 210_000;
+    let mut sent = Vec::new();
+    while let Some(due) = c.refine_due(now) {
+        now += due;
+        let step = c.refine(b.view(), kbps, now, false);
+        let Step::Encode(job) = step else { panic!("an atlas picture, got {step:?}") };
+        let blocks = job.pixels / 64;
+        assert_eq!(job.qp, REFINE_QP);
+        // Each picture's bytes: 0.6 per pixel.
+        let mut au = vec![1u8; (job.pixels * 6 / 10) as usize];
+        au[..4].copy_from_slice(&[0, 0, 0, 1]);
+        let key = job.key;
+        let p = c.finish(job, &au, key).unwrap();
+        id += 1;
+        c.commit(id);
+        sent.push((now, blocks, p.data.len()));
+        assert!(sent.len() < 100);
+    }
+    assert!(sent.len() >= 5, "{sent:?}");
+    // Over the whole refinement: about a quarter of the rate.
+    let (first, last) = (sent[0], sent[sent.len() - 1]);
+    let bytes: usize = sent[..sent.len() - 1].iter().map(|s| s.2).sum();
+    let kbit_s = bytes as u64 * 8_000 / (last.0 - first.0);
+    assert!((kbps as u64 * 20 / 100..=kbps as u64 * 30 / 100).contains(&kbit_s), "{kbit_s} kbit/s: {sent:?}");
+    assert_eq!(c.canvas.blurred, 0);
+}
+
+#[test]
+fn an_idr_is_refined_plain_video_is_not() {
+    let a = Image::new();
+    let mut b = Image::new();
+    b.noise(300, 300, 200, 100, 9);
+    let mut c = regions_coder();
+    let mut canvas = Image { y: vec![0; W * H], uv: vec![0; W * H / 2] };
+    let mut id = 0;
+    let step = c.plan(None, a.view(), false, 80_000, 0, false);
+    lossy(&mut c, step, &mut canvas, &a, &mut id, 3);
+    let step = c.plan(Some(a.view()), b.view(), false, 80_000, 10_000, false);
+    lossy(&mut c, step, &mut canvas, &b, &mut id, 3);
+    assert!(c.refine_due(10_000).is_some());
+    // A keyframe request: the IDR replaces the canvas, all of it blurred.
+    let step = c.plan(Some(a.view()), b.view(), true, 80_000, 20_000, false);
+    assert_eq!(lossy(&mut c, step, &mut canvas, &b, &mut id, 3), Some((Route::Full as u8, false)));
+    assert_eq!(c.canvas.blurred, c.canvas.qp.len());
+    assert!(c.refine_due(20_000).is_some_and(|due| due <= REFINE_AFTER_US));
+    // Plain video: its next picture leaves nothing blurred.
+    c.chooser.mode = Mode::Plain;
+    let step = c.plan(Some(b.view()), a.view(), false, 80_000, 30_000, false);
+    let Step::Encode(job) = step else { panic!("a plain picture") };
+    assert!(job.estimate && !job.key);
+    c.finish(job, &[0, 0, 0, 1, 2], false).unwrap();
+    c.commit(id + 1);
+    assert_eq!(c.refine_due(30_000), None);
+    assert_eq!(c.refine(a.view(), 80_000, 5_000_000, false), Step::Still);
+}

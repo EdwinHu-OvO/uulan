@@ -177,6 +177,13 @@ typedef struct {
 uint8_t uulan_hs_region_plan(uint64_t id, const UulanNv12 *prev, const UulanNv12 *cur, uint16_t w, uint16_t h,
                              bool force_key, uint32_t kbps, uint64_t capture_us, uint32_t frame_id, bool busy,
                              uint32_t *out);
+/// Blocks the viewer got blurred (atlas pictures at a high QP, masked pictures) that have stopped
+/// changing, sent again sharp from `cur` (the capture sent last): returns and does as
+/// uulan_hs_region_plan (its packet or picture carries no capture: now is its capture time).
+uint8_t uulan_hs_region_refine(uint64_t id, const UulanNv12 *cur, uint16_t w, uint16_t h, uint32_t kbps,
+                               uint32_t frame_id, bool busy, uint32_t *out);
+/// When to call uulan_hs_region_refine next: µs from now; 0: nothing is blurred.
+uint64_t uulan_hs_region_refine_due(uint64_t id);
 /// A plain picture handed to the encoder (out[9] of the plan): `cur` compared with `prev` (the
 /// capture before it), for what region updates would have sent instead.
 void uulan_hs_region_estimate(uint64_t id, const UulanNv12 *prev, const UulanNv12 *cur, uint16_t w, uint16_t h);

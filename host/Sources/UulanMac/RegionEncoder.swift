@@ -14,6 +14,10 @@ import VideoToolbox
 /// Whole captures (plain video, when region updates would cost more) are pipelined as
 /// VideoEncoder does: up to two in flight, the second handed over just before the first is done,
 /// finished in the encoder's output callback. Anything else waits for them (the engine says so).
+///
+/// Blocks the viewer got blurred (an atlas picture's QP, a masked picture's rate control) are sent
+/// again sharp once they stop changing: on the engine's timer (uulan_hs_region_refine_due), from
+/// the capture sent last, the screen may be still (no captures come then).
 final class RegionEncoder: FrameEncoder {
     let width: Int
     let height: Int
@@ -59,6 +63,8 @@ final class RegionEncoder: FrameEncoder {
     private var pools: [UInt32: CVPixelBufferPool] = [:]
     /// The capture the viewer's canvas is at (the engine's base).
     private var previous: CVPixelBuffer?
+    /// When to send blurred blocks again (Clock µs; 0: nothing blurred).
+    private var refineAtUs: UInt64 = 0
 
     var nextId: UInt32 {
         lock.lock(); defer { lock.unlock() }
@@ -183,6 +189,24 @@ final class RegionEncoder: FrameEncoder {
             if let (pb, pts, cap, enq) = job {
                 encode(pb, pts: pts, captureUs: cap, enqueuedUs: enq, force: force, fps: fps, kbps: kbps)
             }
+            // Blurred blocks to send again, or that may be due later: the engine's timer.
+            var now = Clock.nowUs()
+            if refineAtUs != 0 && now >= refineAtUs && !backlogged {
+                refineAtUs = 0
+                if let pb = previous {
+                    let pts = CMClockGetTime(CMClockGetHostTimeClock())
+                    encode(pb, pts: pts, captureUs: now, enqueuedUs: now, force: false, fps: fps, kbps: kbps, refine: true)
+                }
+                now = Clock.nowUs()
+            }
+            if refineAtUs == 0 {
+                let due = uulan_hs_region_refine_due(id)
+                if due > 0 { refineAtUs = now + due }
+            }
+            if refineAtUs != 0 {
+                let left = refineAtUs > now ? Int(min(refineAtUs - now, 1_000_000)) : 1_000
+                timeoutUs = timeoutUs > 0 ? min(timeoutUs, left) : left
+            }
         }
         full?.close()   // its last pictures come out first
         full = nil
@@ -192,13 +216,16 @@ final class RegionEncoder: FrameEncoder {
         previous = nil
     }
 
-    private func encode(_ pb: CVPixelBuffer, pts: CMTime, captureUs: UInt64, enqueuedUs: UInt64, force: Bool, fps: Int, kbps: Int) {
+    /// `refine`: not a capture but the capture sent last (`pb`), for the blurred blocks to send
+    /// again (uulan_hs_region_refine).
+    private func encode(_ pb: CVPixelBuffer, pts: CMTime, captureUs: UInt64, enqueuedUs: UInt64, force: Bool, fps: Int, kbps: Int,
+                        refine: Bool = false) {
         let startUs = Clock.nowUs()
         // ScreenCaptureKit hands the same buffer again when asked for a frame while idle.
-        if pb === previous && !force { return }
+        if pb === previous && !force && !refine { return }
         guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return }
         var curLocked = true
-        let prev = previous
+        let prev = refine ? nil : previous
         var prevLocked = prev.map { CVPixelBufferLockBaseAddress($0, .readOnly) == kCVReturnSuccess } ?? false
         func unlock() {
             if curLocked { CVPixelBufferUnlockBaseAddress(pb, .readOnly); curLocked = false }
@@ -211,6 +238,11 @@ final class RegionEncoder: FrameEncoder {
         var plan = [UInt32](repeating: 0, count: 10)
         func ask(busy: Bool) -> UInt8 {
             let fid = nextId
+            if refine {
+                return withUnsafePointer(to: &cur) { c in
+                    uulan_hs_region_refine(id, c, UInt16(width), UInt16(height), UInt32(kbps), fid, busy, &plan)
+                }
+            }
             return withUnsafePointer(to: &cur) { c in
                 if var o = old {
                     return withUnsafePointer(to: &o) { p in

@@ -691,8 +691,20 @@ pub unsafe extern "C" fn uulan_hs_region_plan(
             coder.decide(plan, cur, kbps, now)
         }
     };
+    region_step(&c, g, step, capture_us, frame_id, out)
+}
+
+/// A step of the coder as `uulan_hs_region_plan` returns it (the packet sent, the job queued).
+unsafe fn region_step(
+    c: &Ctx,
+    mut g: std::sync::MutexGuard<'_, Option<Regions>>,
+    step: Step,
+    capture_us: u64,
+    frame_id: u32,
+    out: *mut u32,
+) -> u8 {
     let Some(r) = g.as_mut() else { return 0 };
-    let coder = r.coder.as_mut().unwrap();
+    let Some(coder) = r.coder.as_mut() else { return 0 };
     match step {
         Step::Still => 0,
         Step::Wait => 3,
@@ -720,6 +732,27 @@ pub unsafe extern "C" fn uulan_hs_region_plan(
             2
         }
     }
+}
+
+/// Blocks the viewer got blurred, sent again sharp from `cur` (the capture sent last), as
+/// `RegionCoder::refine`: returns and does as `uulan_hs_region_plan`.
+#[no_mangle]
+pub unsafe extern "C" fn uulan_hs_region_refine(id: u64, cur: *const UulanNv12, w: u16, h: u16, kbps: u32, frame_id: u32, busy: bool, out: *mut u32) -> u8 {
+    let Some(c) = ctx(id) else { return 0 };
+    let Some(cur) = UulanNv12::view(cur, w, h) else { return 0 };
+    let mut g = c.regions.lock().unwrap();
+    let Some(coder) = g.as_mut().and_then(|r| r.coder.as_mut()).filter(|c| c.size() == (w, h)) else { return 0 };
+    let now = uulan_core::net::now_us();
+    let step = coder.refine(cur, kbps, now, busy);
+    region_step(&c, g, step, now, frame_id, out)
+}
+
+/// When to call `uulan_hs_region_refine` next: µs from now, 0 if nothing is blurred.
+#[no_mangle]
+pub extern "C" fn uulan_hs_region_refine_due(id: u64) -> u64 {
+    let Some(c) = ctx(id) else { return 0 };
+    let g = c.regions.lock().unwrap();
+    g.as_ref().and_then(|r| r.coder.as_ref()).and_then(|c| c.refine_due(uulan_core::net::now_us())).unwrap_or(0)
 }
 
 /// A plain picture handed to the encoder (out[9] of the plan): `cur` compared with `prev`, for
