@@ -12,6 +12,7 @@ pub mod headless;
 pub mod net;
 pub mod placement;
 pub mod proto;
+pub mod regions;
 pub mod session;
 pub mod session_ui;
 pub mod update;

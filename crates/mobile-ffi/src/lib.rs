@@ -388,6 +388,7 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
             let (sw, sh) = (int("screen_w", 0) as u16, int("screen_h", 0) as u16);
             (sw > 0 && sh > 0).then_some((sw, sh, int("screen_scale", 100) as u16))
         },
+        regions: false,
     };
     let c = net::connect(&host, port, &p).map_err(|e| format!("{e:#}"))?;
     #[cfg(unix)]

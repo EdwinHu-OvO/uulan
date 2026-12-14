@@ -201,6 +201,7 @@ fn params(password: &str) -> Params {
         swap_ctrl_cmd: false,
         viewport: None,
         screen: None,
+        regions: false,
     }
 }
 

@@ -707,6 +707,7 @@ impl Ui {
             frames,
             video: (info.width, info.height),
             hevc: info.hevc,
+            regions: info.regions,
             fps: info.fps,
             stats: stats.clone(),
             input: input.clone(),
@@ -784,6 +785,7 @@ impl Ui {
         }
         if !params.hevc {
             params.chroma_444 = false;
+        params.regions = false;
         }
         let (w, h) = self.client_size();
         if !self.minimized.get() && w >= 64 && h >= 64 {

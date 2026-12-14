@@ -159,6 +159,9 @@ pub struct Settings {
     pub custom_mbps: u32,
     pub codec: CodecPref,
     pub chroma_444: bool,
+    /// HEVC region updates (HEVC 局部更新, experimental): a Windows viewer of a Mac host gets
+    /// only the changed parts of the screen. HEVC 4:2:0 (it turns 4:4:4 off).
+    pub hevc_regions: bool,
     pub audio: bool,
     pub clipboard: bool,
     pub cursor_in_video: bool,
@@ -183,6 +186,7 @@ impl Default for Settings {
             custom_mbps: 80,
             codec: CodecPref::Auto,
             chroma_444: false,
+            hevc_regions: false,
             audio: true,
             clipboard: true,
             cursor_in_video: false,
@@ -213,8 +217,15 @@ impl Settings {
         match self.codec {
             CodecPref::H264 => false,
             CodecPref::Hevc => true,
-            CodecPref::Auto => hevc_available && (self.chroma_444 || size.0 as u64 * size.1 as u64 > 2560 * 1600),
+            CodecPref::Auto => {
+                hevc_available && (self.chroma_444 || self.regions() || size.0 as u64 * size.1 as u64 > 2560 * 1600)
+            }
         }
+    }
+
+    /// Region updates asked for: only the Windows viewer composes them.
+    pub fn regions(&self) -> bool {
+        self.hevc_regions && cfg!(windows) && self.codec != CodecPref::H264
     }
 
     pub fn to_params(&self, password: &str, display_id: u32, native: Option<(u32, u32)>, hevc_available: bool) -> Params {
@@ -227,7 +238,7 @@ impl Settings {
             fps: self.fps,
             bitrate_kbps: self.bitrate_kbps(size),
             hevc,
-            chroma_444: self.chroma_444 && hevc,
+            chroma_444: self.chroma_444 && hevc && !self.regions(),
             cursor_in_video: self.cursor_in_video,
             audio: self.audio,
             clipboard: self.clipboard,
@@ -236,6 +247,7 @@ impl Settings {
             swap_ctrl_cmd: self.swap_ctrl_cmd,
             viewport: None,
             screen: None,
+            regions: self.regions() && hevc,
         }
     }
 }

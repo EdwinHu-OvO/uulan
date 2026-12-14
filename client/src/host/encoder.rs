@@ -74,7 +74,7 @@ struct Inner {
 }
 
 enum Backend {
-    Nvenc(super::nvenc::NvencEncoder),
+    Nvenc(super::nvenc::NvencWorker),
     Qsv(Box<super::qsv::QsvEncoder>),
     Mft(MftEncoder),
     Soft(SoftEncoder),
@@ -125,10 +125,6 @@ fn force_mft() -> bool {
     env_on("UULAN_FORCE_MFT")
 }
 
-/// NVENC for 4:2:0 too (only for comparing it with the MFT; 4:4:4 always uses NVENC).
-fn force_nvenc() -> bool {
-    env_on("UULAN_NVENC")
-}
 
 /// CPU conversion and the software encoder even with a GPU (to try what PCs without one get).
 pub fn software_forced() -> bool {
@@ -363,9 +359,10 @@ impl Encoder {
         if software || software_forced() {
             return Self::software(w, h, fps, kbps, next_id, out, stats);
         }
-        // The native NVENC session is only used where the MFT can't go: 4:4:4. Plain 4:2:0 stays
-        // on the MFT, whose latency is measured (UULAN_NVENC=1 to compare).
-        if vendor == 0x10DE && (want_444 || force_nvenc()) && !force_mft() {
+        // NVIDIA: the native NVENC session (4:2:0 and 4:4:4). At 4K 120 fps it beats the MFT:
+        // 5.2 vs 7.6 ms per picture, 8.5 vs 13.5 ms from capture to send (RTX 4060 Laptop).
+        // UULAN_FORCE_MFT=1 for the MFT.
+        if vendor == 0x10DE && !force_mft() && super::nvenc::usable() {
             match super::nvenc::NvencEncoder::new(
                 device,
                 w,
@@ -378,16 +375,12 @@ impl Encoder {
                 out.clone(),
                 stats.clone(),
             ) {
-                Ok(nv) if !nv.chroma_444 && !force_nvenc() => {
-                    super::log("nvenc: no 4:4:4 on this GPU, using the Media Foundation MFT (4:2:0)");
-                    drop(nv);
-                }
                 Ok(nv) => {
                     let hevc = nv.hevc;
                     let chroma_444 = nv.chroma_444;
                     let name = nv.name.clone();
                     return Ok(Encoder {
-                        backend: Backend::Nvenc(nv),
+                        backend: Backend::Nvenc(super::nvenc::NvencWorker::new(nv)?),
                         width: w,
                         height: h,
                         hevc,
@@ -614,7 +607,8 @@ impl Encoder {
     /// Waits until the encoder asks for a frame.
     pub fn wait_ready(&self, d: Duration) -> bool {
         match &self.backend {
-            Backend::Nvenc(_) | Backend::Qsv(_) | Backend::Soft(_) => true,
+            Backend::Nvenc(n) => n.wait_ready(d),
+            Backend::Qsv(_) | Backend::Soft(_) => true,
             Backend::Mft(m) => {
                 let c = m.inner.credit.lock().unwrap();
                 if *c > 0 {
@@ -626,9 +620,19 @@ impl Encoder {
         }
     }
 
-    /// Encoding through the Quick Sync runtime (the video loop falls back to the MFT if it fails).
-    pub fn is_qsv(&self) -> bool {
-        matches!(self.backend, Backend::Qsv(_))
+    /// Encoding through a vendor runtime (Quick Sync, NVENC): if it fails mid-stream, the video
+    /// loop calls `give_up` and opens the MFT instead.
+    pub fn falls_back(&self) -> bool {
+        matches!(self.backend, Backend::Qsv(_) | Backend::Nvenc(_))
+    }
+
+    /// This process stops using the runtime that failed.
+    pub fn give_up(&self) {
+        match self.backend {
+            Backend::Qsv(_) => super::qsv::mark_broken(),
+            Backend::Nvenc(_) => super::nvenc::mark_broken(),
+            _ => {}
+        }
     }
 
     pub fn request_keyframe(&self) {
