@@ -344,26 +344,40 @@ final class InputInjector {
 
     /// Caps Lock as the viewer set it, while the Mac doesn't keep it: with no keyboard attached
     /// (a Mac mini used only remotely) IOHIDSystem accepts the change and still reads back off.
+    /// One for the whole app, as the Mac's own lock is: it outlives the session that set it.
     /// Dropped as soon as the Mac's own state agrees again (a keyboard is plugged in, or it was
     /// only slow), so a local Caps Lock press is followed again from then on.
-    private var softCapsLock: Bool?
+    private static var softCapsLock: Bool?
+    private static let softCapsGuard = NSLock()
 
     private func capsLockLocked(inherited: CGEventFlags) -> Bool {
         let system = capsLockOn()
-        if let soft = softCapsLock {
-            if system == soft { softCapsLock = nil } else { return soft }
+        Self.softCapsGuard.lock(); defer { Self.softCapsGuard.unlock() }
+        if let soft = Self.softCapsLock {
+            if system == soft { Self.softCapsLock = nil } else { return soft }
         }
         return system ?? inherited.contains(.maskAlphaShift)
     }
 
     private func toggleCapsLock() {
+        let systemBefore = capsLockOn()
         let target = !capsLockLocked(inherited: [])
         if hid != 0 { IOHIDSetModifierLockState(hid, 1, target) }
         let system = capsLockOn()
-        softCapsLock = system == target ? nil : target
-        if softCapsLock != nil {
+        Self.softCapsGuard.lock()
+        Self.softCapsLock = system == target ? nil : target
+        Self.softCapsGuard.unlock()
+        // The Mac switched: it has told every app itself.
+        if system == target && system != systemBefore { return }
+        if system != target {
             log("Caps Lock: the Mac kept \(system.map { $0 ? "on" : "off" } ?? "unknown") (no keyboard attached?), typing with it \(target ? "on" : "off")")
         }
+        // Nobody told the apps: send the flags change the Mac sends when its lock flips (key code
+        // 255, not a key), so an input method that follows Caps Lock by it switches too.
+        guard let ev = CGEvent(keyboardEventSource: source, virtualKey: 0xFF, keyDown: true) else { return }
+        ev.type = .flagsChanged
+        ev.flags = CGEventFlags.maskNonCoalesced.union(heldFlagsLocked(inherited: []))
+        ev.post(tap: .cghidEventTap)
     }
 }
 
