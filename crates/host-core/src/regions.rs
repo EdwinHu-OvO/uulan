@@ -61,6 +61,9 @@ const BACKOFF_MIN_US: u64 = 4_000_000;
 const BACKOFF_MAX_US: u64 = 64_000_000;
 /// No switch sooner than this after another (unless the switch lost: back at once).
 const SETTLE_US: u64 = 2_000_000;
+/// What region updates saved against plain pictures counts for this long at most (at the plain
+/// rate): a burst (a window that opens) is paid from it.
+const CREDIT_US: u64 = 1_000_000;
 /// Atlas bytes per changed pixel (× 65536) before any atlas was measured.
 const ATLAS_COST_START: u64 = 13_000;
 /// A block sent above this QP is sent again at it once it stops changing ([`RegionCoder::refine`]).
@@ -784,7 +787,9 @@ fn pixels(plan: &Plan) -> u64 {
 ///   when the answer may have changed, so none while the content stays the same.
 /// - A try or a check ends as soon as its window has sent more than the other mode would have in
 ///   a whole window, and so does region updates' turn once they have sent more than plain
-///   pictures would: a few pictures, not half a second.
+///   pictures would: a few pictures, not half a second. What they saved before in their turn
+///   counts (up to [`CREDIT_US`] of it): a burst of a few pictures doesn't end it, only for plain
+///   pictures to cost more again right after.
 ///
 /// The first plain picture after region updates refers to an old picture of the full-size encoder
 /// and an IDR is sent in either mode: neither is measured.
@@ -806,6 +811,8 @@ struct Chooser {
     next: [u64; 2],
     backoff: [u64; 2],
     last_switch: Option<u64>,
+    /// What region updates saved in this turn (kbit/s × µs; less than 0: cost more).
+    credit: i64,
     /// Region updates' measured rate over the estimate made from plain pictures (‰, at least 1000:
     /// they send more pictures a second than plain video does).
     k: u64,
@@ -855,6 +862,7 @@ impl Chooser {
             next: [0; 2],
             backoff: [BACKOFF_MIN_US; 2],
             last_switch: None,
+            credit: 0,
             k: 1000,
             atlas_cost: ATLAS_COST_START,
             switches: 0,
@@ -907,8 +915,9 @@ impl Chooser {
         };
         let dt = now.saturating_sub(w.start);
         // More than the bar allows for a whole window (5% leeway): no need to wait for the rest.
+        let credit = if self.mode == Mode::Regions { self.credit.max(0) as u64 } else { 0 };
         let over = w.frames >= WINDOW_MIN_FRAMES / 2
-            && self.bar().is_some_and(|bar| w.bytes * 8_000 * 20 > bar.saturating_mul(WINDOW_US * 21));
+            && self.bar().is_some_and(|bar| w.bytes * 8_000 * 20 > bar.saturating_mul(WINDOW_US * 21) + credit * 20);
         if dt < WINDOW_US && !over {
             return;
         }
@@ -919,6 +928,10 @@ impl Chooser {
         let r = w.bytes * 8_000 / dt.max(1);
         let rate = if over { r } else { self.rate.map_or(r, |old| (old + r) / 2) };
         self.rate = Some(rate);
+        if let (Mode::Regions, Some(plain)) = (self.mode, self.bar()) {
+            let saved = (plain * dt) as i64 - (w.bytes * 8_000) as i64;
+            self.credit = (self.credit + saved).min((plain * CREDIT_US) as i64);
+        }
         let settled = self.last_switch.is_none_or(|t| now >= t + SETTLE_US);
         match self.mode {
             Mode::Regions => {
@@ -940,8 +953,9 @@ impl Chooser {
                 }
                 let waited = settled && now >= self.next[Mode::Plain as usize];
                 let go = match self.plain {
-                    // More than plain pictures: clearly, at once; a little, not right after a switch.
-                    Some((plain, _)) if rate * 20 > plain * 21 => rate * 2 > plain * 3 || waited,
+                    // More than plain pictures, what they saved before used up: clearly more, at
+                    // once; a little, not right after a switch.
+                    Some((plain, _)) if rate * 20 > plain * 21 => self.credit < 0 && (rate * 2 > plain * 3 || waited),
                     Some((_, then)) => waited && (rate * 2 < then || rate > then * 2),
                     None => waited,
                 };
@@ -992,6 +1006,7 @@ impl Chooser {
         self.left = left;
         self.trial = trial;
         self.rate = None;
+        self.credit = 0;
         self.win = Some(Window::at(now));
         self.skip = to == Mode::Plain;
         self.last_switch = Some(now);

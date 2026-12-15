@@ -615,6 +615,26 @@ fn about_the_same_cost_switches_little() {
 }
 
 #[test]
+fn a_burst_is_paid_from_what_was_saved() {
+    // A dragged window, then 20 pictures all new (72 KB each, nearly twice what plain pictures
+    // take), then the dragged window again.
+    let scene = Scene::new();
+    let mut sim = Sim::new();
+    sim.run(90, |t| scene.drag(t), 300, 40_000);
+    assert_eq!(sim.c.mode(), Mode::Regions);
+    let mut alone = sim.run(20, |t| scene.video(t), 300, 40_000);
+    let mut bytes = sim.bytes;
+    assert_eq!((sim.c.mode(), sim.plain), (Mode::Regions, 0));
+    alone += sim.run(90, |t| scene.drag(t), 300, 40_000);
+    bytes += sim.bytes;
+    assert_eq!((sim.c.mode(), sim.plain), (Mode::Regions, 0));
+    assert!(bytes < alone, "{bytes} vs {alone} plain alone");
+    // Video that stays: what was saved doesn't last.
+    sim.run(60, |t| scene.video(t), 300, 20_000);
+    assert_eq!(sim.c.mode(), Mode::Plain);
+}
+
+#[test]
 fn pictures_in_flight_take_one_idr() {
     let scene = Scene::new();
     let mut c = RegionCoder::new(W as u16, H as u16, true);
