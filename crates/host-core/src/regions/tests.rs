@@ -635,6 +635,24 @@ fn a_burst_is_paid_from_what_was_saved() {
 }
 
 #[test]
+fn a_try_spoilt_by_a_burst_is_repeated() {
+    // A dragged window; the first try of region updates meets pictures that are all new. It loses,
+    // but says little about the dragged window: region updates get another try within 15 s.
+    let scene = Scene::new();
+    let mut sim = Sim::new();
+    let mut n = 0;
+    while sim.c.mode() == Mode::Plain {
+        sim.run(1, |t| scene.drag(t), 200, 6_000);
+        n += 1;
+        assert!(n < 60, "no try");
+    }
+    sim.run(6, |t| scene.video(t), 200, 6_000);
+    assert_eq!(sim.c.mode(), Mode::Plain);
+    sim.run(450, |t| scene.drag(t), 200, 6_000);
+    assert_eq!(sim.c.mode(), Mode::Regions);
+}
+
+#[test]
 fn pictures_in_flight_take_one_idr() {
     let scene = Scene::new();
     let mut c = RegionCoder::new(W as u16, H as u16, true);

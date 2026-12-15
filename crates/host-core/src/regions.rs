@@ -779,7 +779,7 @@ fn pixels(plan: &Plan) -> u64 {
 ///   tried when the estimate is lower; the first window decides: cheaper, they stay; otherwise
 ///   back to plain pictures, and the next try waits twice as long (four times if the two cost
 ///   about the same: trying again gains little), unless the estimate is less than half the plain
-///   rate.
+///   rate. The correction fades while it keeps region updates from another try.
 /// - Region updates over [`COMPARE_MIN_KBPS`] switch to plain pictures when the plain rate measured
 ///   last is lower (5% leeway), or check it again when the content changed (their own rate halved
 ///   or doubled since it was measured). A check is judged by its first window like a try (and
@@ -937,6 +937,9 @@ impl Chooser {
             Mode::Regions => {
                 if let Some(plain) = self.left.take() {
                     if let Some(guess) = self.trial.take() {
+                        // Ended early: what it sent counts as the whole window's, the rest is
+                        // unknown.
+                        let rate = if over { w.bytes * 8_000 / dt.max(WINDOW_US) } else { rate };
                         self.k = (rate * 1000 / guess.max(1)).clamp(1000, 8000);
                     }
                     // What the content costs either way now.
@@ -978,6 +981,13 @@ impl Chooser {
                     return;
                 };
                 let raw = shadow * 8_000 / dt.max(1);
+                // The correction comes from a single window, perhaps a burst, and only another try
+                // can put it right: most of it is forgotten with each wait, or there would be none.
+                let regions = Mode::Regions as usize;
+                if self.k > 1000 && now >= self.next[regions] && raw * self.k / 1000 * 20 >= rate * 19 {
+                    self.k = 1000 + (self.k - 1000) / 4;
+                    self.next[regions] = now + BACKOFF_MIN_US;
+                }
                 let guess = raw * self.k / 1000;
                 self.plain = Some((rate, guess));
                 let clear = guess * 2 < rate;
