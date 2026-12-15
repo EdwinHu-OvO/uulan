@@ -559,6 +559,9 @@ final class RegionEncoder: FrameEncoder {
     /// One HEVC 4:2:0 session encoding a picture at a time.
     private final class Track {
         private let session: VTCompressionSession
+        // Low-latency VT can block inside EncodeFrame itself. Serial per session preserves
+        // reference order while the planner compares the next capture on its own thread.
+        private let submissions: DispatchQueue?
         private var fps: Int
         private var kbps: Int
         /// The encoder takes a QP per picture (low-latency rate control only).
@@ -569,6 +572,7 @@ final class RegionEncoder: FrameEncoder {
             let made = try VTSession.make(width: width, height: height, hevc: true, chroma444: false, fps: fps, kbps: kbps,
                                           lowLatency: atlas)
             session = made.session
+            submissions = atlas ? DispatchQueue(label: "uulan.atlas.\(width)x\(height)", qos: .userInteractive) : nil
             if atlas {
                 // Each atlas picture refers to the one before only. Low-latency rate control
                 // otherwise keeps 15 (a DPB of 16, two sub-layers): 20 decoder surfaces a size.
@@ -588,6 +592,15 @@ final class RegionEncoder: FrameEncoder {
 
         func submit(_ pb: CVPixelBuffer, pts: CMTime, key: Bool, fps: Int, kbps: Int, qp: Int,
                     done: @escaping (AccessUnit?) -> Void) {
+            if let submissions {
+                submissions.async { self.encode(pb, pts: pts, key: key, fps: fps, kbps: kbps, qp: qp, done: done) }
+            } else {
+                encode(pb, pts: pts, key: key, fps: fps, kbps: kbps, qp: qp, done: done)
+            }
+        }
+
+        private func encode(_ pb: CVPixelBuffer, pts: CMTime, key: Bool, fps: Int, kbps: Int, qp: Int,
+                            done: @escaping (AccessUnit?) -> Void) {
             VTSession.setRate(session, from: self.kbps, to: kbps)
             self.kbps = kbps
             if fps != self.fps {
@@ -613,6 +626,7 @@ final class RegionEncoder: FrameEncoder {
         }
 
         func close() {
+            submissions?.sync {}
             VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
             VTCompressionSessionInvalidate(session)
         }
