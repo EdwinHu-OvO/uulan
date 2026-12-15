@@ -36,6 +36,9 @@ struct LocalNet {
     ip: u32,
     mask: u32,
     kind: &'static str,
+    /// A VPN or other point-to-point link: still an address of this computer, but not a
+    /// network card to broadcast from.
+    tunnel: bool,
 }
 
 /// Labels a host address with the kind of local link that reaches it: the interface on the
@@ -112,24 +115,19 @@ fn local_nets() -> Vec<LocalNet> {
                 || ifa.ifa_netmask.is_null()
                 || (*ifa.ifa_addr).sa_family as i32 != libc::AF_INET
                 || flags & libc::IFF_UP == 0
-                || flags & (libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT) != 0
+                || flags & libc::IFF_LOOPBACK != 0
             {
                 continue;
             }
             let ip = u32::from_be((*(ifa.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr);
             let mask = u32::from_be((*(ifa.ifa_netmask as *const libc::sockaddr_in)).sin_addr.s_addr);
-            // Skip link-local, proxy TUN (198.18.0.0/15), and CGNAT/Tailscale (100.64.0.0/10).
-            if mask == 0
-                || mask == u32::MAX
-                || ip >> 16 == 0xA9FE
-                || ip >> 17 == 0xC612 >> 1
-                || (ip & 0xFFC0_0000) == 0x6440_0000
-            {
+            // Skip link-local and proxy TUN (198.18.0.0/15) addresses, like the Swift host.
+            if mask == 0 || mask == u32::MAX || ip >> 16 == 0xA9FE || ip >> 17 == 0xC612 >> 1 {
                 continue;
             }
             let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy();
             let kind = kinds.and_then(|k| k.iter().find(|(n, _)| *n == name)).map(|(_, k)| *k).unwrap_or(0);
-            out.push(LocalNet { ip, mask, kind: kind_name(kind) });
+            out.push(LocalNet { ip, mask, kind: kind_name(kind), tunnel: flags & libc::IFF_POINTOPOINT != 0 });
         }
         libc::freeifaddrs(ifap);
     }
@@ -211,8 +209,7 @@ fn local_nets() -> Vec<LocalNet> {
         }
         let mut a = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
         while !a.is_null() {
-            // IF_TYPE_TUNNEL = 131, IF_TYPE_PPP = 23: skip VPN/tunnel adapters.
-            if (*a).OperStatus == IfOperStatusUp && (*a).IfType != 131 && (*a).IfType != 23 {
+            if (*a).OperStatus == IfOperStatusUp {
                 let mut u = (*a).FirstUnicastAddress;
                 while !u.is_null() {
                     let sa = (*u).Address.lpSockaddr;
@@ -220,12 +217,7 @@ fn local_nets() -> Vec<LocalNet> {
                         let sin = &*(sa as *const SOCKADDR_IN);
                         let ip = u32::from_be(sin.sin_addr.S_un.S_addr);
                         let prefix = (*u).OnLinkPrefixLength as u32;
-                        if prefix > 0
-                            && prefix < 31
-                            && (ip >> 24) != 127
-                            && (ip >> 16) != 0xA9FE
-                            && (ip & 0xFFC0_0000) != 0x6440_0000
-                        {
+                        if prefix > 0 && prefix < 31 && (ip >> 24) != 127 && (ip >> 16) != 0xA9FE {
                             let mask = u32::MAX << (32 - prefix);
                             // IF_TYPE_IEEE80211 = 71, IF_TYPE_ETHERNET_CSMACD = 6
                             let kind = match (*a).IfType {
@@ -233,7 +225,9 @@ fn local_nets() -> Vec<LocalNet> {
                                 6 => "有线",
                                 _ => "",
                             };
-                            out.push(LocalNet { ip, mask, kind });
+                            // IF_TYPE_TUNNEL = 131, IF_TYPE_PPP = 23
+                            let tunnel = matches!((*a).IfType, 131 | 23);
+                            out.push(LocalNet { ip, mask, kind, tunnel });
                         }
                     }
                     u = (*u).Next;
@@ -317,7 +311,30 @@ fn is_broadcast_ipv4(ip: Ipv4Addr) -> bool {
 /// Large unicast sweeps (e.g. Android/iOS `/24` probes) are split across multiple sockets and paced
 /// so ARP-pending packets never exhaust a single socket's `SO_SNDBUF` or flood the Wi-Fi TX ring.
 pub fn discover_with_hosts(port: u16, saved_hosts: &[(&str, u16)], wait: Duration) -> Vec<Found> {
+    let mut found = search(port, saved_hosts, wait, resolve);
+    finish(&mut found);
+    found
+}
+
+/// The IPv4 addresses behind a saved host name.
+fn resolve(host: &str, port: u16) -> Vec<SocketAddrV4> {
     use std::net::ToSocketAddrs;
+    let Ok(addrs) = (host, port).to_socket_addrs() else { return Vec::new() };
+    addrs
+        .filter_map(|a| match a {
+            SocketAddr::V4(v4) => Some(v4),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every reply to one round of requests, this computer's own included.
+fn search(
+    port: u16,
+    saved_hosts: &[(&str, u16)],
+    wait: Duration,
+    resolve: impl Fn(&str, u16) -> Vec<SocketAddrV4>,
+) -> Vec<Found> {
     let mut found: Vec<Found> = Vec::new();
     let Ok(default_sock) = UdpSocket::bind("0.0.0.0:0") else { return found };
     let _ = default_sock.set_broadcast(true);
@@ -360,7 +377,7 @@ pub fn discover_with_hosts(port: u16, saved_hosts: &[(&str, u16)], wait: Duratio
     }
 
     let mut channels: Vec<(UdpSocket, Vec<SocketAddrV4>)> = vec![(default_sock, priority_dests)];
-    for n in local_nets() {
+    for n in local_nets().into_iter().filter(|n| !n.tunnel) {
         if let Ok(s) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::from(n.ip), 0)) {
             let _ = s.set_broadcast(true);
             let _ = s.set_nonblocking(true);
@@ -379,6 +396,8 @@ pub fn discover_with_hosts(port: u16, saved_hosts: &[(&str, u16)], wait: Duratio
     let sweep_start = channels.len();
     for chunk in sweep_dests.chunks(32) {
         if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
+            // The broadcast address of a subnet smaller than /24 (10.0.0.127) can end up here.
+            let _ = s.set_broadcast(true);
             let _ = s.set_nonblocking(true);
             channels.push((s, chunk.to_vec()));
         }
@@ -388,7 +407,14 @@ pub fn discover_with_hosts(port: u16, saved_hosts: &[(&str, u16)], wait: Duratio
     let drain = |channels: &[(UdpSocket, Vec<SocketAddrV4>)], found: &mut Vec<Found>, buf: &mut [u8; 2048]| -> bool {
         let mut got_any = false;
         for (sock, _) in channels {
-            while let Ok((n, SocketAddr::V4(from))) = sock.recv_from(buf) {
+            loop {
+                let (n, from) = match sock.recv_from(buf) {
+                    Ok((n, SocketAddr::V4(from))) => (n, from),
+                    // Windows: an earlier request reached a computer without uulan. Replies
+                    // from the others may be queued behind it.
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                    _ => break,
+                };
                 got_any = true;
                 if let Some(f) = parse_reply(&buf[..n], *from.ip()) {
                     // The same Mac answers once per network it shares with us (e.g. wired and Wi-Fi):
@@ -410,8 +436,6 @@ pub fn discover_with_hosts(port: u16, saved_hosts: &[(&str, u16)], wait: Duratio
         got_any
     };
 
-    let start = Instant::now();
-
     // 1. Send broadcasts, per-interface NIC probes, and saved hosts immediately.
     for (sock, dests) in &channels[..sweep_start] {
         for &t in dests {
@@ -419,18 +443,18 @@ pub fn discover_with_hosts(port: u16, saved_hosts: &[(&str, u16)], wait: Duratio
         }
     }
     for (host, p) in hostnames {
-        if let Ok(addrs) = (host, p).to_socket_addrs() {
-            for a in addrs {
-                if let SocketAddr::V4(v4) = a {
-                    if seen.insert(v4) {
-                        let (ref sock, ref mut dests) = channels[0];
-                        let _ = sock.send_to(&req, v4);
-                        dests.push(v4);
-                    }
-                }
+        for v4 in resolve(host, p) {
+            if seen.insert(v4) {
+                let (ref sock, ref mut dests) = channels[0];
+                let _ = sock.send_to(&req, v4);
+                dests.push(v4);
             }
         }
     }
+
+    // Counted from here: looking up the name of a computer that is off can take seconds, and
+    // the sweep and the replies still need their time.
+    let start = Instant::now();
 
     // 2. Pace large unicast sweeps (16 packets per 8ms) while draining replies so Wi-Fi ARP
     // queues are never overwhelmed.
@@ -478,7 +502,6 @@ pub fn discover_with_hosts(port: u16, saved_hosts: &[(&str, u16)], wait: Duratio
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    finish(&mut found);
     found
 }
 
@@ -504,4 +527,53 @@ pub fn finish(found: &mut Vec<Found>) {
     };
     let score = |f: &Found| rank(f.via) + rank(f.mac_via);
     found.sort_by(|a, b| a.name.cmp(&b.name).then(score(a).cmp(&score(b))).then(a.addr.cmp(&b.addr)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host on this computer answering discovery requests; returns its control port.
+    fn fake_host(name: &'static str) -> u16 {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = s.local_addr().unwrap().port() - 2;
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            while let Ok((_, from)) = s.recv_from(&mut buf) {
+                let mut w = Writer::with_capacity(64);
+                w.udp_header(D_REPLY, 0, 0).u16(VERSION).u16(port).str8(name);
+                write_displays(&mut w, &[]);
+                w.u8(0).u8(OS_MAC);
+                let _ = s.send_to(&w.0, from);
+            }
+        });
+        port
+    }
+
+    /// A control port nobody listens on, so broadcasts find nothing on the real network.
+    const NOBODY: u16 = 9;
+    const WAIT: Duration = Duration::from_millis(400);
+
+    #[test]
+    fn a_slow_host_name_leaves_time_for_the_others() {
+        // More saved hosts than fit in the first round, so the fake one is part of the sweep.
+        let host = fake_host("sweep");
+        let dead: Vec<String> = (1..=20).map(|i| format!("192.0.2.{i}")).collect();
+        let mut saved: Vec<(&str, u16)> = dead.iter().map(|a| (a.as_str(), NOBODY)).collect();
+        saved.push(("127.0.0.1", host));
+        saved.push(("asleep.example", NOBODY));
+        let slow = |_: &str, _: u16| {
+            std::thread::sleep(WAIT + Duration::from_millis(100));
+            Vec::new()
+        };
+        let found = search(NOBODY, &saved, WAIT, slow);
+        assert!(found.iter().any(|f| f.name == "sweep"), "{found:?}");
+    }
+
+    #[test]
+    fn a_saved_host_name_is_asked() {
+        let host = fake_host("by name");
+        let found = search(NOBODY, &[("mac.example", host)], WAIT, |_, p| vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, p)]);
+        assert!(found.iter().any(|f| f.name == "by name"), "{found:?}");
+    }
 }
