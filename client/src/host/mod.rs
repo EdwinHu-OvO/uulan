@@ -24,6 +24,7 @@ pub(crate) mod privacy;
 mod reason;
 pub mod service;
 pub mod vdisplay;
+mod worker;
 
 use crate::proto::*;
 use anyhow::Result;

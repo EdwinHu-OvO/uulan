@@ -9,7 +9,8 @@
 //!
 //! Frames stay on the GPU: the capture's NV12 texture is copied into one of the encoder's input
 //! surfaces (textures from our D3D11 allocator, which the runtime needs for D3D11), and each
-//! picture is encoded on the capture thread with one frame in flight, like the NVENC path.
+//! picture is encoded on a thread of its own with one frame in flight, like the NVENC path
+//! (worker.rs).
 //! Anything that fails here falls back to the MFT (`Encoder::new`, and mid-session in the video
 //! loop).
 
@@ -814,7 +815,7 @@ pub struct QsvEncoder {
 }
 
 // The raw pointers in State point into its own boxes; the session is only used under the mutex
-// (the capture thread).
+// (the worker's thread, once the capture thread has opened it).
 unsafe impl Send for QsvEncoder {}
 unsafe impl Sync for QsvEncoder {}
 
@@ -1048,7 +1049,8 @@ impl QsvEncoder {
         }
     }
 
-    pub fn submit(&self, tex: &ID3D11Texture2D, capture_us: u64) -> Result<()> {
+    /// Encodes one picture and waits for it (on the worker's thread: worker.rs).
+    fn encode_picture(&self, tex: &ID3D11Texture2D, capture_us: u64) -> Result<()> {
         let mut guard = self.state.lock().unwrap();
         let st = &mut *guard;
         let api = st.session.api;
@@ -1123,6 +1125,12 @@ impl QsvEncoder {
             }
         }
         Ok(())
+    }
+}
+
+impl super::worker::Blocking<ID3D11Texture2D> for QsvEncoder {
+    fn encode(&self, tex: &ID3D11Texture2D, capture_us: u64) -> Result<()> {
+        self.encode_picture(tex, capture_us)
     }
 }
 

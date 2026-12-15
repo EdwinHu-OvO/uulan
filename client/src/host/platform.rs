@@ -815,6 +815,7 @@ fn video_loop(
             if !enc.wait_ready(Duration::from_millis(2)) {
                 pending_blocked = true;
             } else {
+                let started = Instant::now();
                 // No GPU video processor or encoder: the CPU converts, the software MFT encodes.
                 let converted = if enc.software { None } else { Some(cap.convert(cur.0, cur.1, enc.chroma_444)) };
                 let tex = match converted {
@@ -883,8 +884,11 @@ fn video_loop(
                 ctl.captured.fetch_add(1, Relaxed);
                 pending = None;
                 pending_blocked = false;
+                // Counted from the start of this picture: from its end, an encoder that works on
+                // this thread (the software one) added its own time to every interval, and the
+                // stream ran well below both the target rate and what the encoder could do.
                 let slack = (interval / 8).min(Duration::from_millis(2));
-                next_due = Instant::now() + interval - slack;
+                next_due = started + interval - slack;
             }
         }
     }
