@@ -121,8 +121,29 @@ pub struct Job {
     /// Once the picture is with the encoder, [`analyze`] the capture against the one before and
     /// give the coder the result ([`RegionCoder::estimate`]): what region updates would send.
     pub estimate: bool,
+    /// Time of this capture's plan, independent of later submissions.
+    planned_us: u64,
     /// Blocks sent again sharp ([`RegionCoder::refine`]), not a capture.
     refine: bool,
+}
+
+impl Job {
+    fn new(kbps: u32, key: bool, planned_us: u64, header: Option<Vec<u8>>) -> Self {
+        Self {
+            atlas: None,
+            kbps,
+            key,
+            qp: 0,
+            close: Vec::new(),
+            stream_kbps: kbps,
+            plan: header.map(|header| PlanBytes { header }),
+            pixels: 0,
+            estimate: false,
+            planned_us,
+            refine: false,
+        }
+    }
+
 }
 
 /// What to send for a finished picture.
@@ -163,8 +184,6 @@ pub struct RegionCoder {
     stats: RouteStats,
     chooser: Chooser,
     canvas: Canvas,
-    /// The latest time planned at (µs).
-    clock: u64,
 }
 
 /// What the viewer's canvas has, per 8 px block: how sharp, and since when.
@@ -234,7 +253,6 @@ impl RegionCoder {
             stats: RouteStats::default(),
             chooser: Chooser::new(),
             canvas: Canvas::new(w, h),
-            clock: 0,
         }
     }
 
@@ -260,17 +278,16 @@ impl RegionCoder {
     /// are encoded first and compared while the encoder works: see [`Job::estimate`]). None:
     /// [`analyze`] them, a millisecond or two at 4K, without the lock, then [`decide`](Self::decide).
     pub fn begin(&mut self, has_prev: bool, force_key: bool, kbps: u32, now_us: u64, busy: bool) -> Option<Step> {
-        self.clock = now_us;
         if force_key {
             self.full_key = true;
         }
         self.steer(kbps, now_us);
         self.chooser.tick(now_us);
         if self.base.is_none() || !has_prev || self.full_key {
-            return Some(Step::Encode(self.full(kbps)));
+            return Some(Step::Encode(self.full(kbps, now_us)));
         }
         match self.chooser.mode {
-            Mode::Plain => Some(Step::Encode(Job { estimate: true, ..self.full(kbps) })),
+            Mode::Plain => Some(Step::Encode(Job { estimate: true, ..self.full(kbps, now_us) })),
             Mode::Regions if busy => Some(Step::Wait),
             Mode::Regions => None,
         }
@@ -293,14 +310,14 @@ impl RegionCoder {
     /// among them makes this a full IDR.
     pub fn decide(&mut self, plan: Option<Plan>, cur: Nv12, kbps: u32, now_us: u64) -> Step {
         let (Some(base), false, Some(plan)) = (self.base, self.full_key, plan) else {
-            return Step::Encode(self.full(kbps));
+            return Step::Encode(self.full(kbps, now_us));
         };
         if plan.route == Route::Still {
             self.stats.add(Route::Still as u8, 0);
             return Step::Still;
         }
         match plan.route {
-            Route::Full => return Step::Encode(self.full(kbps)),
+            Route::Full => return Step::Encode(self.full(kbps, now_us)),
             Route::Moves => {
                 let bytes = plan.header(base, self.w, self.h);
                 self.stats.add(Route::Moves as u8, bytes.len());
@@ -328,18 +345,8 @@ impl RegionCoder {
         }
         let header = plan.header(base, self.w, self.h);
         let atlas = if plan.route == Route::Atlas { plan.dimensions(self.w, self.h) } else { None };
-        let mut job = Job {
-            atlas: None,
-            kbps,
-            key: self.full_key,
-            qp: 0,
-            close: Vec::new(),
-            stream_kbps: kbps,
-            plan: Some(PlanBytes { header }),
-            pixels: 0,
-            estimate: false,
-            refine,
-        };
+        let mut job = Job::new(kbps, self.full_key, now_us, Some(header));
+        job.refine = refine;
         match atlas {
             Some(size) if !self.retry.iter().any(|&(s, _)| s == size) => {
                 job.atlas = Some(size);
@@ -374,7 +381,6 @@ impl RegionCoder {
     /// result and the steps after it are as [`plan`](Self::plan)'s; the platform asks again after
     /// [`refine_due`](Self::refine_due).
     pub fn refine(&mut self, cur: Nv12, kbps: u32, now_us: u64, busy: bool) -> Step {
-        self.clock = now_us;
         let (Some(base), false) = (self.base, self.full_key) else { return Step::Still };
         if !self.tiered || self.canvas.blurred == 0 || now_us < self.canvas.next.max(self.canvas.due) {
             return Step::Still;
@@ -427,21 +433,10 @@ impl RegionCoder {
         }
     }
 
-    fn full(&mut self, kbps: u32) -> Job {
+    fn full(&mut self, kbps: u32, now_us: u64) -> Job {
         // The viewer's canvas is replaced: the next region packet is against this picture. An IDR
         // that was due is this one (due again if it fails: the pictures after it are P pictures).
-        Job {
-            atlas: None,
-            kbps,
-            key: std::mem::take(&mut self.full_key),
-            qp: 0,
-            close: Vec::new(),
-            stream_kbps: kbps,
-            plan: None,
-            pixels: 0,
-            estimate: false,
-            refine: false,
-        }
+        Job::new(kbps, std::mem::take(&mut self.full_key), now_us, None)
     }
 
     /// What region updates would send for `plan` (sent as a plain picture instead): bytes, and
@@ -549,7 +544,7 @@ impl RegionCoder {
                 }
                 if job.refine {
                     self.canvas.learn(au.len() as u64, job.pixels);
-                    self.canvas.spent(au.len() as u64, job.stream_kbps, self.clock);
+                    self.canvas.spent(au.len() as u64, job.stream_kbps, job.planned_us);
                 } else {
                     self.chooser.learn(au.len() as u64, job.pixels);
                 }
@@ -574,7 +569,7 @@ impl RegionCoder {
                 if job.estimate && !key {
                     self.canvas.clear();
                 } else {
-                    self.canvas.blur(self.clock);
+                    self.canvas.blur(job.planned_us);
                 }
                 Some(Packet { data: au.to_vec(), key, region: false })
             }
@@ -590,8 +585,8 @@ impl RegionCoder {
                 }
                 // A refinement that went masked is no sharper than what the viewer has.
                 match (job.atlas, job.refine) {
-                    (Some(_), _) => self.canvas.mark(&header, self.w, self.h, job.qp, self.clock),
-                    (None, false) => self.canvas.mark(&header, self.w, self.h, RATE_CONTROLLED, self.clock),
+                    (Some(_), _) => self.canvas.mark(&header, self.w, self.h, job.qp, job.planned_us),
+                    (None, false) => self.canvas.mark(&header, self.w, self.h, RATE_CONTROLLED, job.planned_us),
                     (None, true) => {}
                 }
                 Some(Packet { data: header, key: false, region: true })
