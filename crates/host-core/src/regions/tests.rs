@@ -255,6 +255,30 @@ fn a_callback_during_comparison_uses_the_newly_committed_base() {
 }
 
 #[test]
+fn lost_atlas_discards_dependent_picture_and_restarts_full() {
+    let a = Image::new();
+    let mut b = Image::new();
+    b.noise(64, 64, 400, 300, 17);
+    let mut d = Image::new();
+    d.noise(64, 64, 1024, 700, 19);
+    let mut c = started(&a);
+    let first = next_region(&mut c, &a, &b, 10_000, None);
+    let second = next_region(&mut c, &b, &d, 20_000, Some(&first));
+    assert_ne!(first.atlas, second.atlas);
+    assert!(c.finish(first, &[0, 0, 1, 5], false).is_none());
+    assert!(c.finish(second, &[0, 0, 1, 5], true).is_none());
+    assert_eq!(c.base, Some(1));
+    c.reset();
+    assert!(c.tracks.is_empty());
+    let recovery = encode(c.plan(Some(b.view()), d.view(), false, 80_000, 30_000, false));
+    assert!(recovery.key && !recovery.region());
+    c.finish(recovery, &[0, 0, 1, 5], true).unwrap();
+    c.commit(2);
+    let resumed = next_region(&mut c, &d, &b, 40_000, None);
+    assert!(resumed.atlas.is_some() && resumed.key);
+}
+
+#[test]
 fn an_open_atlas_one_size_up_takes_a_smaller_picture() {
     let a = Image::new();
     let change = |w, h, seed| {

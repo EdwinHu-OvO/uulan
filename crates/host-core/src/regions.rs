@@ -556,8 +556,17 @@ impl RegionCoder {
         }
     }
 
-    /// Complete a job in order. Ready packets take an empty access unit. None on a missing IDR.
+    /// Complete a job in order. Ready packets take an empty access unit. None on a
+    /// missing IDR or a stale provisional base: abort dependent jobs and reset the stream.
     pub fn finish(&mut self, job: Job, au: &[u8], key: bool) -> Option<Packet> {
+        // A dependent result must never be published before its base or after a reset.
+        if let Some(p) = &job.plan {
+            let base = u32::from_le_bytes(p.header[4..8].try_into().unwrap());
+            if self.base != Some(base) {
+                self.failed(&job);
+                return None;
+            }
+        }
         if job.ready() {
             let data = job.plan.unwrap().header;
             self.mark_packet(&data, job.planned_us);
@@ -637,6 +646,8 @@ impl RegionCoder {
     pub fn reset(&mut self) {
         self.base = None;
         self.full_key = true;
+        self.tracks.clear();
+        self.canvas.clear();
     }
 }
 
