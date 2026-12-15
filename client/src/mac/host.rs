@@ -78,12 +78,11 @@ struct Ctx {
 }
 
 /// The region coder of a session and the pictures it is encoding (planned on Swift's region
-/// encoder thread, finished there or in the full-size encoder's output callback).
+/// encoder thread, finished in submission order from VT callbacks or the planner).
 struct Regions {
     tiered: bool,
     coder: Option<RegionCoder>,
-    /// The pictures being encoded, oldest first: atlas and masked ones one at a time, the
-    /// full-size encoder's plain ones up to two (the next is planned while one is in flight).
+    /// At most two. The tail may be a ready move/inline packet waiting on its base.
     jobs: VecDeque<Job>,
     logged_us: u64,
 }
@@ -646,14 +645,9 @@ fn region_log(r: &mut Regions, now: u64) {
     }
 }
 
-/// What the capture `cur` (`w`×`h`) becomes, against `prev`: the capture sent last (null when
-/// none); `busy`: full-size pictures are still being encoded. Returns 0: nothing to send; 1: a
-/// packet was sent as frame `frame_id`; 2: encode, with `out` (9 values): the atlas width and
-/// height (0: the whole capture, full-size encoder), kbps, whether it must be an IDR, up to two
-/// atlas sizes to close first (width, height; 0 none), then the atlas picture's QP (0: the
-/// encoder's rate control at kbps); 3: finish the pictures in flight, then ask again; 4: the step
-/// takes the pictures themselves, which may still have no planes (NULL) until then: lock them,
-/// then ask again. (Locking a capture waits for the GPU to finish it, as the encoder does itself.)
+/// See uulan.h. Swift plans on one thread and serializes output across atlas sizes.
+/// An uncommitted region job supplies the next comparison input. A plain picture might
+/// reset all atlas decoders, so a subsequent region update must wait for it.
 #[no_mangle]
 pub unsafe extern "C" fn uulan_hs_region_plan(
     id: u64,
@@ -665,7 +659,6 @@ pub unsafe extern "C" fn uulan_hs_region_plan(
     kbps: u32,
     capture_us: u64,
     frame_id: u32,
-    busy: bool,
     out: *mut u32,
 ) -> u8 {
     let Some(c) = ctx(id) else { return 0 };
@@ -679,19 +672,22 @@ pub unsafe extern "C" fn uulan_hs_region_plan(
     }
     let now = uulan_core::net::now_us();
     region_log(r, now);
+    if r.jobs.len() >= 2 {
+        return 3;
+    }
+    let busy = r.jobs.back().is_some_and(|j| !j.region());
     let step = match r.coder.as_mut().unwrap().begin(has_prev, force_key, kbps, now, busy) {
         Some(step) => step,
         None => {
             let Some((prev, cur)) = pictures else { return 4 };
-            // Compared without the lock: the full-size encoder's output, landing meanwhile, takes
-            // it to go out.
+            // Avoid holding the session mutex during the parallel pixel comparison.
             let tiered = r.tiered;
             drop(g);
             let plan = host_regions::analyze(tiered, prev, cur);
             g = c.regions.lock().unwrap();
             let Some(r) = g.as_mut() else { return 0 };
             let Some(coder) = r.coder.as_mut().filter(|c| c.size() == (w, h)) else { return 0 };
-            coder.decide(plan, cur, kbps, now)
+            coder.decide_after(plan, cur, kbps, now, r.jobs.back())
         }
     };
     region_step(&c, g, step, capture_us, frame_id, out)
@@ -731,8 +727,9 @@ unsafe fn region_step(
             }
             o[8] = job.qp as u32;
             o[9] = job.estimate as u32;
+            let step = if job.ready() { 5 } else { 2 };
             r.jobs.push_back(job);
-            2
+            step
         }
     }
 }
@@ -740,13 +737,14 @@ unsafe fn region_step(
 /// Blocks the viewer got blurred, sent again sharp from `cur` (the capture sent last), as
 /// `RegionCoder::refine`: returns and does as `uulan_hs_region_plan`.
 #[no_mangle]
-pub unsafe extern "C" fn uulan_hs_region_refine(id: u64, cur: *const UulanNv12, w: u16, h: u16, kbps: u32, frame_id: u32, busy: bool, out: *mut u32) -> u8 {
+pub unsafe extern "C" fn uulan_hs_region_refine(id: u64, cur: *const UulanNv12, w: u16, h: u16, kbps: u32, frame_id: u32, out: *mut u32) -> u8 {
     let Some(c) = ctx(id) else { return 0 };
     let Some(cur) = UulanNv12::view(cur, w, h) else { return 0 };
     let mut g = c.regions.lock().unwrap();
-    let Some(coder) = g.as_mut().and_then(|r| r.coder.as_mut()).filter(|c| c.size() == (w, h)) else { return 0 };
+    let Some(r) = g.as_mut() else { return 0 };
+    let Some(coder) = r.coder.as_mut().filter(|c| c.size() == (w, h)) else { return 0 };
     let now = uulan_core::net::now_us();
-    let step = coder.refine(cur, kbps, now, busy);
+    let step = coder.refine(cur, kbps, now, !r.jobs.is_empty());
     region_step(&c, g, step, now, frame_id, out)
 }
 
@@ -800,15 +798,14 @@ pub unsafe extern "C" fn uulan_hs_region_unavailable(id: u64, out: *mut u32) -> 
     true
 }
 
-/// The oldest picture being encoded failed: its encoder starts over with an IDR.
+/// Abort the whole chain. Swift drains/discards the corresponding VT tickets and reopens the encoders.
 #[no_mangle]
 pub extern "C" fn uulan_hs_region_failed(id: u64) {
     let Some(c) = ctx(id) else { return };
     let mut g = c.regions.lock().unwrap();
     if let Some(Regions { coder: Some(coder), jobs, .. }) = g.as_mut() {
-        if let Some(job) = jobs.pop_front() {
-            coder.failed(&job);
-        }
+        jobs.clear();
+        coder.reset();
     }
 }
 
@@ -828,9 +825,14 @@ pub unsafe extern "C" fn uulan_hs_region_finish(
     let mut g = c.regions.lock().unwrap();
     let Some(Regions { coder: Some(coder), jobs, .. }) = g.as_mut() else { return false };
     let Some(job) = jobs.pop_front() else { return false };
-    let Some(p) = coder.finish(job, bytes_arg(au, len), key) else { return false };
+    let Some(p) = coder.finish(job, bytes_arg(au, len), key) else {
+        // No inline/move packet may escape if the planner is still comparing the next source.
+        coder.reset();
+        return false;
+    };
     coder.commit(frame_id);
-    drop(g);
+    // Keep the coder locked through the enqueue. A simultaneous comparison may turn into
+    // an immediate move/inline packet once it sees an empty job queue.
     let out = c.video.lock().unwrap().clone();
     if let Some(out) = out {
         if p.region {
