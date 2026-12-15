@@ -101,6 +101,7 @@ impl Host for WinHost {
             video: Mutex::new(None),
             virtual_display: Mutex::new(virtual_display),
             awake: Mutex::new(awake),
+            pointer: Mutex::new(Some(super::mouse::Pointer::hold())),
         }))
     }
 }
@@ -138,6 +139,8 @@ struct WinSession {
     virtual_display: Mutex<Option<super::vdisplay::Hold>>,
     /// Keeps the monitors and the PC on, let go when it stops.
     awake: Mutex<Option<super::power::Awake>>,
+    /// Keeps a PC without a mouse showing its pointer, let go when it stops.
+    pointer: Mutex<Option<super::mouse::Pointer>>,
 }
 
 impl HostSession for WinSession {
@@ -243,6 +246,7 @@ impl HostSession for WinSession {
         }
         drop(self.virtual_display.lock().unwrap().take());
         drop(self.awake.lock().unwrap().take());
+        drop(self.pointer.lock().unwrap().take());
     }
 }
 

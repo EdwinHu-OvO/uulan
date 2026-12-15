@@ -14,6 +14,7 @@ mod displays;
 mod encoder;
 mod hdr;
 mod input;
+mod mouse;
 pub(crate) use input::self_elevated;
 mod nvenc;
 mod platform;
