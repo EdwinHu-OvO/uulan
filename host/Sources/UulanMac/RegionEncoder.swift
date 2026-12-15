@@ -47,15 +47,17 @@ final class RegionEncoder: FrameEncoder {
         let submitUs: UInt64
         let atlas: Bool
         let readyPacket: Bool
+        let refine: Bool
         // Callback writes once, under outputLock. nil AU means failure, nil result means pending.
         var result: (au: AccessUnit?, doneUs: UInt64)?
 
-        init(_ pb: CVPixelBuffer, captureUs: UInt64, submitUs: UInt64, atlas: Bool, readyPacket: Bool) {
+        init(_ pb: CVPixelBuffer, captureUs: UInt64, submitUs: UInt64, atlas: Bool, readyPacket: Bool, refine: Bool) {
             source = pb
             self.captureUs = captureUs
             self.submitUs = submitUs
             self.atlas = atlas
             self.readyPacket = readyPacket
+            self.refine = refine
         }
     }
 
@@ -74,6 +76,10 @@ final class RegionEncoder: FrameEncoder {
     private var statDropped = 0
     private var statSuperseded = 0
     private var statKeyframes = 0
+    private var statRefined = 0
+    private var statOverlap = 0
+    private var statPlanningOverlap = 0
+    private var statAtlas = 0
     private var encQueueSampler = StageSampler(capacity: 512)
     private var encodeSampler = StageSampler(capacity: 512)
     private var pipelineSampler = StageSampler(capacity: 512)
@@ -143,9 +149,15 @@ final class RegionEncoder: FrameEncoder {
 
     func takeIntervalStats() -> VideoEncoder.IntervalStats {
         lock.lock()
+        let captures = statEncoded - statRefined
+        let (refined, atlas, overlap, second) = (statRefined, statAtlas, statPlanningOverlap, statOverlap)
         defer {
+            statRefined = 0; statOverlap = 0; statPlanningOverlap = 0; statAtlas = 0
             statEncoded = 0; statDropped = 0; statSuperseded = 0; statKeyframes = 0
             lock.unlock()
+            if atlas > 0 || refined > 0 {
+                log("regions pipeline: captures=\(captures) refinements=\(refined) atlas=\(atlas) overlapPlan=\(overlap) secondAtlas=\(second)")
+            }
         }
         return VideoEncoder.IntervalStats(
             encoded: statEncoded, dropped: statDropped, superseded: statSuperseded, keyframes: statKeyframes,
@@ -203,6 +215,7 @@ final class RegionEncoder: FrameEncoder {
                 if now >= due {
                     job = pending
                     pending = nil
+                    if flight.first?.atlas == true { statPlanningOverlap += 1 }
                 } else {
                     timeoutUs = Int(min(due - now, 50_000))
                 }
@@ -319,7 +332,7 @@ final class RegionEncoder: FrameEncoder {
         switch step {
         case 1:
             outputLock.lock()
-            sent(pb, key: false, captureUs: captureUs, encodeUs: nil)
+            sent(pb, key: false, captureUs: captureUs, refine: refine, encodeUs: nil)
             outputLock.unlock()
             recordQueue(startUs, enqueuedUs)
             return
@@ -346,7 +359,7 @@ final class RegionEncoder: FrameEncoder {
         recordQueue(startUs, enqueuedUs)
         if step == 5 {
             let now = Clock.nowUs()
-            let packet = Ticket(pb, captureUs: captureUs, submitUs: now, atlas: false, readyPacket: true)
+            let packet = Ticket(pb, captureUs: captureUs, submitUs: now, atlas: false, readyPacket: true, refine: refine)
             outputLock.lock()
             flight.append(packet)
             outputLock.unlock()
@@ -388,13 +401,19 @@ final class RegionEncoder: FrameEncoder {
             }
             track = full
         }
-        let ticket = Ticket(pb, captureUs: captureUs, submitUs: Clock.nowUs(), atlas: atlasSize != 0, readyPacket: false)
+        let ticket = Ticket(pb, captureUs: captureUs, submitUs: Clock.nowUs(), atlas: atlasSize != 0, readyPacket: false, refine: refine)
         outputLock.lock()
         if broken {
             // Keep the most recent capture for recovery, never submit it against a lost base.
             flight.append(ticket)
             outputLock.unlock()
             return
+        }
+        if ticket.atlas {
+            lock.lock()
+            statAtlas += 1
+            if flight.first?.atlas == true { statOverlap += 1 }
+            lock.unlock()
         }
         flight.append(ticket)
         outputLock.unlock()
@@ -456,7 +475,7 @@ final class RegionEncoder: FrameEncoder {
                 }
                 lastDoneUs = doneUs
             }
-            sent(first.source, key: fullSize && au.key, captureUs: first.captureUs,
+            sent(first.source, key: fullSize && au.key, captureUs: first.captureUs, refine: first.refine,
                  encodeUs: first.readyPacket ? nil : doneUs - first.submitUs)
         }
     }
@@ -490,12 +509,13 @@ final class RegionEncoder: FrameEncoder {
         broken = false
     }
 
-    private func sent(_ pb: CVPixelBuffer, key: Bool, captureUs: UInt64, encodeUs: UInt64?) {
+    private func sent(_ pb: CVPixelBuffer, key: Bool, captureUs: UInt64, refine: Bool, encodeUs: UInt64?) {
         previous = pb
         let now = Clock.nowUs()
         lock.lock()
         nextFrameId &+= 1
         statEncoded += 1
+        if refine { statRefined += 1 }
         if key { statKeyframes += 1 }
         if let encodeUs { encodeSampler.record(encodeUs) }
         pipelineSampler.record(now > captureUs ? now - captureUs : 0)
