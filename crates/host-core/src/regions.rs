@@ -12,12 +12,11 @@
 //! canvas) and masked ones (it pastes only the changed blocks). Each atlas size has its own
 //! stream; at most [`MAX_ATLAS`] are open, least recently used closed first, as the viewer does.
 //!
-//! The full-size encoder's pictures may be finished later, the next capture planned meanwhile
-//! (`busy`), as plain video keeps the encoder busy: a plain picture needs nothing from the one
-//! before. Region updates do (the viewer's canvas at the picture sent last): with pictures in
-//! flight the coder answers [`Step::Wait`], to finish them and plan again. A coder shared with the
-//! encoder's output goes through [`RegionCoder::begin`], [`analyze`] and [`RegionCoder::decide`]
-//! instead of `plan`, comparing the captures without holding it.
+//! The platform may keep two jobs in flight. After a region job, compare against its capture
+//! and use [`RegionCoder::decide_after`] with that job. Only the second header uses a provisional
+//! base. Publish in submission order, including ready moves/inline packets, and discard the tail on
+//! failure. A plain picture may reset all atlas references, so wait for it before planning a
+//! dependent update. Refinement always reads the committed canvas.
 //!
 //! Region updates must never cost more than plain video would. Some content defeats them (scrolling
 //! text the block search can't follow, video, gradients: every changed block is sent as new, where
@@ -96,6 +95,7 @@ pub enum Step {
     Still,
     /// A complete packet (moves only, or a few blocks inline): no encoder.
     Packet(Vec<u8>),
+    /// Submit this job (or enqueue it directly when [`Job::ready`]).
     Encode(Job),
     /// Finish the full-size encoder's pictures in flight first, then plan this capture again.
     Wait,
@@ -144,6 +144,15 @@ impl Job {
         }
     }
 
+    /// Only region pictures preserve the viewer's atlas references on an unexpected IDR.
+    pub fn region(&self) -> bool {
+        self.plan.is_some()
+    }
+
+    /// A move/inline packet queued behind a picture. No hardware submission is needed.
+    pub fn ready(&self) -> bool {
+        self.plan.as_ref().is_some_and(|p| p.header[16] == Route::Moves as u8 || p.header[16] == Route::Inline as u8)
+    }
 }
 
 /// What to send for a finished picture.
@@ -305,35 +314,52 @@ impl RegionCoder {
         self.chooser.estimated(bytes, whole);
     }
 
-    /// The step for `cur`, with [`analyze`]'s result. Pictures in flight may have landed since
-    /// [`begin`](Self::begin) (plain pictures only: region updates wait for them): a failure
-    /// among them makes this a full IDR.
+    /// The step for a capture compared with the last committed picture.
     pub fn decide(&mut self, plan: Option<Plan>, cur: Nv12, kbps: u32, now_us: u64) -> Step {
+        self.decide_after(plan, cur, kbps, now_us, None)
+    }
+
+    /// At most one older region picture may be pending. Its source is the comparison input.
+    /// Predict its id only for the header, never advance the committed canvas here.
+    pub fn decide_after(&mut self, plan: Option<Plan>, cur: Nv12, kbps: u32, now_us: u64, prior: Option<&Job>) -> Step {
         let (Some(base), false, Some(plan)) = (self.base, self.full_key, plan) else {
             return Step::Encode(self.full(kbps, now_us));
         };
-        if plan.route == Route::Still {
-            self.stats.add(Route::Still as u8, 0);
-            return Step::Still;
+        if prior.is_some_and(|p| !p.region()) {
+            return Step::Wait;
         }
-        match plan.route {
-            Route::Full => return Step::Encode(self.full(kbps, now_us)),
-            Route::Moves => {
-                let bytes = plan.header(base, self.w, self.h);
-                self.stats.add(Route::Moves as u8, bytes.len());
-                self.count(bytes.len(), false);
-                self.canvas.mark(&bytes, self.w, self.h, 0, now_us);
-                return Step::Packet(bytes);
+        let base = base.wrapping_add(prior.is_some() as u32);
+        let packet = match plan.route {
+            Route::Still => {
+                self.stats.add(Route::Still as u8, 0);
+                return Step::Still;
             }
-            _ => {}
-        }
-        if let Some(bytes) = regions::inline(&plan, cur, base) {
-            self.stats.add(bytes[16], bytes.len());
-            self.count(bytes.len(), false);
-            self.canvas.mark(&bytes, self.w, self.h, 0, now_us);
+            Route::Full => return Step::Encode(self.full(kbps, now_us)),
+            Route::Moves => Some(plan.header(base, self.w, self.h)),
+            _ => regions::inline(&plan, cur, base),
+        };
+        if let Some(bytes) = packet {
+            if prior.is_some() {
+                // Ready before its base: queue it in the same FIFO, without calling the encoder.
+                return Step::Encode(Job::new(kbps, false, now_us, Some(bytes)));
+            }
+            self.mark_packet(&bytes, now_us);
             return Step::Packet(bytes);
         }
-        self.job(plan, base, kbps, now_us, false)
+        let mut step = self.job(plan, base, kbps, now_us, false);
+        if let (Some(p), Step::Encode(j)) = (prior, &mut step) {
+            // The preceding IDR starts this stream. A failed IDR also discards this P picture.
+            if p.key && p.atlas.is_some() && p.atlas == j.atlas {
+                j.key = false;
+            }
+        }
+        step
+    }
+
+    fn mark_packet(&mut self, data: &[u8], now_us: u64) {
+        self.stats.add(data[16], data.len());
+        self.count(data.len(), false);
+        self.canvas.mark(data, self.w, self.h, 0, now_us);
     }
 
     /// An atlas picture for `plan` (or, if that size can't be opened now, a masked one; none for
@@ -530,9 +556,13 @@ impl RegionCoder {
         }
     }
 
-    /// The packet for `job` from its encoder's access unit. None if an IDR was due and this
-    /// isn't one.
+    /// Complete a job in order. Ready packets take an empty access unit. None on a missing IDR.
     pub fn finish(&mut self, job: Job, au: &[u8], key: bool) -> Option<Packet> {
+        if job.ready() {
+            let data = job.plan.unwrap().header;
+            self.mark_packet(&data, job.planned_us);
+            return Some(Packet { data, key: false, region: true });
+        }
         if job.key && !key {
             self.failed(&job);
             return None;

@@ -184,6 +184,76 @@ fn needs(a: &Image, b: &Image) -> (u16, u16) {
     encode(started(a).plan(Some(a.view()), b.view(), false, 80_000, 0, false)).atlas.unwrap()
 }
 
+fn next_region(c: &mut RegionCoder, prev: &Image, cur: &Image, now: u64, prior: Option<&Job>) -> Job {
+    assert_eq!(c.begin(true, false, 80_000, now, prior.is_some_and(|j| !j.region())), None);
+    let plan = analyze(true, prev.view(), cur.view());
+    encode(c.decide_after(plan, cur.view(), 80_000, now, prior))
+}
+
+#[test]
+fn two_atlases_one_idr_and_only_committed_bases() {
+    let a = Image::new();
+    let mut b = Image::new();
+    b.noise(64, 64, 400, 300, 17);
+    let mut d = Image::new();
+    d.noise(64, 64, 400, 300, 18);
+    let mut c = started(&a);
+    let first = next_region(&mut c, &a, &b, 10_000, None);
+    let second = next_region(&mut c, &b, &d, 20_000, Some(&first));
+    assert!(first.atlas.is_some() && first.key);
+    assert_eq!((second.atlas, second.key), (first.atlas, false));
+    assert_eq!(c.base, Some(1));
+    assert_eq!(c.refine(b.view(), 80_000, 500_000, true), Step::Wait);
+    for (i, job) in [first, second].into_iter().enumerate() {
+        let id = i as u32 + 2;
+        let p = c.finish(job, &[0, 0, 1, 5], i == 0).unwrap();
+        let update = regions::Update::decode(&p.data, (W as u32, H as u32), id).unwrap();
+        assert_eq!(update.intra, i == 0);
+        assert_eq!(c.canvas.changed[8 * c.canvas.cols + 8], (i as u32 + 1) * 10);
+        c.commit(id);
+    }
+}
+
+#[test]
+fn ready_packet_waits_for_its_base_even_across_id_wrap() {
+    let a = Image::new();
+    let mut b = Image::new();
+    b.noise(64, 64, 400, 300, 17);
+    let mut d = Image { y: b.y.clone(), uv: b.uv.clone() };
+    d.noise(64, 64, 8, 8, 19);
+    let mut c = started(&a);
+    c.commit(u32::MAX);
+    let first = next_region(&mut c, &a, &b, 10_000, None);
+    let second = next_region(&mut c, &b, &d, 20_000, Some(&first));
+    assert!(second.ready());
+    assert_eq!(c.take_stats().packets[Route::Inline as usize], 0);
+    let p = c.finish(first, &[0, 0, 1, 5], true).unwrap();
+    assert!(regions::Update::decode(&p.data, (W as u32, H as u32), 0).is_some());
+    c.commit(0);
+    let p = c.finish(second, &[], false).unwrap();
+    assert!(regions::Update::decode(&p.data, (W as u32, H as u32), 1).is_some());
+    assert_eq!(c.take_stats().packets[Route::Inline as usize], 1);
+    assert_eq!(c.canvas.qp[8 * c.canvas.cols + 8], 0);
+}
+
+#[test]
+fn a_callback_during_comparison_uses_the_newly_committed_base() {
+    let a = Image::new();
+    let mut b = Image::new();
+    b.noise(64, 64, 400, 300, 17);
+    let mut d = Image { y: b.y.clone(), uv: b.uv.clone() };
+    d.noise(640, 320, 8, 8, 18);
+    let mut c = started(&a);
+    let first = next_region(&mut c, &a, &b, 10_000, None);
+    assert_eq!(c.begin(true, false, 80_000, 20_000, false), None);
+    let plan = analyze(true, b.view(), d.view());
+    c.finish(first, &[0, 0, 1, 5], true).unwrap();
+    c.commit(2);
+    let Step::Packet(bytes) = c.decide_after(plan, d.view(), 80_000, 20_000, None) else { panic!("expected inline") };
+    let update = regions::Update::decode(&bytes, (W as u32, H as u32), 3).unwrap();
+    assert_eq!(update.plan.route, Route::Inline);
+}
+
 #[test]
 fn an_open_atlas_one_size_up_takes_a_smaller_picture() {
     let a = Image::new();
