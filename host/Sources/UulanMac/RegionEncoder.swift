@@ -540,7 +540,7 @@ final class RegionEncoder: FrameEncoder {
             VTSession.setRate(session, from: self.kbps, to: kbps)
             self.kbps = kbps
             if fps != self.fps {
-                _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
+                VTSession.setFps(session, fps)
                 self.fps = fps
             }
             final class Box { var au: (bytes: [UInt8], key: Bool)? }
@@ -573,7 +573,7 @@ final class RegionEncoder: FrameEncoder {
             VTSession.setRate(session, from: self.kbps, to: kbps)
             self.kbps = kbps
             if fps != self.fps {
-                _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
+                VTSession.setFps(session, fps)
                 self.fps = fps
             }
             let props: CFDictionary? = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary : nil
