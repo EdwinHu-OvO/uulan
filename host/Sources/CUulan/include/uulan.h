@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 typedef struct UulanNet UulanNet;
+typedef struct UulanWork UulanWork;
 
 enum {
     UULAN_EV_CURSOR_SHAPE = 1,  // a=id b=hot_x c=hot_y d=w e=h, data = straight-alpha BGRA
@@ -180,6 +181,13 @@ typedef struct {
 uint8_t uulan_hs_region_plan(uint64_t id, const UulanNv12 *prev, const UulanNv12 *cur, uint16_t w, uint16_t h,
                              bool force_key, uint32_t kbps, uint32_t fps, uint32_t offered,
                              uint64_t capture_us, uint32_t frame_id, uint32_t *out);
+/// The calling thread works in short bursts that the stream waits for: told of each and of when it
+/// has to be done, the system doesn't clock the cores and memory down in between. NULL (all take it)
+/// if that can't be. A handle stays on the thread it was made on.
+UulanWork *uulan_work_join(void);
+void uulan_work_begin(UulanWork *work, uint64_t us);
+void uulan_work_end(UulanWork *work);
+void uulan_work_leave(UulanWork *work);
 /// The atlas sizes to open encoders of ahead, smallest first: out[16] = w, h each; returns how many.
 uint32_t uulan_hs_region_atlases(uint64_t id, uint16_t w, uint16_t h, uint32_t *out);
 /// The atlas encoders are being opened (false, as at first), or open: until then changes go as

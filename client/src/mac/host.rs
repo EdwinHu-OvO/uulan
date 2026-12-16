@@ -13,6 +13,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use uulan_core::files::{self, ClipFiles, Dir};
 use uulan_core::proto::{self, DisplayInfo};
+use uulan_core::work::Work;
 use uulan_host_core::regions::{self as host_regions, Job, RegionCoder, Step};
 use uulan_host_core::{
     self as hc, Clipboard, Copied, Cursor, DisplayRequest, FrameOut, Host, HostSession, Input, LinkSource, Privacy, Refusal,
@@ -770,6 +771,34 @@ pub extern "C" fn uulan_hs_region_ready(id: u64, ready: bool) {
         if let Some(coder) = &mut r.coder {
             coder.atlases_ready(ready);
         }
+    }
+}
+
+/// The calling thread's work comes in bursts the stream waits for (uulan_core::work): NULL if the
+/// system can't be told. To be used and freed on that thread.
+#[no_mangle]
+pub extern "C" fn uulan_work_join() -> *mut Box<Work> {
+    Work::join().map_or(std::ptr::null_mut(), |w| Box::into_raw(Box::new(w)))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_work_begin(work: *mut Box<Work>, us: u64) {
+    if let Some(w) = work.as_mut() {
+        w.begin(us);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_work_end(work: *mut Box<Work>) {
+    if let Some(w) = work.as_mut() {
+        w.end();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_work_leave(work: *mut Box<Work>) {
+    if !work.is_null() {
+        drop(Box::from_raw(work));
     }
 }
 

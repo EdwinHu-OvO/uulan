@@ -467,14 +467,18 @@ impl<'a> Nv12<'a> {
 const PARTS: usize = 6;
 
 /// `f` for the ranges `0..n` splits into, the results in order. On a Mac (the only host that
-/// analyzes pictures) on the system's thread pool: a capture waits for this before it is encoded.
+/// analyzes pictures) on the threads of the burst it is part of ([`crate::work`]), or else the
+/// system's thread pool: a capture waits for this before it is encoded.
 fn split<T: Send>(n: usize, f: impl Fn(Range<usize>) -> T + Sync) -> Vec<T> {
     let parts = PARTS.min(n).max(1);
     let part = |i: usize| f(i * n / parts..(i + 1) * n / parts);
     #[cfg(target_vendor = "apple")]
     if parts > 1 {
         let out: Vec<Mutex<Option<T>>> = (0..parts).map(|_| Mutex::new(None)).collect();
-        apply(parts, &|i: usize| *out[i].lock().unwrap() = Some(part(i)));
+        let one = |i: usize| *out[i].lock().unwrap() = Some(part(i));
+        if !crate::work::share(parts, &one) {
+            apply(parts, &one);
+        }
         return out
             .into_iter()
             .map(|v| v.into_inner().unwrap().unwrap())

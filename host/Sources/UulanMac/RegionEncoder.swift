@@ -233,6 +233,8 @@ final class RegionEncoder: FrameEncoder {
 
     private func run() {
         defer { stoppedSem.signal() }
+        let work = uulan_work_join()
+        defer { uulan_work_leave(work) }
         var timeoutUs = 0
         while true {
             if timeoutUs > 0 {
@@ -319,6 +321,8 @@ final class RegionEncoder: FrameEncoder {
             outputLock.unlock()
             if let (pb, pts, cap, enq) = job {
                 let effectiveEnq = jobReadyUs > enq ? jobReadyUs : enq
+                uulan_work_begin(work, Self.burstUs)
+                defer { uulan_work_end(work) }
                 encode(pb, pts: pts, captureUs: cap, enqueuedUs: effectiveEnq, force: force, fps: fps, kbps: kbps, offered: offered)
             }
             // No speculative refinement: it reads the committed quality map. A completion
@@ -374,6 +378,9 @@ final class RegionEncoder: FrameEncoder {
         atlasUse.removeAll()
         closer.sync {}
     }
+
+    /// How long comparing a capture and packing what changed may take.
+    private static let burstUs: UInt64 = 2_500
 
     /// Captures further apart than this don't flow: none is expected.
     private static let flowUs: UInt64 = 50_000
