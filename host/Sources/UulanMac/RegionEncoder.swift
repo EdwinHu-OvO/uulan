@@ -45,7 +45,9 @@ final class RegionEncoder: FrameEncoder {
         let source: CVPixelBuffer
         let captureUs: UInt64
         let submitUs: UInt64
-        let atlas: Bool
+        let atlasPixels: Int
+        let prepareUs: UInt64
+        var atlas: Bool { atlasPixels > 0 }
         let dual: Bool
         let readyPacket: Bool
         let refine: Bool
@@ -53,12 +55,14 @@ final class RegionEncoder: FrameEncoder {
         var result: (au: AccessUnit?, doneUs: UInt64)?
         var secondResult: (au: AccessUnit?, doneUs: UInt64)?
 
-        init(_ pb: CVPixelBuffer, captureUs: UInt64, submitUs: UInt64, atlas: Bool, readyPacket: Bool, refine: Bool, dual: Bool = false) {
+        init(_ pb: CVPixelBuffer, captureUs: UInt64, submitUs: UInt64, readyPacket: Bool, refine: Bool,
+             atlasPixels: Int = 0, prepareUs: UInt64 = 0, dual: Bool = false) {
+            self.prepareUs = prepareUs
             self.dual = dual
             source = pb
             self.captureUs = captureUs
             self.submitUs = submitUs
-            self.atlas = atlas
+            self.atlasPixels = atlasPixels
             self.readyPacket = readyPacket
             self.refine = refine
         }
@@ -73,6 +77,7 @@ final class RegionEncoder: FrameEncoder {
     private var waitForBase = false
     private var lastDoneUs: UInt64 = 0
     private var svcEstUs: UInt64 = 0
+    private var pacer = AtlasPacer()
 
     // Stats (lock).
     private var statEncoded = 0
@@ -84,6 +89,9 @@ final class RegionEncoder: FrameEncoder {
     private var statPlanningOverlap = 0
     private var statAtlas = 0
     private var statDual = 0
+    private var statAtlasPixels = 0
+    private var statSerialWait = 0
+    private var statJitWait = 0
     private var encQueueSampler = StageSampler(capacity: 512)
     private var encodeSampler = StageSampler(capacity: 512)
     private var pipelineSampler = StageSampler(capacity: 512)
@@ -154,13 +162,15 @@ final class RegionEncoder: FrameEncoder {
     func takeIntervalStats() -> VideoEncoder.IntervalStats {
         lock.lock()
         let captures = statEncoded - statRefined, dual = statDual
+        let (pixels, serial, jit) = (statAtlasPixels, statSerialWait, statJitWait)
         let (refined, atlas, overlap, second) = (statRefined, statAtlas, statPlanningOverlap, statOverlap)
         defer {
             statRefined = 0; statOverlap = 0; statPlanningOverlap = 0; statAtlas = 0; statDual = 0
+            statAtlasPixels = 0; statSerialWait = 0; statJitWait = 0
             statEncoded = 0; statDropped = 0; statSuperseded = 0; statKeyframes = 0
             lock.unlock()
             if atlas > 0 || refined > 0 {
-                log("regions pipeline: captures=\(captures) refinements=\(refined) atlas=\(atlas) overlapPlan=\(overlap) secondAtlas=\(second) dual=\(dual)")
+                log("regions pipeline: captures=\(captures) refinements=\(refined) atlas=\(atlas) overlapPlan=\(overlap) secondAtlas=\(second) dual=\(dual) atlasPixels=\(pixels) serialWait=\(serial) jitWait=\(jit)")
             }
         }
         return VideoEncoder.IntervalStats(
@@ -198,7 +208,8 @@ final class RegionEncoder: FrameEncoder {
             let live = running
             lock.unlock()
             guard live else { break }
-            let backlogged = (sendBacklogUs?() ?? 0) > VideoEncoder.backlogLimitUs
+            let backlogUs = sendBacklogUs?() ?? 0
+            let backlogged = backlogUs > VideoEncoder.backlogLimitUs
             outputLock.lock()
             if broken {
                 outputLock.unlock()
@@ -211,17 +222,27 @@ final class RegionEncoder: FrameEncoder {
                 timeoutUs = 2_000
             } else if pending != nil && flight.count < 2 && !waitForBase {
                 let lead = VideoEncoder.jitLeadUs
-                var due: UInt64 = 0
-                if let first = flight.first, !first.atlas && !first.readyPacket && lead > 0 && svcEstUs > lead {
-                    due = max(first.submitUs, lastDoneUs) &+ svcEstUs &- lead
+                var admission = AtlasPacer.Admission.now
+                if let first = flight.first, !first.readyPacket {
+                    let now = Clock.nowUs()
+                    if first.atlas && !first.refine && !forceKey {
+                        admission = pacer.admission(pixels: first.atlasPixels, submitUs: first.submitUs,
+                                                    nowUs: now, fps: fps, backlogUs: backlogUs)
+                    } else if !first.atlas && lead > 0 && svcEstUs > lead {
+                        let due = max(first.submitUs, lastDoneUs) + svcEstUs - lead
+                        if now < due { admission = .afterUs(Int(due - now)) }
+                    }
                 }
-                let now = Clock.nowUs()
-                if now >= due {
+                switch admission {
+                case .now:
                     job = pending
                     pending = nil
                     if flight.first?.atlas == true { statPlanningOverlap += 1 }
-                } else {
-                    timeoutUs = Int(min(due - now, 50_000))
+                case .afterUs(let delay):
+                    timeoutUs = min(delay, 50_000)
+                    if flight.first?.atlas == true { statJitWait += 1 }
+                case .onCompletion:
+                    statSerialWait += 1
                 }
             }
             let force = job != nil && forceKey
@@ -363,7 +384,7 @@ final class RegionEncoder: FrameEncoder {
         recordQueue(startUs, enqueuedUs)
         if step == 5 {
             let now = Clock.nowUs()
-            let packet = Ticket(pb, captureUs: captureUs, submitUs: now, atlas: false, readyPacket: true, refine: refine)
+            let packet = Ticket(pb, captureUs: captureUs, submitUs: now, readyPacket: true, refine: refine)
             outputLock.lock()
             flight.append(packet)
             outputLock.unlock()
@@ -418,7 +439,10 @@ final class RegionEncoder: FrameEncoder {
             }
             track = full
         }
-        let ticket = Ticket(pb, captureUs: captureUs, submitUs: Clock.nowUs(), atlas: atlasSize != 0, readyPacket: false, refine: refine, dual: extra != nil)
+        let submitUs = Clock.nowUs()
+        let pixels = atlasSize == 0 ? 0 : Int(plan[0] * plan[1] + plan[10] * plan[11])
+        let ticket = Ticket(pb, captureUs: captureUs, submitUs: submitUs, readyPacket: false, refine: refine,
+                            atlasPixels: pixels, prepareUs: submitUs - startUs, dual: extra != nil)
         outputLock.lock()
         if broken {
             // Keep the most recent capture for recovery, never submit it against a lost base.
@@ -429,6 +453,7 @@ final class RegionEncoder: FrameEncoder {
         if ticket.atlas {
             lock.lock()
             statAtlas += 1
+            statAtlasPixels += pixels
             if ticket.dual { statDual += 1 }
             if flight.first?.atlas == true { statOverlap += 1 }
             lock.unlock()
@@ -507,6 +532,12 @@ final class RegionEncoder: FrameEncoder {
                     svcEstUs = svcEstUs == 0 ? doneUs - begin : (svcEstUs * 4 + doneUs - begin) / 5
                 }
                 lastDoneUs = doneUs
+            } else if first.atlas && !first.refine {
+                lock.lock()
+                let target = fps
+                lock.unlock()
+                pacer.observe(pixels: first.atlasPixels, prepareUs: first.prepareUs, submitUs: first.submitUs,
+                              doneUs: doneUs, key: au.key || extra.key, fps: target)
             }
             sent(first.source, key: fullSize && au.key, captureUs: first.captureUs, refine: first.refine,
                  encodeUs: first.readyPacket ? nil : doneUs - first.submitUs)
@@ -538,6 +569,7 @@ final class RegionEncoder: FrameEncoder {
         previous = nil
         refineAtUs = 0
         svcEstUs = 0
+        pacer = AtlasPacer()
         uulan_hs_region_failed(id)
         broken = false
     }
