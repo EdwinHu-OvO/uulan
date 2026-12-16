@@ -980,17 +980,19 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
             }
             video = c.s.video;
             if !batch.is_empty() {
-                c.s.stats.record_decode_queue_len(batch.len() as u32);
                 let target_fps = c.s.stats.target_fps.load(Relaxed).max(1) as u64;
                 let frame_interval_us = 1_000_000 / target_fps;
                 let backlog_limit_us = (2 * frame_interval_us).max(35_000);
                 let now = now_us();
+                let oldest_age = now.saturating_sub(batch[0].assembled_us);
+                let q_len = if c.canvas.is_some() && oldest_age <= frame_interval_us { 1 } else { batch.len() as u32 };
+                c.s.stats.record_decode_queue_len(q_len);
 
                 if c.skip_until_key {
                     if let Some(k) = batch.iter().rposition(|f| f.key) {
                         let behind = batch.len() - 1 - k;
                         let key_age = now.saturating_sub(batch[k].assembled_us);
-                        if behind > 3 && (key_age > backlog_limit_us || batch.len() - k > 6) {
+                        if c.canvas.is_none() && behind > 3 && (key_age > backlog_limit_us || batch.len() - k > 6) {
                             c.s.stats.record_drop_decode(batch.len() as u64);
                             batch.clear();
                             c.s.input.request_keyframe_throttled();
@@ -1007,29 +1009,46 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                         // Already waiting for keyframe: do not re-flush, only retry throttled request.
                         c.s.input.request_keyframe_throttled();
                     }
-                } else {
-                    let oldest_age = now.saturating_sub(batch[0].assembled_us);
-                    if oldest_age > backlog_limit_us || batch.len() > 6 {
-                        if let Some(k) = batch.iter().rposition(|f| f.key) {
-                            let behind = batch.len() - 1 - k;
-                            if k == 0 && behind > 3 && (oldest_age > backlog_limit_us || batch.len() > 6) {
-                                c.s.stats.record_drop_decode(batch.len() as u64);
-                                batch.clear();
-                                c.flush_decoder();
-                                c.skip_until_key = true;
-                                c.s.input.request_keyframe_throttled();
-                            } else if k > 0 {
+                } else if c.canvas.is_some() {
+                    // Region updates are incremental deltas composed onto one canvas and presented
+                    // once at the end of the batch. Reassembly repairs can release > 6 tiny updates
+                    // at once; dropping them would invalidate the 4K canvas and falsely report a
+                    // decoder stall.
+                    if let Some(k) = batch.iter().rposition(|f| f.key) {
+                        if k > 0 {
+                            if oldest_age > backlog_limit_us {
                                 c.s.stats.record_drop_decode(k as u64);
-                                batch.drain(..k);
-                                c.flush_decoder();
                             }
-                        } else {
+                            batch.drain(..k);
+                            c.flush_decoder();
+                        }
+                    } else if oldest_age > 200_000 && batch.len() > 32 {
+                        c.s.stats.record_drop_decode(batch.len() as u64);
+                        batch.clear();
+                        c.flush_decoder();
+                        c.skip_until_key = true;
+                        c.s.input.request_keyframe_throttled();
+                    }
+                } else if oldest_age > backlog_limit_us || batch.len() > 6 {
+                    if let Some(k) = batch.iter().rposition(|f| f.key) {
+                        let behind = batch.len() - 1 - k;
+                        if k == 0 && behind > 3 && (oldest_age > backlog_limit_us || batch.len() > 6) {
                             c.s.stats.record_drop_decode(batch.len() as u64);
                             batch.clear();
                             c.flush_decoder();
                             c.skip_until_key = true;
                             c.s.input.request_keyframe_throttled();
+                        } else if k > 0 {
+                            c.s.stats.record_drop_decode(k as u64);
+                            batch.drain(..k);
+                            c.flush_decoder();
                         }
+                    } else {
+                        c.s.stats.record_drop_decode(batch.len() as u64);
+                        batch.clear();
+                        c.flush_decoder();
+                        c.skip_until_key = true;
+                        c.s.input.request_keyframe_throttled();
                     }
                 }
             }
@@ -1092,7 +1111,9 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                     };
                     match result {
                         Ok(d) => {
-                            c.s.stats.record_decode(now_us().saturating_sub(decode_start));
+                            if !r.take_cold_start() && !c.decoder.stream_changed {
+                                c.s.stats.record_decode(now_us().saturating_sub(decode_start));
+                            }
                             if !first_decode_logged {
                                 first_decode_logged = true;
                                 log_crumb(&format!("first_decode frame_id={}", f.id));

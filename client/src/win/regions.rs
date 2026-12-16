@@ -38,7 +38,7 @@ impl Canvas {
                 device: device.clone(),
                 ctx: device.GetImmediateContext()?,
                 surface: None,
-                shifter: None,
+                shifter: Shifter::new(device).ok(),
                 id: None,
             })
         }
@@ -418,8 +418,12 @@ unsafe fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
     Ok(bytes(&code.context("no shader code")?))
 }
 
-// Both peers retain the three most recently submitted atlas dimensions.
-// Independent HEVC reference pictures must never cross a tier switch.
+// Both peers retain reference chains for the three most recently submitted atlas dimensions.
+// Evicted D3D11VA decoder instances stay warm across the seven fixed tiers so returning to an
+// earlier tier with an IDR avoids tearing down and reallocating driver decoder pools mid-drag.
+const MAX_ACTIVE_ATLAS: usize = 3;
+const MAX_CACHED_ATLAS: usize = 8;
+
 struct AtlasTrack {
     size: (u32, u32),
     decoder: Decoder,
@@ -433,6 +437,7 @@ pub struct Regions {
     fps: u32,
     upload: Option<ID3D11Texture2D>,
     size: (u32, u32),
+    cold_start: bool,
 }
 
 impl Regions {
@@ -445,8 +450,13 @@ impl Regions {
                 fps,
                 upload: None,
                 size,
+                cold_start: false,
             })
         }
+    }
+
+    pub fn take_cold_start(&mut self) -> bool {
+        std::mem::take(&mut self.cold_start)
     }
 
     pub fn invalidate(&mut self) {
@@ -456,17 +466,33 @@ impl Regions {
         }
     }
 
+    fn trim_reference_lru(&mut self) {
+        let len = self.tracks.len();
+        if len > MAX_ACTIVE_ATLAS {
+            for track in &mut self.tracks[..len - MAX_ACTIVE_ATLAS] {
+                if track.ready {
+                    track.decoder.flush();
+                    track.ready = false;
+                }
+            }
+        }
+    }
+
     fn atlas(&mut self, size: (u32, u32), intra: bool) -> Result<&mut AtlasTrack> {
         if let Some(i) = self.tracks.iter().position(|t| t.size == size) {
             if !intra && !self.tracks[i].ready {
                 bail!("missing atlas keyframe");
             }
+            if !self.tracks[i].ready {
+                self.tracks[i].decoder.flush();
+            }
             self.tracks[i..].rotate_left(1);
+            self.trim_reference_lru();
         } else {
             if !intra {
                 bail!("missing first keyframe for atlas size");
             }
-            if self.tracks.len() >= 3 {
+            if self.tracks.len() >= MAX_CACHED_ATLAS {
                 self.tracks.remove(0);
             }
             let decoder = Decoder::open(
@@ -482,6 +508,8 @@ impl Regions {
                 decoder,
                 ready: false,
             });
+            self.trim_reference_lru();
+            self.cold_start = true;
         }
         Ok(self.tracks.last_mut().unwrap())
     }
@@ -498,7 +526,9 @@ impl Regions {
             .decoder
             .decode(data, id)?
             .context("missing HEVC atlas picture")?;
+        let pool_created = std::mem::take(&mut track.decoder.stream_changed);
         track.ready = true;
+        self.cold_start |= pool_created;
         Ok(picture)
     }
 
