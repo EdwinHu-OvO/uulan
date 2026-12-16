@@ -520,6 +520,12 @@ impl RegionCoder {
             Route::Atlas | Route::Masked => match regions::inline(plan, cur, base) {
                 Some(bytes) => (bytes.len() as u64, false),
                 None if plan.route == Route::Atlas => (header + pixels(plan) * self.chooser.atlas_cost / 65536, false),
+                None if self.dual => {
+                    // Even when no single tier fits, the two tracks may avoid a full picture.
+                    let Some([a, b]) = regions::paired_atlases(plan, self.w, self.h) else { return (header, true) };
+                    let paired = 26 + 12 * (a.moves.len() + a.copies.len() + b.copies.len()) as u64;
+                    (paired + pixels(plan) * self.chooser.atlas_cost / 65536, false)
+                }
                 None => (header, true),
             },
             _ => (0, true),

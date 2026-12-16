@@ -581,3 +581,27 @@ fn paired_atlases_round_trip_edges_and_validate_both_sources() {
         assert!(Update::decode(&wire[..end], size, 42).is_none());
     }
 }
+
+#[test]
+fn paired_atlases_keep_moves_and_skip_small_or_tightly_packed_regions() {
+    let rect = |x, y, w, h| Move { src_x: 0, src_y: 0, dst: Rect { x, y, w, h } };
+    let mut plan = Plan {
+        route: Route::Atlas,
+        tier: Some(3),
+        moves: vec![rect(0, 2048, 512, 64)],
+        copies: vec![rect(0, 0, 512, 480)],
+    };
+    assert!(paired_atlases(&plan, 3840, 2160).is_none());
+    plan.tier = Some(5);
+    plan.copies = vec![rect(0, 0, 1536, 992)];
+    assert!(paired_atlases(&plan, 3840, 2160).is_none());
+    plan.route = Route::Masked;
+    plan.tier = Some(0);
+    plan.copies = vec![rect(0, 0, 3072, 1792)];
+    let [a, b] = paired_atlases(&plan, 3840, 2160).unwrap();
+    assert_eq!(a.moves, plan.moves);
+    assert!(b.moves.is_empty());
+    let header = a.paired_header(&b, 1, 3840, 2160);
+    assert!(Update::atlas_part(&header, 3840, 2160, 1, false).is_some());
+    assert!(Update::atlas_part(&header, 3840, 2160, 1, true).is_some());
+}

@@ -1127,57 +1127,45 @@ pub fn paired_atlases(plan: &Plan, w: u16, h: u16) -> Option<[Plan; 2]> {
         copies: vec![],
     };
     let mut pair = [atlas(i), atlas(j)];
-    let mut part = 0;
-    let (mut aw, mut ah) = TIERS[i];
-    let (mut x, mut y) = (0, 0);
-    // Scan strips, not individual pixels. Use the widest common grid for contiguous copies.
-    let grid = [32u16, 16, 8].into_iter().find(|&b| {
-        plan.copies
-            .iter()
-            .all(|m| m.dst.w.next_multiple_of(8) % b == 0 && m.dst.h.next_multiple_of(8) % b == 0)
-    })?;
-    for m in &plan.copies {
-        let r = m.dst;
-        for row in (0..r.h).step_by(grid as usize) {
-            let mut col = 0;
-            while col < r.w {
-                if y == ah {
-                    if part == 1 {
-                        return None;
-                    }
-                    part = 1;
-                    (aw, ah) = TIERS[j];
-                    y = 0;
-                }
-                let width = (r.w - col).min(aw - x);
-                let dst = Rect {
-                    x: r.x + col,
-                    y: r.y + row,
-                    w: width,
-                    h: grid.min(r.h - row),
-                };
-                merge(
-                    &mut pair[part].copies,
-                    Move {
-                        src_x: x,
-                        src_y: y,
-                        dst,
-                    },
-                );
-                col += width;
-                x += width.next_multiple_of(8);
-                if x == aw {
-                    x = 0;
-                    y += grid;
-                }
-            }
+    // Undo the single atlas's wrapping. Keeping adjacent rows together makes HEVC prediction
+    // useful and avoids hundreds of D3D copies for one window. No pixels are read here.
+    let mut runs = Vec::new();
+    let mut dirty: Vec<_> = plan.copies.iter().map(|m| m.dst).collect();
+    dirty.sort_unstable_by_key(|r| (r.y, r.x));
+    for dst in dirty {
+        merge(&mut runs, Move { src_x: dst.x, src_y: dst.y, dst });
+    }
+    vertical(&mut runs);
+    if runs.len() > 768 {
+        return None;
+    }
+    let mut pending: Vec<_> = runs.into_iter().map(|m| m.dst).collect();
+    pending.sort_by_key(|r| r.w as u32 * r.h as u32);
+    let slot = |(w, h)| Rect { x: 0, y: 0, w, h };
+    let mut free = vec![(1, slot(TIERS[j])), (0, slot(TIERS[i]))];
+    // Take a top-left rectangle out of a source or a free slot. Keep the full width below it.
+    // Only canvas right/bottom edges may have a partial 8 px block.
+    fn remainder(r: Rect, cut: Rect, mut push: impl FnMut(Rect)) {
+        if r.w > cut.w {
+            push(Rect { x: r.x + cut.w, w: r.w - cut.w, h: cut.h.min(r.h), ..r });
+        }
+        if r.h > cut.h {
+            push(Rect { y: r.y + cut.h, h: r.h - cut.h, ..r });
         }
     }
-    for p in &mut pair {
-        vertical(&mut p.copies);
+    while let Some(r) = pending.pop() {
+        let (part, space) = free.pop()?;
+        let dst = Rect { w: r.w.min(space.w), h: r.h.min(space.h), ..r };
+        pair[part].copies.push(Move { src_x: space.x, src_y: space.y, dst });
+        if pair[0].copies.len() + pair[1].copies.len() + pending.len() > 768 {
+            return None;
+        }
+        remainder(r, dst, |rest| pending.push(rest));
+        let used = Rect { w: dst.w.next_multiple_of(8), h: dst.h.next_multiple_of(8), ..dst };
+        remainder(space, used, |rest| free.push((part, rest)));
     }
     let count = pair[0].copies.len() + pair[1].copies.len();
-    if pair[1].copies.is_empty() || count > 768 || count + plan.moves.len() > MAX_RUNS {
+    if pair[1].copies.is_empty() || count + plan.moves.len() > MAX_RUNS {
         return None;
     }
     pair[0].moves.clone_from(&plan.moves);

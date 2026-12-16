@@ -241,6 +241,7 @@ fn two_tracks_commit_as_one_and_share_the_provisional_base() {
         let p = c.finish_parts(job, &au, key, Some((&extra, key))).unwrap();
         let update = regions::Update::decode(&p.data, (W as u32, H as u32), id).unwrap();
         let tail = update.second.unwrap();
+        assert!(update.plan.copies.len() <= 10);
         assert_eq!((update.intra, tail.intra), (key, key));
         assert_eq!((update.data, tail.data), (au.as_slice(), extra.as_slice()));
         assert_eq!(c.canvas.changed[8 * c.canvas.cols + 8], (i as u32 + 1) * 10);
