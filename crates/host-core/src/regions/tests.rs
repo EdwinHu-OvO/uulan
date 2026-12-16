@@ -35,7 +35,7 @@ impl Image {
 fn regions_coder() -> RegionCoder {
     let mut c = RegionCoder::new(W as u16, H as u16, true);
     c.chooser.mode = Mode::Regions;
-    c.chooser.plain = Some(Plain { rate: 1 << 32, then: 0, cost: ATLAS_COST_START });
+    c.chooser.plain = Some(Plain { rate: 1 << 32, then: 0, cost: ATLAS_COST_START, every: 1000 });
     c.chooser.next[Mode::Plain as usize] = u64::MAX;
     c
 }
@@ -709,8 +709,12 @@ fn plain_pictures_when_they_cost_less() {
     // it from the one before (20 KB).
     let scene = Scene::new();
     let mut sim = Sim::new();
-    // The estimate from the plain pictures is higher: region updates aren't even tried, exactly
-    // what plain video alone sends.
+    // What an atlas picture costs here is several times the first guess: region updates are tried
+    // once, shortly...
+    let alone = sim.run(900, |t| scene.video(t), 300, 20_000);
+    assert_eq!(sim.c.mode(), Mode::Plain);
+    assert!(sim.regions <= 70 && sim.bytes * 10 <= alone * 11, "{}: {} vs {alone}", sim.regions, sim.bytes);
+    // ...and never again: exactly what plain video alone sends.
     let alone = sim.run(900, |t| scene.video(t), 300, 20_000);
     assert_eq!(sim.c.mode(), Mode::Plain);
     assert_eq!((sim.regions, sim.bytes), (0, alone));
@@ -1145,6 +1149,35 @@ fn a_frame_rate_gap_tries_region_updates_at_a_qp_that_costs_about_the_same() {
 }
 
 #[test]
+fn nearly_twice_the_pictures_may_cost_more() {
+    // 80 plain pictures a second of 25 KB, 144 region updates of 23 KB (taken for 14 KB): more a
+    // second, but less each. They stay, with no check on plain pictures every few seconds.
+    let mut c = Chooser { target_fps: 144, kbps: 80_000, ..Chooser::new() };
+    let mut now = 0;
+    while now < 30_000_000 {
+        c.qp = ATLAS_QP_MIN;
+        c.tick(now, true);
+        let (bytes, step) = match c.mode {
+            Mode::Plain => {
+                c.note_offered(2);
+                c.estimated(14_000, false, true);
+                (25_000, 12_500)
+            }
+            Mode::Regions => {
+                c.note_offered(1);
+                if let Some(w) = &mut c.win {
+                    (w.shadow, w.sharp) = (w.shadow + 23_000, w.sharp + 23_000);
+                }
+                (23_000, 6_944)
+            }
+        };
+        c.count(bytes, false, now);
+        now += step;
+    }
+    assert_eq!((c.mode, c.switches), (Mode::Regions, 1));
+}
+
+#[test]
 fn plain_pictures_found_cheaper_but_slower_raise_the_qp() {
     // Plain pictures cost 90 KB each while they catch up with the screen (15 of them), 20 KB then, at
     // 80 a second. Region updates: 144 a second, 20 KB each at the best QP.
@@ -1225,7 +1258,7 @@ fn region_updates_are_held_to_what_plain_pictures_cost() {
     let job = encode(c.plan(None, a.view(), false, 80_000, 0, false));
     c.finish(job, &[0; 10], true).unwrap();
     c.commit(1);
-    c.chooser.plain = Some(Plain { rate: 24_000, then: 40_000, cost: ATLAS_COST_START });
+    c.chooser.plain = Some(Plain { rate: 24_000, then: 40_000, cost: ATLAS_COST_START, every: 1000 });
     let mut b = Image::new();
     b.noise(0, 0, 300, 200, 1);
     // 40 Mbit/s at the best QP, half for every 6 steps more, where plain pictures cost 24.
@@ -1644,7 +1677,7 @@ fn a_better_estimate_is_no_reason_to_blur() {
     let size = 20_000;
     let pixels = encode(c.plan(Some(a.view()), b.view(), false, 80_000, 10_000, false)).pixels;
     let cost = size as u64 * 65_536 / pixels * 4;
-    c.chooser.plain = Some(Plain { rate: 20_000, then: 32_000, cost });
+    c.chooser.plain = Some(Plain { rate: 20_000, then: 32_000, cost, every: 1000 });
     (c.chooser.atlas_cost, c.chooser.learned) = (cost, (cost as f64 * LEARN_START / 65_536.0, LEARN_START));
     c.chooser.left = None;
     // Started at a QP that suits the estimate.
@@ -1667,7 +1700,7 @@ fn far_cheaper_region_updates_are_not_checked_again() {
     // Plain pictures cost 16 Mbit/s; then a quarter as much changes, for 2.4 Mbit/s.
     let run = |bytes: u64| {
         let mut c = Chooser { mode: Mode::Regions, kbps: 16_000, ..Chooser::new() };
-        c.plain = Some(Plain { rate: 16_000, then: 16_000, cost: c.atlas_cost });
+        c.plain = Some(Plain { rate: 16_000, then: 16_000, cost: c.atlas_cost, every: 1000 });
         for i in 0..1_000 {
             c.tick(i * 10_000, true);
             c.expected(5_000, 5_000);
