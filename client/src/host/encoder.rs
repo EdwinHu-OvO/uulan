@@ -413,8 +413,9 @@ impl Encoder {
             // codec before falling back: QSV H.264 must not preempt a working HEVC MFT.
             let codecs: &[bool] = if want_hevc { &[true, false] } else { &[false] };
             for &hevc in codecs {
-                // Older Intel runtimes expose HEVC through a plug-in which the direct QSV
-                // path doesn't load. Let their MFT open it; H.264 still uses low-power QSV.
+                // Modern UHD 630 runtimes can open direct HEVC, but its higher throughput
+                // increased 3D load in our measurements. Keep the existing MFT path on these
+                // shader-assisted GPUs; H.264's low-power QSV uses the dedicated encoder.
                 if vendor == 0x8086 && !want_444 && !(old_igpu && hevc) && super::qsv::enabled() {
                     match super::qsv::QsvEncoder::new(
                         device,
