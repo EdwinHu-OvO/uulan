@@ -1009,11 +1009,10 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                         // Already waiting for keyframe: do not re-flush, only retry throttled request.
                         c.s.input.request_keyframe_throttled();
                     }
-                } else if c.canvas.is_some() {
-                    // Region updates are incremental deltas composed onto one canvas and presented
-                    // once at the end of the batch. Reassembly repairs can release > 6 tiny updates
-                    // at once; dropping them would invalidate the 4K canvas and falsely report a
-                    // decoder stall.
+                } else if c.canvas.is_some() && batch.iter().filter(|f| !f.region).count() <= 6 {
+                    // Region updates are small and composed on one canvas, shown once at the end of
+                    // the batch: a repaired loss lets go of many at once, and they are decoded
+                    // sooner than a new keyframe comes. (Whole pictures are not: below.)
                     if let Some(k) = batch.iter().rposition(|f| f.key) {
                         if k > 0 {
                             if oldest_age > backlog_limit_us {
