@@ -881,6 +881,12 @@ final class RegionEncoder: FrameEncoder {
         private var kbps: Int
         /// The encoder takes a QP per picture (low-latency rate control only).
         private let fixedQP: Bool
+        /// The encoder's clock: its rate control goes by the timestamps, and spends what it saved
+        /// while it got no pictures (region updates went instead) at twice the bitrate, for seconds.
+        /// So it is told of no pause longer than this.
+        private static let longestPause = CMTime(value: 1, timescale: 2)
+        private var clock = CMTime.invalid
+        private var lastPts = CMTime.invalid
 
         /// `atlas`: low-latency rate control, so each picture can have the QP the engine asks for.
         init(width: Int, height: Int, fps: Int, kbps: Int, atlas: Bool) throws {
@@ -934,13 +940,15 @@ final class RegionEncoder: FrameEncoder {
                 VTSession.setFps(session, fps, hevc: true)
                 self.fps = fps
             }
+            clock = lastPts.isValid ? CMTimeAdd(clock, CMTimeMinimum(CMTimeSubtract(pts, lastPts), Self.longestPause)) : pts
+            lastPts = pts
             var options: [String: Any] = [:]
             if key { options[kVTEncodeFrameOptionKey_ForceKeyFrame as String] = true }
             // Once given, every picture of the session needs it.
             if fixedQP && qp > 0 { options[kVTEncodeFrameOptionKey_BaseFrameQP as String] = qp }
             let props: CFDictionary? = options.isEmpty ? nil : options as CFDictionary
             let st = VTCompressionSessionEncodeFrame(
-                session, imageBuffer: pb, presentationTimeStamp: pts, duration: .invalid,
+                session, imageBuffer: pb, presentationTimeStamp: clock, duration: .invalid,
                 frameProperties: props, infoFlagsOut: nil
             ) { status, flags, sbuf in
                 guard status == noErr, !flags.contains(.frameDropped), let sbuf else { return done(nil) }
