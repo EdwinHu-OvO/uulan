@@ -283,6 +283,12 @@ impl RegionCoder {
         self
     }
 
+    /// Updates the session's target frame rate so the mode chooser can trigger region updates
+    /// when full-size encoding falls short of it on localized changes.
+    pub fn set_target_fps(&mut self, fps: u32) {
+        self.chooser.target_fps = fps;
+    }
+
     pub fn size(&self) -> (u16, u16) {
         (self.w, self.h)
     }
@@ -305,18 +311,51 @@ impl RegionCoder {
     /// are encoded first and compared while the encoder works: see [`Job::estimate`]). None:
     /// [`analyze`] them, a millisecond or two at 4K, without the lock, then [`decide`](Self::decide).
     pub fn begin(&mut self, has_prev: bool, force_key: bool, kbps: u32, now_us: u64, busy: bool) -> Option<Step> {
+        self.begin_paced(has_prev, force_key, kbps, self.chooser.target_fps, 1, now_us, busy)
+    }
+
+    /// [`begin`](Self::begin) with the stream's `target_fps` and how many captures arrived from the
+    /// display since the previous planned step (`offered` > 1 when the encoder or its ASIC pacer
+    /// coalesced intermediate captures).
+    pub fn begin_paced(
+        &mut self,
+        has_prev: bool,
+        force_key: bool,
+        kbps: u32,
+        target_fps: u32,
+        offered: u32,
+        now_us: u64,
+        busy: bool,
+    ) -> Option<Step> {
         if force_key {
             self.full_key = true;
         }
+        if target_fps > 0 {
+            self.chooser.target_fps = target_fps;
+        }
+        self.chooser.stream_kbps = kbps as u64;
         self.steer(kbps, now_us);
         self.chooser.tick(now_us);
         if self.base.is_none() || !has_prev || self.full_key {
+            if offered > 0 {
+                self.chooser.note_offered(offered);
+            }
             return Some(Step::Encode(self.full(kbps, now_us)));
         }
         match self.chooser.mode {
-            Mode::Plain => Some(Step::Encode(Job { estimate: true, ..self.full(kbps, now_us) })),
+            Mode::Plain => {
+                if offered > 0 {
+                    self.chooser.note_offered(offered);
+                }
+                Some(Step::Encode(Job { estimate: true, ..self.full(kbps, now_us) }))
+            }
             Mode::Regions if busy => Some(Step::Wait),
-            Mode::Regions => None,
+            Mode::Regions => {
+                if offered > 0 {
+                    self.chooser.note_offered(offered);
+                }
+                None
+            }
         }
     }
 
@@ -325,16 +364,14 @@ impl RegionCoder {
         if self.chooser.mode != Mode::Plain {
             return;
         }
-        // The initial bytes/px guess knows nothing about this desktop. Count cheap hardware
-        // candidates separately so they can get one measured trial even if that guess is high.
-        let local = self.dual && plan.as_ref().is_some_and(|p| {
-            p.route == Route::Moves || p.route == Route::Atlas && p.dimensions(self.w, self.h)
-                .is_some_and(|(w, h)| 2 * w as u32 * h as u32 <= self.w as u32 * self.h as u32)
-        });
-        let (bytes, whole) = match plan {
+        let canvas_px = self.w as u64 * self.h as u64;
+        let (bytes, whole, region_px) = match plan {
             Some(plan) => self.shadow(&plan, cur, self.base.unwrap_or(0)),
-            None => (0, true),
+            None => (0, true, canvas_px),
         };
+        // Localized change: region updates encode at most half the canvas area (or 0 pixels for
+        // moves/inline), so switching materially increases ASIC frame throughput.
+        let local = self.tiered && !whole && region_px * 2 <= canvas_px;
         self.chooser.estimated(bytes, whole, local);
     }
 
@@ -356,6 +393,7 @@ impl RegionCoder {
         let packet = match plan.route {
             Route::Still => {
                 self.stats.add(Route::Still as u8, 0);
+                self.chooser.note_still();
                 return Step::Still;
             }
             Route::Full => return Step::Encode(self.full(kbps, now_us)),
@@ -385,7 +423,7 @@ impl RegionCoder {
 
     fn mark_packet(&mut self, data: &[u8], now_us: u64) {
         self.stats.add(data[16], data.len());
-        self.count(data.len(), false);
+        self.count(data.len(), false, now_us);
         self.canvas.mark(data, self.w, self.h, 0, now_us);
     }
 
@@ -478,7 +516,6 @@ impl RegionCoder {
                 self.stats.add(Route::Inline as u8, bytes.len());
                 self.stats.refined.0 += 1;
                 self.stats.refined.1 += bytes.len() as u64;
-                self.count(bytes.len(), false);
                 self.canvas.mark(&bytes, self.w, self.h, 0, now_us);
                 self.canvas.spent(bytes.len() as u64, kbps, now_us);
                 return Step::Packet(bytes);
@@ -516,25 +553,33 @@ impl RegionCoder {
         Job::new(kbps, std::mem::take(&mut self.full_key), now_us, None)
     }
 
-    /// What region updates would send for `plan` (sent as a plain picture instead): bytes, and
-    /// whether a whole capture is part of it (the route sends one, as the plain picture does).
-    fn shadow(&self, plan: &Plan, cur: Nv12, base: u32) -> (u64, bool) {
+    /// What region updates would send for `plan` (sent as a plain picture instead): bytes,
+    /// whether a whole capture is part of it, and the encoded ASIC picture area in pixels.
+    fn shadow(&self, plan: &Plan, cur: Nv12, base: u32) -> (u64, bool, u64) {
+        let canvas_px = self.w as u64 * self.h as u64;
         let header = 18 + 12 * (plan.moves.len() + plan.copies.len()) as u64;
         match plan.route {
-            Route::Still => (0, false),
-            Route::Moves => (header, false),
+            Route::Still => (0, false, 0),
+            Route::Moves => (header, false, 0),
             Route::Atlas | Route::Masked => match regions::inline(plan, cur, base) {
-                Some(bytes) => (bytes.len() as u64, false),
-                None if plan.route == Route::Atlas => (header + pixels(plan) * self.chooser.atlas_cost / 65536, false),
+                Some(bytes) => (bytes.len() as u64, false, 0),
+                None if plan.route == Route::Atlas => {
+                    let area = plan.dimensions(self.w, self.h).map_or(canvas_px, |(w, h)| w as u64 * h as u64);
+                    (header + pixels(plan) * self.chooser.atlas_cost / 65536, false, area)
+                }
                 None if self.dual => {
                     // Even when no single tier fits, the two tracks may avoid a full picture.
-                    let Some([a, b]) = regions::paired_atlases(plan, self.w, self.h) else { return (header, true) };
+                    let Some([a, b]) = regions::paired_atlases(plan, self.w, self.h) else { return (header, true, canvas_px) };
+                    let area = [(&a), (&b)]
+                        .into_iter()
+                        .map(|p| p.dimensions(self.w, self.h).map_or(canvas_px, |(w, h)| w as u64 * h as u64))
+                        .sum();
                     let paired = 26 + 12 * (a.moves.len() + a.copies.len() + b.copies.len()) as u64;
-                    (paired + pixels(plan) * self.chooser.atlas_cost / 65536, false)
+                    (paired + pixels(plan) * self.chooser.atlas_cost / 65536, false, area)
                 }
-                None => (header, true),
+                None => (header, true, canvas_px),
             },
-            _ => (0, true),
+            _ => (0, true, canvas_px),
         }
     }
 
@@ -559,11 +604,11 @@ impl RegionCoder {
     }
 
     /// A packet of `bytes` went out; `idr`: a full IDR (a keyframe request: either mode sends it).
-    fn count(&mut self, bytes: usize, idr: bool) {
+    fn count(&mut self, bytes: usize, idr: bool, now_us: u64) {
         if let Some((_, n)) = &mut self.sent {
             *n += bytes as u64;
         }
-        self.chooser.count(bytes as u64, idr);
+        self.chooser.count(bytes as u64, idr, now_us);
     }
 
     /// The atlas QP now (for the log).
@@ -655,6 +700,7 @@ impl RegionCoder {
             self.failed(&job);
             return None;
         }
+        let any_atlas_key = job.atlas.is_some() && (key || second.is_some_and(|(_, intra)| intra));
         match job.atlas {
             Some(size) => {
                 for t in &mut self.tracks {
@@ -664,7 +710,7 @@ impl RegionCoder {
                     self.canvas.learn(au.len() as u64, job.pixels);
                     self.canvas.spent(au.len() as u64, job.stream_kbps, job.planned_us);
                 } else {
-                    self.chooser.learn(payload as u64, job.pixels);
+                    self.chooser.learn(payload as u64, job.pixels, any_atlas_key);
                 }
             }
             None if key => {
@@ -678,7 +724,16 @@ impl RegionCoder {
             }
             None => {}
         }
-        self.count(payload + job.plan.as_ref().map_or(0, |p| p.header.len()), key && job.atlas.is_none());
+        if !job.refine {
+            let header_len = job.plan.as_ref().map_or(0, |p| p.header.len());
+            let total = payload + header_len;
+            let charged = if any_atlas_key && self.chooser.take_cold_atlas_idr() {
+                (header_len + (job.pixels * self.chooser.atlas_cost / 65536) as usize).min(total)
+            } else {
+                total
+            };
+            self.count(charged, key && job.atlas.is_none(), job.planned_us);
+        }
         match job.plan {
             None => {
                 self.stats.add(Route::Full as u8, au.len());
@@ -889,37 +944,28 @@ fn pixels(plan: &Plan) -> u64 {
     plan.copies.iter().map(|c| c.dst.w as u64 * c.dst.h as u64).sum()
 }
 
-/// Region updates or plain pictures, whichever costs less now. The mode in use is measured over
-/// windows of [`WINDOW_US`]; the other one is known from when it was last used, or estimated.
-/// Starts with plain pictures. A UHR3 peer can take an early measured trial on sustained local
-/// changes. The same budget and backoff as for a normal trial apply.
-///
-/// - Plain pictures are still analysed (a millisecond or two at 4K, while the encoder works on
-///   them: plain video's frame rate): what region updates would have sent for them is estimated (moves and inline blocks exactly, atlas pictures at the
-///   bytes per pixel the atlas encoders have been producing), corrected by how the estimate
-///   compared with the rate measured the last time region updates were tried. Region updates are
-///   tried when the estimate is lower; the first window decides: cheaper, they stay; otherwise
-///   back to plain pictures, and the next try waits twice as long (four times if the two cost
-///   about the same: trying again gains little), unless the estimate is less than half the plain
-///   rate. The correction fades while it keeps region updates from another try.
-/// - Region updates over [`COMPARE_MIN_KBPS`] switch to plain pictures when the plain rate measured
-///   last is lower (5% leeway), or check it again when the content changed (their own rate halved
-///   or doubled since it was measured). A check is judged by its first window like a try (and
-///   waited for the same way); it costs a plain picture referring to an old one, worth it only
-///   when the answer may have changed, so none while the content stays the same.
-/// - A try or a check ends as soon as its window has sent more than the other mode would have in
-///   a whole window, and so does region updates' turn once they have sent more than plain
-///   pictures would: a few pictures, not half a second. What they saved before in their turn
-///   counts (up to [`CREDIT_US`] of it): a burst of a few pictures doesn't end it, only for plain
-///   pictures to cost more again right after.
-///
-/// The first plain picture after region updates refers to an old picture of the full-size encoder
-/// and an IDR is sent in either mode: neither is measured.
+/// Plain pictures or region updates. Plain video stays the default when it already reaches the
+/// session's target frame rate (switching only when region updates genuinely save bitrate). When
+/// full-size encoding falls short of `target_fps` on localized updates (such as dragging a window
+/// at 4K 120/144 Hz), the FPS gap drives switching to region updates early and allows them up to
+/// `stream_kbps` for as long as they deliver higher frame throughput than plain video could.
 struct Chooser {
     mode: Mode,
     win: Option<Window>,
     /// Don't measure the next picture.
     skip: bool,
+    /// Cold-start atlas IDRs left to discount in a newly entered `Mode::Regions` trial.
+    cold_idrs: u8,
+    /// Target frame rate and bitrate ceiling of the session (0 = unspecified).
+    target_fps: u32,
+    stream_kbps: u64,
+    /// Current `Mode::Regions` turn was entered to close an FPS deficit of `Mode::Plain`.
+    for_fps: bool,
+    /// Last measured `Mode::Plain` frame rate and whether it fell short of `target_fps`.
+    plain_fps: Option<(u64, bool)>,
+    /// Separate cooldown when an FPS-driven trial exceeded `stream_kbps` or failed to raise FPS.
+    fps_next: u64,
+    fps_backoff: u64,
     /// The rate (kbit/s) since the last switch, the windows averaged.
     rate: Option<u64>,
     /// After a switch: the rate of the mode left, the first window is judged by it.
@@ -935,8 +981,7 @@ struct Chooser {
     last_switch: Option<u64>,
     /// What region updates saved in this turn (kbit/s × µs; less than 0: cost more).
     credit: i64,
-    /// Region updates' measured rate over the estimate made from plain pictures (‰, at least 1000:
-    /// they send more pictures a second than plain video does).
+    /// Region updates' per-frame rate over the estimate made from plain pictures (‰, >= 1000).
     k: u64,
     /// Atlas bytes per changed pixel (× 65536).
     atlas_cost: u64,
@@ -946,8 +991,11 @@ struct Chooser {
 #[derive(Clone, Copy)]
 struct Window {
     start: u64,
+    last_us: u64,
     bytes: u64,
     frames: u32,
+    offered: u32,
+    still: u32,
     /// Plain pictures compared with the one before (while encoding: not quite the ones counted
     /// in `frames`), what region updates would have sent for them, and how many of those send a
     /// whole capture too (as much as an average plain picture).
@@ -959,7 +1007,7 @@ struct Window {
 
 impl Window {
     fn at(start: u64) -> Self {
-        Window { start, bytes: 0, frames: 0, estimated: 0, shadow: 0, whole: 0, local: 0 }
+        Window { start, last_us: start, bytes: 0, frames: 0, offered: 0, still: 0, estimated: 0, shadow: 0, whole: 0, local: 0 }
     }
 
     /// What region updates would have sent (bytes) for the pictures counted.
@@ -970,6 +1018,21 @@ impl Window {
         let shadow = self.shadow + self.whole as u64 * self.bytes / self.frames as u64;
         Some(shadow * self.frames as u64 / self.estimated as u64)
     }
+
+    /// Shortfall (‰, 0..1000) below demanded frame rate `min(target_fps, offered_fps)`.
+    /// Slow content (`offered == achieved < target_fps`) has 0 shortfall.
+    fn fps_gap_permil(&self, dt: u64, target_fps: u32) -> u64 {
+        if target_fps == 0 || dt < 40_000 || self.frames == 0 {
+            return 0;
+        }
+        let target_frames = (target_fps as u64 * dt).div_ceil(1_000_000).max(1);
+        let demanded = (self.offered as u64).min(target_frames);
+        let achieved = (self.frames + self.still) as u64;
+        if demanded <= achieved {
+            return 0;
+        }
+        (demanded - achieved) * 1000 / demanded
+    }
 }
 
 impl Chooser {
@@ -978,6 +1041,13 @@ impl Chooser {
             mode: Mode::Plain,
             win: None,
             skip: false,
+            cold_idrs: 0,
+            target_fps: 0,
+            stream_kbps: 0,
+            for_fps: false,
+            plain_fps: None,
+            fps_next: 0,
+            fps_backoff: SETTLE_US,
             rate: None,
             left: None,
             trial: None,
@@ -992,7 +1062,28 @@ impl Chooser {
         }
     }
 
-    fn count(&mut self, bytes: u64, idr: bool) {
+    fn note_offered(&mut self, frames: u32) {
+        if let Some(w) = &mut self.win {
+            w.offered = w.offered.saturating_add(frames);
+        }
+    }
+
+    fn note_still(&mut self) {
+        if let Some(w) = &mut self.win {
+            w.still = w.still.saturating_add(1);
+        }
+    }
+
+    fn take_cold_atlas_idr(&mut self) -> bool {
+        if self.left.is_some() && self.cold_idrs > 0 {
+            self.cold_idrs -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn count(&mut self, bytes: u64, idr: bool, now: u64) {
         if std::mem::take(&mut self.skip) || idr {
             // The window starts again at the next picture.
             self.win = None;
@@ -1001,6 +1092,9 @@ impl Chooser {
         if let Some(w) = &mut self.win {
             w.bytes += bytes;
             w.frames += 1;
+            if now > w.last_us {
+                w.last_us = now;
+            }
         }
     }
 
@@ -1013,16 +1107,18 @@ impl Chooser {
         }
     }
 
-    fn learn(&mut self, bytes: u64, pixels: u64) {
+    fn learn(&mut self, bytes: u64, pixels: u64, intra: bool) {
         if pixels > 0 {
             let cost = (bytes * 65536 / pixels).min(4 << 16);
-            self.atlas_cost = (self.atlas_cost * 7 + cost) / 8;
+            // Don't let a one-time intra keyframe inflate the steady P-frame cost guess upward.
+            if !intra || cost < self.atlas_cost {
+                self.atlas_cost = (self.atlas_cost * 7 + cost) / 8;
+            }
         }
     }
 
-    /// The rate (kbit/s) the mode in use is held to now: the other one's after a switch, else for
-    /// region updates the plain rate measured last.
-    fn bar(&self) -> Option<u64> {
+    /// The plain-video rate (kbit/s) region updates are compared against for bitrate savings.
+    fn plain_bar(&self) -> Option<u64> {
         match (self.mode, self.left) {
             (_, Some(left)) => Some(left),
             (Mode::Regions, None) => self.plain.map(|(p, _)| p),
@@ -1030,70 +1126,141 @@ impl Chooser {
         }
     }
 
-    /// Before each picture: closes the window once it is long enough (or already over the bar),
-    /// and decides.
+    /// The rate (kbit/s) the mode in use is held to now: `stream_kbps` while region updates are
+    /// closing a frame-rate gap, else the other mode's rate.
+    fn bar(&self) -> Option<u64> {
+        let base = self.plain_bar();
+        if self.mode == Mode::Regions && self.for_fps && self.stream_kbps > 0 {
+            Some(self.stream_kbps.max(base.unwrap_or(0)))
+        } else {
+            base
+        }
+    }
+
+    /// Before each picture: closes the window once it is long enough (or already over the bar, or
+    /// when a frame-rate gap demands switching sooner), and decides.
     fn tick(&mut self, now: u64) {
         let Some(w) = self.win else {
             self.win = Some(Window::at(now));
             return;
         };
         let dt = now.saturating_sub(w.start);
-        // More than the bar allows for a whole window (5% leeway): no need to wait for the rest.
-        let credit = if self.mode == Mode::Regions { self.credit.max(0) as u64 } else { 0 };
+        let credit = if self.mode == Mode::Regions && !self.for_fps { self.credit.max(0) as u64 } else { 0 };
         let over = w.frames >= WINDOW_MIN_FRAMES / 2
             && self.bar().is_some_and(|bar| w.bytes * 8_000 * 20 > bar.saturating_mul(WINDOW_US * 21) + credit * 20);
-        let probe = self.mode == Mode::Plain && self.last_switch.is_none() && dt >= 80_000
-            && w.frames >= WINDOW_MIN_FRAMES && w.local >= WINDOW_MIN_FRAMES && w.local * 4 >= w.estimated * 3;
-        if dt < WINDOW_US && !over && !probe {
+
+        let gap = if self.mode == Mode::Plain { w.fps_gap_permil(dt, self.target_fps) } else { 0 };
+        let local_updates = w.estimated >= 4 && w.local * 4 >= w.estimated * 3;
+        let fps_need = if local_updates && gap >= 80 { gap } else { 0 };
+        let gap_window = WINDOW_US.saturating_sub(fps_need * 1_200).max(80_000);
+        let gap_ready = fps_need > 0 && dt >= gap_window && w.offered >= WINDOW_MIN_FRAMES && w.frames >= 4;
+
+        if dt < WINDOW_US && !over && !gap_ready {
+            return;
+        }
+        if w.frames < WINDOW_MIN_FRAMES && !over && !gap_ready {
+            // Keep accumulating intermittent desktop updates (e.g. 10-15 fps scrolling/typing)
+            // instead of wiping the window every 500 ms; reset only once the screen goes idle.
+            if w.frames == 0 || now.saturating_sub(w.last_us) > WINDOW_US || dt >= WINDOW_US * 4 {
+                self.win = Some(Window::at(now));
+            }
             return;
         }
         self.win = Some(Window::at(now));
-        if w.frames < WINDOW_MIN_FRAMES && !over {
-            return;
-        }
         let r = w.bytes * 8_000 / dt.max(1);
+        let fps_now = w.frames as u64 * 1_000_000 / dt.max(1);
         let rate = if over { r } else { self.rate.map_or(r, |old| (old + r) / 2) };
         self.rate = Some(rate);
-        if let (Mode::Regions, Some(plain)) = (self.mode, self.bar()) {
+        if let (Mode::Regions, Some(plain)) = (self.mode, self.plain_bar()) {
             let saved = (plain * dt) as i64 - (w.bytes * 8_000) as i64;
-            self.credit = (self.credit + saved).min((plain * CREDIT_US) as i64);
+            let cap = plain.max(4_000) * CREDIT_US;
+            self.credit = (self.credit + saved).min(cap as i64);
         }
         let settled = self.last_switch.is_none_or(|t| now >= t + SETTLE_US);
         match self.mode {
             Mode::Regions => {
+                let fps_gain = self.for_fps
+                    && self.stream_kbps > 0
+                    && !over
+                    && rate <= self.stream_kbps
+                    && self.plain_fps.is_some_and(|(pfps, had_gap)| had_gap && fps_now > pfps * 11 / 10);
                 if let Some(plain) = self.left.take() {
                     if let Some(guess) = self.trial.take() {
-                        // Ended early: what it sent counts as the whole window's, the rest is
-                        // unknown.
-                        let rate = if over { w.bytes * 8_000 / dt.max(WINDOW_US) } else { rate };
-                        self.k = (rate * 1000 / guess.max(1)).clamp(1000, 8000);
+                        let measured = if over { w.bytes * 8_000 / dt.max(WINDOW_US) } else { rate };
+                        let scaled_guess = match self.plain_fps {
+                            Some((pfps, _)) if pfps > 0 && fps_now > pfps => guess * fps_now / pfps,
+                            _ => guess,
+                        };
+                        self.k = (measured * 1000 / scaled_guess.max(1)).clamp(1000, 8000);
                     }
-                    // What the content costs either way now.
                     self.plain = Some((plain, rate));
                     let close = close(rate, plain);
-                    if rate > plain {
-                        return self.judge(Mode::Plain, Mode::Regions, close, now);
+                    if rate <= plain {
+                        if w.fps_gap_permil(dt, self.target_fps) >= 80 {
+                            self.for_fps = false;
+                        }
+                        self.fps_backoff = SETTLE_US;
+                        return self.judge(Mode::Regions, Mode::Plain, close, now);
                     }
-                    self.judge(Mode::Regions, Mode::Plain, close, now);
+                    if fps_gain {
+                        self.fps_backoff = SETTLE_US;
+                        self.backoff[Mode::Regions as usize] = BACKOFF_MIN_US;
+                        return;
+                    }
+                    if self.for_fps {
+                        self.for_fps = false;
+                        self.fps_next = now + self.fps_backoff;
+                        self.fps_backoff = (self.fps_backoff * 2).min(16_000_000);
+                    }
+                    return self.judge(Mode::Plain, Mode::Regions, close, now);
+                }
+                if fps_gain {
                     return;
+                }
+                let plain_rate = self.plain.map_or(0, |(p, _)| p);
+                if self.for_fps && (over || (self.stream_kbps > 0 && rate > self.stream_kbps) || rate > plain_rate) {
+                    // Exceeded the stream budget, or costing more than plain without beating
+                    // plain's frame rate: hold region updates to the plain bitrate bar again.
+                    self.for_fps = false;
+                    if over || (self.stream_kbps > 0 && rate > self.stream_kbps) {
+                        self.fps_next = now + self.fps_backoff;
+                        self.fps_backoff = (self.fps_backoff * 2).min(16_000_000);
+                        self.switch(Mode::Plain, Some(rate), None, false, now);
+                        return;
+                    }
                 }
                 if rate < COMPARE_MIN_KBPS {
                     return;
                 }
                 let waited = settled && now >= self.next[Mode::Plain as usize];
                 let go = match self.plain {
-                    // More than plain pictures, what they saved before used up: clearly more, at
-                    // once; a little, not right after a switch.
                     Some((plain, _)) if rate * 20 > plain * 21 => self.credit < 0 && (rate * 2 > plain * 3 || waited),
                     Some((_, then)) => waited && (rate * 2 < then || rate > then * 2),
                     None => waited,
                 };
                 if go {
-                    self.switch(Mode::Plain, Some(rate), None, now);
+                    self.switch(Mode::Plain, Some(rate), None, false, now);
                 }
             }
             Mode::Plain => {
+                let budget = self.stream_kbps.max(rate);
                 if let Some(regions) = self.left.take() {
+                    let raw_now = w.guess().map(|s| s * 8_000 / dt.max(1));
+                    let guess_now = raw_now.map(|raw| raw * self.k / 1000);
+                    self.plain_fps = Some((fps_now, fps_need > 0));
+                    // If `Regions` left during a transient spike that already ended (`guess_now * 2 < regions`)
+                    // and the current scene favours `Regions` (cheaper, or needed for target FPS),
+                    // switch back without convicting `Regions` into exponential backoff.
+                    if let (Some(raw), Some(g)) = (raw_now, guess_now) {
+                        let cheaper = g * 20 < rate * 19;
+                        let for_fps = !cheaper && fps_need > 0 && raw <= budget && now >= self.fps_next;
+                        if g * 2 < regions && (cheaper || for_fps) {
+                            self.plain = Some((rate, g));
+                            self.backoff[Mode::Regions as usize] = BACKOFF_MIN_US;
+                            self.switch(Mode::Regions, Some(rate), Some(raw), for_fps, now);
+                            return;
+                        }
+                    }
                     self.plain = Some((rate, regions));
                     let close = close(rate, regions);
                     if rate >= regions {
@@ -1102,24 +1269,30 @@ impl Chooser {
                     self.judge(Mode::Plain, Mode::Regions, close, now);
                     return;
                 }
+                self.plain_fps = Some((fps_now, fps_need > 0));
                 let Some(shadow) = w.guess() else {
                     self.plain = Some((rate, self.plain.map_or(rate, |(_, then)| then)));
                     return;
                 };
                 let raw = shadow * 8_000 / dt.max(1);
-                // The correction comes from a single window, perhaps a burst, and only another try
-                // can put it right: most of it is forgotten with each wait, or there would be none.
                 let regions = Mode::Regions as usize;
                 if self.k > 1000 && now >= self.next[regions] && raw * self.k / 1000 * 20 >= rate * 19 {
                     self.k = 1000 + (self.k - 1000) / 4;
-                    self.next[regions] = now + BACKOFF_MIN_US;
+                    if raw * self.k / 1000 * 20 >= rate * 19 {
+                        self.next[regions] = now + BACKOFF_MIN_US;
+                    }
                 }
                 let guess = raw * self.k / 1000;
                 self.plain = Some((rate, guess));
                 let clear = guess * 2 < rate;
-                if (probe && rate >= COMPARE_MIN_KBPS)
-                    || (guess * 20 < rate * 19 && settled && (clear || now >= self.next[Mode::Regions as usize])) {
-                    self.switch(Mode::Regions, Some(rate), Some(raw), now);
+                let bitrate_win = guess * 20 < rate * 19 && settled && (clear || now >= self.next[regions]);
+                let gap_settle = SETTLE_US * 100 / (100 + fps_need * 3);
+                let fps_win = fps_need > 0
+                    && raw <= budget
+                    && now >= self.fps_next
+                    && self.last_switch.is_none_or(|t| now >= t + gap_settle);
+                if bitrate_win || fps_win {
+                    self.switch(Mode::Regions, Some(rate), Some(raw), fps_win && !bitrate_win, now);
                 }
             }
         }
@@ -1134,14 +1307,16 @@ impl Chooser {
         self.backoff[l] = (self.backoff[l] * if close { 4 } else { 2 }).min(BACKOFF_MAX_US);
         self.backoff[winner as usize] = BACKOFF_MIN_US;
         if self.mode != winner {
-            self.switch(winner, None, None, now);
+            self.switch(winner, None, None, false, now);
         }
     }
 
-    fn switch(&mut self, to: Mode, left: Option<u64>, trial: Option<u64>, now: u64) {
+    fn switch(&mut self, to: Mode, left: Option<u64>, trial: Option<u64>, for_fps: bool, now: u64) {
         self.mode = to;
         self.left = left;
         self.trial = trial;
+        self.for_fps = to == Mode::Regions && for_fps;
+        self.cold_idrs = if to == Mode::Regions { MAX_ATLAS as u8 } else { 0 };
         self.rate = None;
         self.credit = 0;
         self.win = Some(Window::at(now));

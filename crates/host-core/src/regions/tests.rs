@@ -1007,30 +1007,200 @@ fn an_idr_is_refined_plain_video_is_not() {
 }
 
 #[test]
-fn early_local_trial_is_measured_once_and_respects_the_rate_budget() {
+fn no_priority_switch_when_plain_already_reaches_target_fps() {
+    // Plain hits 100 fps (or encodes every frame of slow 25 fps content on a 144 Hz screen) and
+    // region updates would cost more bits: keep plain video without an unconditional startup trial.
+    let mut full_rate = Chooser::new();
+    full_rate.target_fps = 100;
+    full_rate.stream_kbps = 80_000;
+    for i in 0..60 {
+        let now = i * 10_000;
+        full_rate.tick(now);
+        full_rate.note_offered(1);
+        full_rate.count(20_000, false, now);
+        full_rate.estimated(40_000, false, true);
+    }
+    assert_eq!((full_rate.mode, full_rate.switches), (Mode::Plain, 0));
+
+    let mut slow_content = Chooser::new();
+    slow_content.target_fps = 144;
+    slow_content.stream_kbps = 80_000;
+    for i in 0..20 {
+        let now = i * 40_000;
+        slow_content.tick(now);
+        slow_content.note_offered(1);
+        slow_content.count(20_000, false, now);
+        slow_content.estimated(40_000, false, true);
+    }
+    assert_eq!((slow_content.mode, slow_content.switches), (Mode::Plain, 0));
+}
+
+#[test]
+fn fps_gap_on_local_updates_triggers_regions_and_stays_within_stream_budget() {
     let mut c = Chooser::new();
-    let mut plain = Chooser::new();
-    for (chooser, local) in [(&mut c, true), (&mut plain, false)] {
+    c.target_fps = 144;
+    c.stream_kbps = 80_000;
+    let mut full_video = Chooser::new();
+    full_video.target_fps = 144;
+    full_video.stream_kbps = 80_000;
+
+    // 4K plain video manages only ~80 fps (1 frame per 12.5 ms) while capture offers ~144 fps
+    // (roughly 2 captures per plain step). Local window drag switches early; full-screen video
+    // (`local = false`) stays on plain video.
+    for (chooser, local) in [(&mut c, true), (&mut full_video, false)] {
         for i in 0..8 {
-            chooser.tick(i * 10_000);
-            chooser.count(20_000, false);
-            chooser.estimated(200_000, false, local);
+            let now = i * 12_500;
+            chooser.tick(now);
+            chooser.note_offered(2);
+            chooser.count(25_000, false, now); // ~16 Mbit/s at 80 fps
+            chooser.estimated(32_000, !local, local); // ~20.5 Mbit/s > plain, but well under 80 Mbit/s
         }
-        chooser.tick(80_000);
+        chooser.tick(100_000);
     }
-    assert_eq!(plain.mode, Mode::Plain);
+    assert_eq!(full_video.mode, Mode::Plain);
     assert_eq!(c.mode, Mode::Regions);
-    // Over the comparison budget within four frames: go back to full HEVC immediately.
-    for i in 1..=4 {
-        c.count(400_000, false);
-        c.tick(80_000 + i * 10_000);
+
+    // Region updates deliver 144 fps (~6.94 ms) at ~28 Mbit/s (> plain's 16 Mbit/s, <= 80 Mbit/s):
+    // kept because they close the FPS gap within the stream budget.
+    let mut now = 100_000;
+    for _ in 0..160 {
+        now += 7_000;
+        c.note_offered(1);
+        c.count(24_500, false, now);
+        c.tick(now);
+    }
+    assert_eq!(c.mode, Mode::Regions);
+
+    // Blowing past the stream's 80 Mbit/s budget (5.25 MB per 500 ms window) returns to plain
+    // video immediately, without banking unused link ceiling as burst credit.
+    for _ in 0..5 {
+        now += 7_000;
+        c.note_offered(1);
+        c.count(1_200_000, false, now);
+        c.tick(now);
     }
     assert_eq!(c.mode, Mode::Plain);
-    for i in 1..=60 {
-        c.count(20_000, false);
-        c.estimated(200_000, false, true);
-        c.tick(120_000 + i * 10_000);
+}
+
+#[test]
+fn intermittent_updates_and_idle_refinements_do_not_starve_or_evict_regions() {
+    let scene = Scene::new();
+    let mut c = RegionCoder::new(W as u16, H as u16, true);
+    let first = scene.drag(0);
+    let idr = encode(c.plan(None, first.view(), false, 80_000, 0, false));
+    c.finish(idr, &au(80_000), true).unwrap();
+    c.commit(1);
+
+    // 10 fps intermittent drag (< 8 frames per 500 ms): window keeps accumulating past 500 ms and
+    // switches once 8 frames are observed.
+    let mut prev = first;
+    let mut now = 0;
+    let mut id = 1;
+    for t in 1..=8 {
+        now += 100_000;
+        let cur = scene.drag(t);
+        assert_eq!(c.mode(), Mode::Plain);
+        let job = encode(c.plan(Some(prev.view()), cur.view(), false, 80_000, now, false));
+        let key = job.key;
+        c.finish(job, &au(40_000), key).unwrap();
+        id += 1;
+        c.commit(id);
+        prev = cur;
     }
-    assert_eq!(c.switches, 2);
+    now += 100_000;
+    let cur = scene.drag(9);
+    let step = c.plan(Some(prev.view()), cur.view(), false, 80_000, now, false);
+    assert_eq!(c.mode(), Mode::Regions);
+    // Cold-start atlas IDR spike (180 KB) and large QP=14 refinement don't evict region mode.
+    let job = encode(step);
+    assert!(job.atlas.is_some() && job.key);
+    c.finish(job, &au(180_000), true).unwrap();
+    id += 1;
+    c.commit(id);
+    prev = cur;
+
+    now += REFINE_AFTER_US + 10_000;
+    if let Step::Encode(ref_job) = c.refine(prev.view(), 80_000, now, false) {
+        let key = ref_job.key;
+        c.finish(ref_job, &au(300_000), key).unwrap();
+        id += 1;
+        c.commit(id);
+    }
+    for t in 10..22 {
+        now += 33_333;
+        let cur = scene.drag(t);
+        match c.plan(Some(prev.view()), cur.view(), false, 80_000, now, false) {
+            Step::Packet(_) | Step::Still => {}
+            Step::Encode(job) => {
+                let key = job.key;
+                c.finish(job, &au(6_000), key).unwrap();
+            }
+            Step::Wait => unreachable!(),
+        }
+        id += 1;
+        c.commit(id);
+        prev = cur;
+    }
+    assert_eq!(c.mode(), Mode::Regions);
+}
+
+#[test]
+fn transient_spike_and_decayed_multiplier_recover_without_extra_backoff() {
+    let mut c = Chooser::new();
+    let mut now = 0;
+    // Plain at ~24 Mbit/s, shadow estimate ~6 Mbit/s -> switches to Regions.
+    for _ in 0..16 {
+        c.tick(now);
+        c.note_offered(1);
+        c.count(93_750, false, now);
+        c.estimated(23_000, false, true);
+        now += 33_333;
+    }
+    c.tick(now);
+    assert_eq!(c.mode, Mode::Regions);
+
+    // Regions wins its trial window (~6 Mbit/s), then hits a short 64 Mbit/s burst and leaves.
+    for _ in 0..16 {
+        c.note_offered(1);
+        c.count(24_000, false, now);
+        now += 33_333;
+        c.tick(now);
+    }
+    assert_eq!(c.mode, Mode::Regions);
+    for _ in 0..8 {
+        c.note_offered(1);
+        c.count(500_000, false, now);
+        now += 33_333;
+        c.tick(now);
+    }
     assert_eq!(c.mode, Mode::Plain);
+
+    // Burst already ended before Plain's check window finishes: switches right back without
+    // convicting Regions into exponential backoff.
+    for i in 0..17 {
+        c.note_offered(1);
+        c.count(93_750, false, now);
+        if i > 0 {
+            c.estimated(20_000, false, true);
+        }
+        now += 33_333;
+        c.tick(now);
+    }
+    assert_eq!(c.mode, Mode::Regions);
+    assert_eq!(c.backoff[Mode::Regions as usize], BACKOFF_MIN_US);
+
+    // Also verify `k` decay switches immediately once the decayed guess beats Plain.
+    let mut d = Chooser::new();
+    d.k = 3000;
+    d.next[Mode::Regions as usize] = 4_000_000;
+    let mut t = 4_000_000;
+    for _ in 0..16 {
+        d.tick(t);
+        d.note_offered(1);
+        d.count(100_000, false, t); // ~24 Mbit/s
+        d.estimated(60_000, false, true); // raw ~14.4 Mbit/s; ×3.0 loses, decayed ×1.5 (21.6) wins
+        t += 33_333;
+    }
+    d.tick(t);
+    assert_eq!(d.mode, Mode::Regions);
 }
