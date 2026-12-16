@@ -82,7 +82,7 @@ enum VTSession {
         }
         set(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: kbps * 1000))
         set(kVTCompressionPropertyKey_DataRateLimits, dataRateLimits(kbps))
-        set(kVTCompressionPropertyKey_ExpectedFrameRate, expectedFrameRate(fps))
+        set(kVTCompressionPropertyKey_ExpectedFrameRate, expectedFrameRate(fps, hevc: hevc))
         // Explicit long GOP (60,000 frames) so VT does NOT emit unrequested ~120-frame (2.5 s) IDRs.
         // (Setting 0 lets VT choose its own default ~120-frame interval!)
         set(kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: 60_000))
@@ -110,13 +110,18 @@ enum VTSession {
     }
 
     /// A new frame rate, between pictures, without an IDR.
-    static func setFps(_ session: VTCompressionSession, _ fps: Int) {
-        _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: expectedFrameRate(fps))
+    static func setFps(_ session: VTCompressionSession, _ fps: Int, hevc: Bool) {
+        _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: expectedFrameRate(fps, hevc: hevc))
     }
 
-    /// At least 60: told of less, the encoder takes its time (a 4K picture up to 23 ms instead of
-    /// 12 at 30 fps). Its rate control goes by the timestamps, so the bitrate stays the same.
-    private static func expectedFrameRate(_ fps: Int) -> NSNumber { NSNumber(value: max(60, fps)) }
+    /// HEVC: half as much again as the stream's, at least 180. Told of the true rate, the encoder takes
+    /// its time with some pictures (M4: a 4K one 15 ms instead of 11 at 60 fps, 21 at 100; a 1440p one
+    /// 14 instead of 6 at 120). Its rate control goes by the timestamps, so the bitrate stays the same;
+    /// the picture does too at all but low bitrates (under 1 dB less at 20 Mbit/s). H.264 gets worse
+    /// and no faster: at least 60 (at 30 a 4K picture took up to 23 ms instead of 12).
+    private static func expectedFrameRate(_ fps: Int, hevc: Bool) -> NSNumber {
+        NSNumber(value: hevc ? max(180, fps * 3 / 2) : max(60, fps))
+    }
 
     /// A new average rate, between pictures, without an IDR.
     static func setRate(_ session: VTCompressionSession, from old: Int, to kbps: Int) {

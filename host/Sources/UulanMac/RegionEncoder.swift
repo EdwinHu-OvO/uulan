@@ -840,7 +840,7 @@ final class RegionEncoder: FrameEncoder {
             VTSession.setRate(session, from: self.kbps, to: kbps)
             self.kbps = kbps
             if fps != self.fps {
-                VTSession.setFps(session, fps)
+                VTSession.setFps(session, fps, hevc: true)
                 self.fps = fps
             }
             var options: [String: Any] = [:]

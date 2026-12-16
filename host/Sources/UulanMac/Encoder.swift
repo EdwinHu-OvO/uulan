@@ -218,7 +218,7 @@ final class VideoEncoder: FrameEncoder {
             currentKbps = newKbps
         }
         if let newFps = fps, newFps != currentFps {
-            VTSession.setFps(session, newFps)
+            VTSession.setFps(session, newFps, hevc: hevc)
             currentFps = newFps
         }
     }
