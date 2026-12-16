@@ -36,6 +36,16 @@ final class RegionEncoder: FrameEncoder {
     private var running = true
     private var invalidated = false
     private var wakePending = false
+    /// Captures handed in since the last one planned (the engine compares them with what it
+    /// encodes: plain pictures falling short of the target frame rate).
+    private var pendingOffered: UInt32 = 0
+    /// Deadline (Clock µs) until which replacing `pending` is intentional coalescing (region
+    /// ASIC pacing, slow link, full-IDR base wait), not the encoder falling behind.
+    private var paceHoldUntilUs: UInt64 = 0
+    /// Earliest time (Clock µs) `pending` was allowed to start, so `encQueue` excludes intentional
+    /// pacing sleep.
+    private var paceReadyUs: UInt64 = 0
+    private var estimating = false
     private var nextFrameId: UInt32
     private let wake = DispatchSemaphore(value: 0)
     private let stoppedSem = DispatchSemaphore(value: 0)
@@ -75,14 +85,18 @@ final class RegionEncoder: FrameEncoder {
     private var previous: CVPixelBuffer?  // committed source, separate from the speculative tail
     private var flight: [Ticket] = []
     private var waitForBase = false
-    private var lastDoneUs: UInt64 = 0
-    private var svcEstUs: UInt64 = 0
+    /// One ASIC throughput model for full-size and atlas pictures (outputLock).
     private var pacer = AtlasPacer()
 
     // Stats (lock).
     private var statEncoded = 0
     private var statDropped = 0
     private var statSuperseded = 0
+    /// Captures that needed no picture (unchanged screen).
+    private var statStill = 0
+    /// Captures replaced while held on purpose (see `paceHoldUntilUs`).
+    private var statCoalesced = 0
+    private var statAsicMpps = 0
     private var statKeyframes = 0
     private var statRefined = 0
     private var statOverlap = 0
@@ -100,6 +114,15 @@ final class RegionEncoder: FrameEncoder {
     private var full: Track?
     private var atlases: [UInt32: Track] = [:]
     private var pools: [UInt32: CVPixelBufferPool] = [:]
+    /// When each atlas encoder was last used (Clock µs).
+    private var atlasUse: [UInt32: UInt64] = [:]
+    /// The next planned capture is likely a region update (else a plain picture).
+    private var lastPlanRegion = false
+    /// Atlas encoders kept open: more than the engine's three, so a tier it closed and needs
+    /// again costs an IDR, not a VTCompressionSession created on this thread (10-30 ms).
+    private static let warmAtlases = 5
+    private let closer = DispatchQueue(label: "uulan.regions.close", qos: .utility)
+    private let estimateQueue = DispatchQueue(label: "uulan.regions.estimate", qos: .userInitiated)
     /// When to send blurred blocks again (Clock µs; 0: nothing blurred).
     private var refineAtUs: UInt64 = 0
 
@@ -136,10 +159,15 @@ final class RegionEncoder: FrameEncoder {
         lock.lock()
         guard running else { lock.unlock(); return }
         if pending != nil {
-            statDropped += 1
-            statSuperseded += 1
+            if paceHoldUntilUs != 0 && enqueuedUs <= paceHoldUntilUs {
+                statCoalesced += 1
+            } else {
+                statDropped += 1
+                statSuperseded += 1
+            }
         }
         pending = (pixelBuffer, pts, captureUs, enqueuedUs)
+        pendingOffered &+= 1
         let signal = !wakePending
         wakePending = true
         lock.unlock()
@@ -161,20 +189,21 @@ final class RegionEncoder: FrameEncoder {
 
     func takeIntervalStats() -> VideoEncoder.IntervalStats {
         lock.lock()
-        let captures = statEncoded - statRefined, dual = statDual
-        let (pixels, serial, jit) = (statAtlasPixels, statSerialWait, statJitWait)
-        let (refined, atlas, overlap, second) = (statRefined, statAtlas, statPlanningOverlap, statOverlap)
+        // Captures handled: sent (refinements carry no capture) or unchanged.
+        let captures = statEncoded - statRefined, dual = statDual, still = statStill
+        let (pixels, serial, jit, coalesced) = (statAtlasPixels, statSerialWait, statJitWait, statCoalesced)
+        let (refined, atlas, overlap, second, asicMpps) = (statRefined, statAtlas, statPlanningOverlap, statOverlap, statAsicMpps)
         defer {
             statRefined = 0; statOverlap = 0; statPlanningOverlap = 0; statAtlas = 0; statDual = 0
-            statAtlasPixels = 0; statSerialWait = 0; statJitWait = 0
+            statAtlasPixels = 0; statSerialWait = 0; statJitWait = 0; statStill = 0; statCoalesced = 0
             statEncoded = 0; statDropped = 0; statSuperseded = 0; statKeyframes = 0
             lock.unlock()
             if atlas > 0 || refined > 0 {
-                log("regions pipeline: captures=\(captures) refinements=\(refined) atlas=\(atlas) overlapPlan=\(overlap) secondAtlas=\(second) dual=\(dual) atlasPixels=\(pixels) serialWait=\(serial) jitWait=\(jit)")
+                log("regions pipeline: captures=\(captures) still=\(still) refinements=\(refined) atlas=\(atlas) overlapPlan=\(overlap) secondAtlas=\(second) dual=\(dual) atlasPixels=\(pixels) serialWait=\(serial) jitWait=\(jit) coalesced=\(coalesced) asicMpps=\(asicMpps)")
             }
         }
         return VideoEncoder.IntervalStats(
-            encoded: statEncoded, dropped: statDropped, superseded: statSuperseded, keyframes: statKeyframes,
+            encoded: captures + still, dropped: statDropped, superseded: statSuperseded, keyframes: statKeyframes,
             encQueue: encQueueSampler.take(), encode: encodeSampler.take(), pipeline: pipelineSampler.take())
     }
 
@@ -217,31 +246,60 @@ final class RegionEncoder: FrameEncoder {
                 outputLock.lock()
             }
             lock.lock()
+            let admitUs = Clock.nowUs()
+            let holdHorizon = max(12_000, AtlasPacer.budget(self.fps) * 2)
             var job: (CVPixelBuffer, CMTime, UInt64, UInt64)?
-            if backlogged && pending != nil {
+            var offered: UInt32 = 0
+            var jobReadyUs: UInt64 = 0
+            if pending == nil {
+                paceHoldUntilUs = 0
+                paceReadyUs = 0
+            } else if backlogged {
+                // A slow link, not the encoder: keep the freshest capture until it drains.
                 timeoutUs = 2_000
-            } else if pending != nil && flight.count < 2 && !waitForBase {
-                let lead = VideoEncoder.jitLeadUs
+                paceReadyUs = admitUs + 2_000
+                paceHoldUntilUs = admitUs + 6_000
+            } else if waitForBase {
+                // A full IDR resets the atlas references: a dependency, not an overload.
+                paceReadyUs = admitUs
+                paceHoldUntilUs = admitUs + holdHorizon
+            } else if flight.count >= 2 {
+                paceHoldUntilUs = 0
+                paceReadyUs = 0
+            } else {
+                // Feed the ASIC just in time: the next capture starts planning so that it is
+                // submitted as the picture in flight leaves the hardware (adaptive pixel
+                // bandwidth model), never queued behind it inside VideoToolbox.
                 var admission = AtlasPacer.Admission.now
-                if let first = flight.first, !first.readyPacket {
-                    let now = Clock.nowUs()
-                    if first.atlas && !first.refine && !forceKey {
-                        admission = pacer.admission(pixels: first.atlasPixels, submitUs: first.submitUs,
-                                                    nowUs: now, fps: fps, backlogUs: backlogUs)
-                    } else if !first.atlas && lead > 0 && svcEstUs > lead {
-                        let due = max(first.submitUs, lastDoneUs) + svcEstUs - lead
-                        if now < due { admission = .afterUs(Int(due - now)) }
-                    }
+                if !forceKey, let first = flight.first, !first.readyPacket {
+                    let px = first.atlas ? first.atlasPixels : width * height
+                    admission = pacer.admission(inFlightPixels: px, inFlightPictures: first.dual ? 2 : 1,
+                                                submitUs: first.submitUs, nextRegion: lastPlanRegion,
+                                                nowUs: admitUs, fps: self.fps, backlogUs: backlogUs)
                 }
                 switch admission {
                 case .now:
                     job = pending
                     pending = nil
+                    offered = pendingOffered
+                    pendingOffered = 0
+                    jobReadyUs = paceReadyUs
+                    paceHoldUntilUs = 0
+                    paceReadyUs = 0
                     if flight.first?.atlas == true { statPlanningOverlap += 1 }
                 case .afterUs(let delay):
-                    timeoutUs = min(delay, 50_000)
+                    let clamped = min(max(delay, 200), 50_000)
+                    timeoutUs = clamped
+                    paceReadyUs = admitUs + UInt64(clamped)
+                    // Coalescing under ASIC bandwidth pacing is expected in region mode; in plain
+                    // mode keep reporting sustained full-screen deficits so the adaptive controller
+                    // can step fps when full-frame video cannot reach the target.
+                    paceHoldUntilUs = lastPlanRegion ? (paceReadyUs + 4_000) : 0
                     if flight.first?.atlas == true { statJitWait += 1 }
                 case .onCompletion:
+                    // Queued work past the model, or a stall: the encoder really is behind.
+                    paceHoldUntilUs = 0
+                    paceReadyUs = 0
                     statSerialWait += 1
                 }
             }
@@ -251,7 +309,8 @@ final class RegionEncoder: FrameEncoder {
             lock.unlock()
             outputLock.unlock()
             if let (pb, pts, cap, enq) = job {
-                encode(pb, pts: pts, captureUs: cap, enqueuedUs: enq, force: force, fps: fps, kbps: kbps)
+                let effectiveEnq = jobReadyUs > enq ? jobReadyUs : enq
+                encode(pb, pts: pts, captureUs: cap, enqueuedUs: effectiveEnq, force: force, fps: fps, kbps: kbps, offered: offered)
             }
             // No speculative refinement: it reads the committed quality map. A completion
             // wakes us even when capture has stopped. Fresh captures have priority.
@@ -269,7 +328,7 @@ final class RegionEncoder: FrameEncoder {
                 refineAtUs = 0
                 if let pb = committed {
                     let pts = CMClockGetTime(CMClockGetHostTimeClock())
-                    encode(pb, pts: pts, captureUs: now, enqueuedUs: now, force: false, fps: fps, kbps: kbps, refine: true)
+                    encode(pb, pts: pts, captureUs: now, enqueuedUs: now, force: false, fps: fps, kbps: kbps, offered: 0, refine: true)
                 }
                 now = Clock.nowUs()
             }
@@ -283,6 +342,7 @@ final class RegionEncoder: FrameEncoder {
             }
         }
         closeTracks()
+        estimateQueue.sync {}
         outputLock.lock()
         if broken || !flight.isEmpty { uulan_hs_region_failed(id) }
         flight.removeAll()
@@ -296,12 +356,14 @@ final class RegionEncoder: FrameEncoder {
         for t in atlases.values { t.close() }
         atlases.removeAll()
         pools.removeAll()
+        atlasUse.removeAll()
+        closer.sync {}
     }
 
     /// `refine`: not a capture but the capture sent last (`pb`), for the blurred blocks to send
-    /// again (uulan_hs_region_refine).
+    /// again (uulan_hs_region_refine). `offered`: captures handed in since the last one planned.
     private func encode(_ pb: CVPixelBuffer, pts: CMTime, captureUs: UInt64, enqueuedUs: UInt64, force: Bool, fps: Int, kbps: Int,
-                        refine: Bool = false) {
+                        offered: UInt32, refine: Bool = false) {
         let startUs = Clock.nowUs()
         // ScreenCaptureKit hands the same buffer again when asked for a frame while idle.
         outputLock.lock()
@@ -310,7 +372,10 @@ final class RegionEncoder: FrameEncoder {
         // its dependants are discarded and no frame id is consumed.
         let fid = nextId &+ UInt32(flight.count)
         outputLock.unlock()
-        if pb === prev && !force { return }
+        if pb === prev && !force {
+            noteStill()
+            return
+        }
         // Locked when the engine asks for the pixels: that waits for the GPU to finish the
         // picture, and a whole capture goes to VideoToolbox as it is (it waits itself).
         var curLocked = false, prevLocked = false
@@ -333,20 +398,29 @@ final class RegionEncoder: FrameEncoder {
         if refine && !lockPictures() { return }
 
         var plan = [UInt32](repeating: 0, count: 14)
+        // Counted by the engine once, on the call that gets past its first checks (not on a
+        // wait, and not again on the retry with the pictures locked).
+        var unnoted = offered
         func ask() -> UInt8 {
             if refine {
                 return withUnsafePointer(to: &cur) { c in
                     uulan_hs_region_refine(id, c, UInt16(width), UInt16(height), UInt32(kbps), fid, &plan)
                 }
             }
-            return withUnsafePointer(to: &cur) { c in
+            let n = unnoted
+            let step = withUnsafePointer(to: &cur) { c -> UInt8 in
+                let targetFps = UInt32(max(1, fps))
                 if var o = old {
                     return withUnsafePointer(to: &o) { p in
-                        uulan_hs_region_plan(id, p, c, UInt16(width), UInt16(height), force, UInt32(kbps), engineUs(captureUs), fid, &plan)
+                        uulan_hs_region_plan(id, p, c, UInt16(width), UInt16(height), force, UInt32(kbps), targetFps, n,
+                                             engineUs(captureUs), fid, &plan)
                     }
                 }
-                return uulan_hs_region_plan(id, nil, c, UInt16(width), UInt16(height), force, UInt32(kbps), engineUs(captureUs), fid, &plan)
+                return uulan_hs_region_plan(id, nil, c, UInt16(width), UInt16(height), force, UInt32(kbps), targetFps, n,
+                                            engineUs(captureUs), fid, &plan)
             }
+            if step != 3 { unnoted = 0 }
+            return step
         }
         var step = ask()
         if step == 4 {
@@ -354,7 +428,18 @@ final class RegionEncoder: FrameEncoder {
             step = ask()
         }
         old = nil
+        if !refine {
+            // What the next capture will likely be, for how early it starts planning.
+            switch step {
+            case 1, 5: lastPlanRegion = true
+            case 2: lastPlanRegion = plan[9] == 0
+            default: break
+            }
+        }
         switch step {
+        case 0:
+            if !refine { noteStill() }
+            return
         case 1:
             outputLock.lock()
             sent(pb, key: false, captureUs: captureUs, refine: refine, encodeUs: nil)
@@ -370,8 +455,13 @@ final class RegionEncoder: FrameEncoder {
                 outputLock.lock()
                 waitForBase = !flight.isEmpty
                 lock.lock()
-                if running && pending == nil { pending = (pb, pts, captureUs, enqueuedUs) }
-                else { statDropped += 1; statSuperseded += 1 }
+                pendingOffered &+= unnoted
+                if running && pending == nil {
+                    pending = (pb, pts, captureUs, enqueuedUs)
+                    paceHoldUntilUs = Clock.nowUs() + max(12_000, AtlasPacer.budget(fps) * 2)
+                } else {
+                    statCoalesced += 1
+                }
                 forceKey = forceKey || force
                 lock.unlock()
                 outputLock.unlock()
@@ -392,10 +482,8 @@ final class RegionEncoder: FrameEncoder {
             return
         }
 
-        // Atlas encoders the engine let go.
-        for k in 0..<2 where plan[4 + 2 * k] != 0 {
-            closeAtlas(plan[4 + 2 * k] << 16 | plan[5 + 2 * k])
-        }
+        // Atlas encoders the engine let go (plan[4..<8]) stay open: when it needs that tier
+        // again it asks for an IDR, which restarts the reference chain (see `warmAtlases`).
         var key = plan[3] != 0
         var rate = Int(plan[2])
         var picture = pb
@@ -408,12 +496,13 @@ final class RegionEncoder: FrameEncoder {
             let otherSize = plan[10] << 16 | plan[11]
             // Prepare both inputs first. A failed allocation can still take the masked route
             // without advancing either compression session's reference pictures.
-            if let t = atlasTrack(atlasSize, fps: fps, kbps: rate), let a = packAtlas(atlasSize, from: &cur, second: false) {
+            if let t = atlasTrack(atlasSize, fps: fps, kbps: rate, keep: otherSize),
+               let a = packAtlas(atlasSize, from: &cur, second: false) {
                 qp = Int(plan[8])
                 track = t
                 picture = a
                 if otherSize != 0,
-                   let t2 = atlasTrack(otherSize, fps: fps, kbps: Int(plan[12])),
+                   let t2 = atlasTrack(otherSize, fps: fps, kbps: Int(plan[12]), keep: atlasSize),
                    let a2 = packAtlas(otherSize, from: &cur, second: true) {
                     extra = (t2, a2)
                 }
@@ -469,7 +558,26 @@ final class RegionEncoder: FrameEncoder {
                 self?.completed(ticket, au, second: true)
             }
         }
-        if plan[9] != 0, let prev { estimate(prev, pb) }
+        if plan[9] != 0, let prev { scheduleEstimate(prev, pb) }
+    }
+
+    /// Runs the plain-mode shadow comparison off the encode thread (at most one in flight so CPU
+    /// analysis never stalls full-size submissions).
+    private func scheduleEstimate(_ prev: CVPixelBuffer, _ cur: CVPixelBuffer) {
+        lock.lock()
+        guard running, !estimating else { lock.unlock(); return }
+        estimating = true
+        lock.unlock()
+        estimateQueue.async { [weak self] in
+            defer {
+                if let self {
+                    self.lock.lock()
+                    self.estimating = false
+                    self.lock.unlock()
+                }
+            }
+            self?.estimate(prev, cur)
+        }
     }
 
     /// A plain picture is with the encoder: the engine compares it with the capture before it
@@ -482,6 +590,12 @@ final class RegionEncoder: FrameEncoder {
         var c = Self.planes(cur)
         var p = Self.planes(prev)
         uulan_hs_region_estimate(id, &p, &c, UInt16(width), UInt16(height))
+    }
+
+    private func noteStill() {
+        lock.lock()
+        statStill += 1
+        lock.unlock()
     }
 
     private func recordQueue(_ startUs: UInt64, _ enqueuedUs: UInt64) {
@@ -526,21 +640,24 @@ final class RegionEncoder: FrameEncoder {
             flight.removeFirst()
             waitForBase = false
             let fullSize = !first.atlas && !first.readyPacket
-            if fullSize {
-                let begin = max(first.submitUs, lastDoneUs)
-                if !au.key, doneUs > begin, doneUs - begin < 50_000 {
-                    svcEstUs = svcEstUs == 0 ? doneUs - begin : (svcEstUs * 4 + doneUs - begin) / 5
-                }
-                lastDoneUs = doneUs
-            } else if first.atlas && !first.refine {
+            // The hardware's own time (not the wait behind an earlier picture in VT): what the
+            // throughput model learns from and what the adaptive controller sees as encode time.
+            var busyUs: UInt64?
+            if !first.readyPacket {
                 lock.lock()
                 let target = fps
                 lock.unlock()
-                pacer.observe(pixels: first.atlasPixels, prepareUs: first.prepareUs, submitUs: first.submitUs,
-                              doneUs: doneUs, key: au.key || extra.key, fps: target)
+                busyUs = pacer.observe(pixels: first.atlas ? first.atlasPixels : width * height,
+                                       pictures: first.dual ? 2 : 1, prepareUs: first.prepareUs,
+                                       submitUs: first.submitUs, doneUs: doneUs, key: au.key || extra.key,
+                                       region: first.atlas && !first.refine, fps: target)
+                let mpps = pacer.estimatedBandwidthMpps
+                lock.lock()
+                statAsicMpps = mpps
+                lock.unlock()
             }
             sent(first.source, key: fullSize && au.key, captureUs: first.captureUs, refine: first.refine,
-                 encodeUs: first.readyPacket ? nil : doneUs - first.submitUs)
+                 encodeUs: busyUs)
         }
     }
 
@@ -552,6 +669,7 @@ final class RegionEncoder: FrameEncoder {
         broken = true
         outputLock.unlock()
         closeTracks()
+        estimateQueue.sync {}
         outputLock.lock()
         defer { outputLock.unlock() }
         log("HEVC regions: discarding \(flight.count) ticket(s), restarting with a full IDR")
@@ -561,15 +679,18 @@ final class RegionEncoder: FrameEncoder {
         // Never loop on an unavailable full-size encoder, or displace a newer capture.
         if running, pending == nil, flight.first?.atlas == true, let last = flight.last {
             pending = (last.source, CMClockGetTime(CMClockGetHostTimeClock()), last.captureUs, Clock.nowUs())
+            pendingOffered = max(pendingOffered, 1)
         }
+        paceHoldUntilUs = 0
+        paceReadyUs = 0
         forceKey = true
         lock.unlock()
         flight.removeAll()
         waitForBase = false
         previous = nil
         refineAtUs = 0
-        svcEstUs = 0
-        pacer = AtlasPacer()
+        // The ASIC's pixel bandwidth hasn't changed: forget only the pictures in flight.
+        pacer.resetPipeline()
         uulan_hs_region_failed(id)
         broken = false
     }
@@ -582,8 +703,10 @@ final class RegionEncoder: FrameEncoder {
         statEncoded += 1
         if refine { statRefined += 1 }
         if key { statKeyframes += 1 }
-        if let encodeUs { encodeSampler.record(encodeUs) }
-        pipelineSampler.record(now > captureUs ? now - captureUs : 0)
+        if !refine {
+            if let encodeUs { encodeSampler.record(encodeUs) }
+            pipelineSampler.record(now > captureUs ? now - captureUs : 0)
+        }
         lock.unlock()
     }
 
@@ -597,22 +720,50 @@ final class RegionEncoder: FrameEncoder {
 
     // MARK: atlases
 
-    private func atlasTrack(_ size: UInt32, fps: Int, kbps: Int) -> Track? {
+    /// `keep`: the other atlas of the same picture, never evicted for this one.
+    private func atlasTrack(_ size: UInt32, fps: Int, kbps: Int, keep: UInt32 = 0) -> Track? {
+        atlasUse[size] = Clock.nowUs()
         if let t = atlases[size] { return t }
+        // Past the cap, the least recently used goes. The engine's three open tiers are the most
+        // recently used ones, so it never asks for a P picture from an evicted encoder.
+        while atlases.count >= Self.warmAtlases,
+              let victim = atlases.keys.filter({ $0 != size && $0 != keep })
+                  .min(by: { (atlasUse[$0] ?? 0) < (atlasUse[$1] ?? 0) }) {
+            closeAtlas(victim)
+        }
         let (w, h) = (Int(size >> 16), Int(size & 0xFFFF))
         do {
             let t = try Track(width: w, height: h, fps: fps, kbps: kbps, atlas: true)
             atlases[size] = t
             return t
         } catch {
+            // If macOS hit a concurrent VT session cap, release spare cached tiers and retry once.
+            var evicted = false
+            while atlases.count > 2,
+                  let victim = atlases.keys.filter({ $0 != size && $0 != keep })
+                      .min(by: { (atlasUse[$0] ?? 0) < (atlasUse[$1] ?? 0) }) {
+                closeAtlas(victim)
+                evicted = true
+            }
+            if evicted {
+                closer.sync {}
+                if let t = try? Track(width: w, height: h, fps: fps, kbps: kbps, atlas: true) {
+                    atlases[size] = t
+                    return t
+                }
+            }
             log("HEVC regions: atlas \(w)x\(h) encoder unavailable (\(error)), whole captures for now")
             return nil
         }
     }
 
+    /// Off this thread: closing drains the session's pictures (their callbacks publish as usual).
     private func closeAtlas(_ size: UInt32) {
-        atlases.removeValue(forKey: size)?.close()
+        if let t = atlases.removeValue(forKey: size) {
+            closer.async { t.close() }
+        }
         pools[size] = nil
+        atlasUse[size] = nil
     }
 
     /// An atlas picture with the changed blocks of `cur`.
