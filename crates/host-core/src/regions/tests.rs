@@ -209,6 +209,7 @@ fn two_atlases_one_idr_and_only_committed_bases() {
         let p = c.finish(job, &[0, 0, 1, 5], i == 0).unwrap();
         let update = regions::Update::decode(&p.data, (W as u32, H as u32), id).unwrap();
         assert_eq!(update.intra, i == 0);
+        c.sent();
         assert_eq!(c.canvas.changed[8 * c.canvas.cols + 8], (i as u32 + 1) * 10);
         c.commit(id);
     }
@@ -244,6 +245,7 @@ fn two_tracks_commit_as_one_and_share_the_provisional_base() {
         assert!(update.plan.copies.len() <= 10);
         assert_eq!((update.intra, tail.intra), (key, key));
         assert_eq!((update.data, tail.data), (au.as_slice(), extra.as_slice()));
+        c.sent();
         assert_eq!(c.canvas.changed[8 * c.canvas.cols + 8], (i as u32 + 1) * 10);
         assert_eq!(c.canvas.changed[107 * c.canvas.cols + 167], (i as u32 + 1) * 10);
         c.commit(id);
@@ -291,6 +293,7 @@ fn ready_packet_waits_for_its_base_even_across_id_wrap() {
     let p = c.finish(second, &[], false).unwrap();
     assert!(regions::Update::decode(&p.data, (W as u32, H as u32), 1).is_some());
     assert_eq!(c.take_stats().packets[Route::Inline as usize], 1);
+    c.sent();
     assert_eq!(c.canvas.qp[8 * c.canvas.cols + 8], 0);
 }
 
@@ -1086,65 +1089,69 @@ fn fps_gap_on_local_updates_triggers_regions_and_stays_within_stream_budget() {
 }
 
 #[test]
-fn intermittent_updates_and_idle_refinements_do_not_starve_or_evict_regions() {
-    let scene = Scene::new();
-    let mut c = RegionCoder::new(W as u16, H as u16, true);
-    let first = scene.drag(0);
-    let idr = encode(c.plan(None, first.view(), false, 80_000, 0, false));
-    c.finish(idr, &au(80_000), true).unwrap();
-    c.commit(1);
+fn intermittent_updates_try_regions_and_refinements_are_paid_for() {
+    // What was sent again sharp counts: for no more than plain pictures cost in all, region updates
+    // stay.
+    for (refined, mode) in [(60_000, Mode::Regions), (300_000, Mode::Plain)] {
+        let scene = Scene::new();
+        let mut c = RegionCoder::new(W as u16, H as u16, true);
+        let first = scene.drag(0);
+        let idr = encode(c.plan(None, first.view(), false, 80_000, 0, false));
+        c.finish(idr, &au(80_000), true).unwrap();
+        c.commit(1);
 
-    // 10 fps intermittent drag (< 8 frames per 500 ms): window keeps accumulating past 500 ms and
-    // switches once 8 frames are observed.
-    let mut prev = first;
-    let mut now = 0;
-    let mut id = 1;
-    for t in 1..=8 {
-        now += 100_000;
-        let cur = scene.drag(t);
-        assert_eq!(c.mode(), Mode::Plain);
-        let job = encode(c.plan(Some(prev.view()), cur.view(), false, 80_000, now, false));
-        let key = job.key;
-        c.finish(job, &au(40_000), key).unwrap();
-        id += 1;
-        c.commit(id);
-        prev = cur;
-    }
-    now += 100_000;
-    let cur = scene.drag(9);
-    let step = c.plan(Some(prev.view()), cur.view(), false, 80_000, now, false);
-    assert_eq!(c.mode(), Mode::Regions);
-    // Cold-start atlas IDR spike (180 KB) and large QP=14 refinement don't evict region mode.
-    let job = encode(step);
-    assert!(job.atlas.is_some() && job.key);
-    c.finish(job, &au(180_000), true).unwrap();
-    id += 1;
-    c.commit(id);
-    prev = cur;
-
-    now += REFINE_AFTER_US + 10_000;
-    if let Step::Encode(ref_job) = c.refine(prev.view(), 80_000, now, false) {
-        let key = ref_job.key;
-        c.finish(ref_job, &au(300_000), key).unwrap();
-        id += 1;
-        c.commit(id);
-    }
-    for t in 10..22 {
-        now += 33_333;
-        let cur = scene.drag(t);
-        match c.plan(Some(prev.view()), cur.view(), false, 80_000, now, false) {
-            Step::Packet(_) | Step::Still => {}
-            Step::Encode(job) => {
-                let key = job.key;
-                c.finish(job, &au(6_000), key).unwrap();
-            }
-            Step::Wait => unreachable!(),
+        // 10 fps intermittent drag (< 8 frames per 500 ms): window keeps accumulating past 500 ms and
+        // switches once 8 frames are observed.
+        let mut prev = first;
+        let mut now = 0;
+        let mut id = 1;
+        for t in 1..=8 {
+            now += 100_000;
+            let cur = scene.drag(t);
+            assert_eq!(c.mode(), Mode::Plain);
+            let job = encode(c.plan(Some(prev.view()), cur.view(), false, 80_000, now, false));
+            let key = job.key;
+            c.finish(job, &au(40_000), key).unwrap();
+            id += 1;
+            c.commit(id);
+            prev = cur;
         }
+        now += 100_000;
+        let cur = scene.drag(9);
+        let step = c.plan(Some(prev.view()), cur.view(), false, 80_000, now, false);
+        assert_eq!(c.mode(), Mode::Regions);
+        // Cold-start atlas IDR spike (180 KB) doesn't evict region mode.
+        let job = encode(step);
+        assert!(job.atlas.is_some() && job.key);
+        c.finish(job, &au(180_000), true).unwrap();
         id += 1;
         c.commit(id);
         prev = cur;
+
+        now += REFINE_AFTER_US + 10_000;
+        if let Step::Encode(ref_job) = c.refine(prev.view(), 80_000, now, false) {
+            let key = ref_job.key;
+            c.finish(ref_job, &au(refined), key).unwrap();
+            id += 1;
+            c.commit(id);
+        }
+        for t in 10..22 {
+            now += 33_333;
+            let cur = scene.drag(t);
+            match c.plan(Some(prev.view()), cur.view(), false, 80_000, now, false) {
+                Step::Packet(_) | Step::Still => {}
+                Step::Encode(job) => {
+                    let key = job.key;
+                    c.finish(job, &au(6_000), key).unwrap();
+                }
+                Step::Wait => unreachable!(),
+            }
+            id += 1;
+            c.commit(id);
+            prev = cur;
+        }
+        assert_eq!(c.mode(), mode, "{refined} bytes sent again");
     }
-    assert_eq!(c.mode(), Mode::Regions);
 }
 
 #[test]
@@ -1217,6 +1224,182 @@ fn typed(t: usize) -> Image {
     image
 }
 
+/// Pictures 100 ms apart, each finished before the next, held to plain pictures ([`Quick`] alone).
+struct Sparse {
+    c: RegionCoder,
+    prev: Option<Image>,
+    canvas: Image,
+    now: u64,
+    id: u32,
+    bytes: u64,
+    regions: u32,
+    plain: u32,
+    /// Plain pictures that waited for a comparison first.
+    late: u32,
+}
+
+impl Sparse {
+    fn new() -> Self {
+        let mut c = RegionCoder::new(W as u16, H as u16, true);
+        c.chooser.last_switch = Some(u64::MAX / 2);
+        Sparse {
+            c,
+            prev: None,
+            canvas: Image { y: vec![0; W * H], uv: vec![0; W * H / 2] },
+            now: 0,
+            id: 0,
+            bytes: 0,
+            regions: 0,
+            plain: 0,
+            late: 0,
+        }
+    }
+
+    /// `cur` is captured: a plain picture of it would be `plain` bytes, an atlas picture 0.3 a pixel.
+    fn picture(&mut self, cur: Image, plain: usize) {
+        self.now += 100_000;
+        let step = self.c.plan(self.prev.as_ref().map(|p| p.view()), cur.view(), false, 40_000, self.now, false);
+        let (data, atlas) = match step {
+            Step::Still => return,
+            Step::Wait => panic!("a wait with nothing in flight"),
+            Step::Packet(data) => (data, None),
+            Step::Encode(job) => {
+                let atlas = job.atlas.map(|(w, h)| {
+                    let (w, h) = (w as usize, h as usize);
+                    let (mut y, mut uv) = (vec![0; w * h], vec![0; w * h / 2]);
+                    assert!(self.c.pack(&job, cur.view(), &mut y, w, &mut uv, w));
+                    (y, uv, w)
+                });
+                let size = if atlas.is_some() { job.pixels as usize * 3 / 10 } else { plain };
+                let key = job.key;
+                self.late += (atlas.is_none() && !job.estimate && !key) as u32;
+                let p = self.c.finish(job, &au(size), key).unwrap();
+                if !p.region {
+                    self.bytes += p.data.len() as u64;
+                    self.plain += 1;
+                    self.id += 1;
+                    self.c.commit(self.id);
+                    self.canvas = Image { y: cur.y.clone(), uv: cur.uv.clone() };
+                    self.prev = Some(cur);
+                    return;
+                }
+                (p.data, atlas)
+            }
+        };
+        self.bytes += data.len() as u64;
+        self.regions += 1;
+        self.id += 1;
+        apply(&mut self.canvas, &data, self.id, atlas.as_ref().map(|(y, uv, w)| (&y[..], &uv[..], *w)), &cur);
+        assert!(self.canvas.y == cur.y && self.canvas.uv == cur.uv, "canvas differs after picture {}", self.id);
+        self.c.commit(self.id);
+        self.prev = Some(cur);
+    }
+
+    /// Packets since the last call: region updates and plain pictures, and their bytes.
+    fn take(&mut self) -> (u32, u32, u64) {
+        (std::mem::take(&mut self.regions), std::mem::take(&mut self.plain), std::mem::take(&mut self.bytes))
+    }
+}
+
+#[test]
+fn small_changes_on_a_quiet_screen_skip_the_full_size_encoder() {
+    let mut sim = Sparse::new();
+    sim.picture(typed(0), 100_000);
+    // Plain pictures while they still sharpen the screen. The rate control first makes up for the
+    // IDR with small ones: not quiet yet.
+    let sizes = [1_800, 3_000, 35_000, 60_000, 20_000, 3_100, 3_000, 3_050, 2_950];
+    for (t, size) in sizes.into_iter().enumerate() {
+        sim.picture(typed(t + 1), size);
+    }
+    assert_eq!(sim.take().0, 0);
+    for t in 10..50 {
+        sim.picture(typed(t), 3_000);
+    }
+    let (regions, plain, bytes) = sim.take();
+    assert!((regions, plain) == (40, 0) && bytes < 40 * 3_000 / 2, "{regions} regions, {plain} plain, {bytes} bytes");
+    assert_eq!(sim.c.mode(), Mode::Plain);
+
+    // The whole screen changes, then the first small ones sharpen it.
+    let mut new = Image::new();
+    new.noise(0, 0, W, H, 99);
+    sim.picture(new, 400_000);
+    sim.picture(typed(50), 400_000);
+    for (t, size) in sizes.into_iter().enumerate() {
+        sim.picture(typed(51 + t), size);
+    }
+    assert_eq!(sim.take().0, 0);
+    sim.picture(typed(61), 3_000);
+    assert_eq!(sim.take().0, 1);
+
+    // Pictures that never get small (a high rate) count as sharp after a while.
+    let mut new = Image::new();
+    new.noise(0, 0, W, H, 98);
+    sim.picture(new, 400_000);
+    sim.picture(typed(0), 400_000);
+    for t in 1..30 {
+        sim.picture(typed(t), 30_000);
+    }
+    let (regions, plain, _) = sim.take();
+    assert!(regions > 0 && plain >= QUIET_PICTURES, "{regions} regions, {plain} plain");
+}
+
+#[test]
+fn a_larger_change_goes_quick_only_when_it_costs_no_more() {
+    // Menus of 120,000 pixels, one after the other: 36 KB as an atlas picture, and about 73 KB again
+    // sharp.
+    for menu in [30_000, 150_000] {
+        let mut sim = Sparse::new();
+        sim.picture(typed(0), 100_000);
+        sim.take();
+        let (mut sent, mut alone, mut quick) = (0, 0, 0);
+        for t in 1..200 {
+            let mut image = typed(t);
+            image.noise(900, 500, 300, 400, t as u32 / 5 + 1);
+            let plain = if t % 5 == 0 { menu } else { 3_000 };
+            sim.picture(image, plain);
+            alone += plain as u64;
+            let (regions, _, bytes) = sim.take();
+            sent += bytes;
+            if t % 5 == 0 {
+                quick += regions;
+                sent += regions as u64 * 120_000 * REFINE_COST_START / 65536;
+                sim.c.quick.again += regions as u64 * 120_000;
+                // What the plain picture of one costs isn't known before the first.
+                assert!(t > 5 || regions == 0);
+            }
+            // An atlas picture that cost more than it was taken for is made up for after it.
+            let owed = -sim.c.quick.credit.min(0) as u64;
+            assert!(sent <= alone + owed.min(15_000), "menus of {menu} bytes: {sent} of {alone} after {t}, {owed} owed");
+        }
+        // The dearer ones only now and then, from what typing saved.
+        assert!(if menu == 150_000 { quick >= 34 } else { quick < 12 }, "{quick} of 39 menus of {menu} bytes");
+    }
+}
+
+#[test]
+fn changes_that_never_pay_go_straight_to_the_encoder() {
+    let mut sim = Sparse::new();
+    for t in 0..15 {
+        sim.picture(typed(t), if t == 0 { 100_000 } else { 3_000 });
+    }
+    assert!(sim.take().0 > 5);
+    // Noise of 120,000 pixels, far cheaper as a plain picture: compared first twice at most, then
+    // while it is encoded.
+    let noisy = |t: usize| { let mut i = typed(15); i.noise(900, 500, 300, 400, t as u32); i };
+    for t in 0..40 {
+        sim.picture(noisy(t), 12_000);
+    }
+    assert_eq!((sim.late, sim.take().0), (QUICK_MISSES, 0));
+    // Typing again: one plain picture, then region updates.
+    for t in 16..26 {
+        let mut image = noisy(39);
+        image.noise(100 + t * 8, 100, 8, 16, t as u32);
+        sim.picture(image, 3_000);
+    }
+    let (regions, plain, _) = sim.take();
+    assert_eq!((regions, plain, sim.late), (9, 1, QUICK_MISSES));
+}
+
 #[test]
 fn no_atlas_before_their_encoders_are_ready() {
     let mut sim = Sim::new();
@@ -1229,4 +1412,23 @@ fn no_atlas_before_their_encoders_are_ready() {
     sim.c.atlases_ready(true);
     sim.run(60, wide, 100, 60_000);
     assert!(sim.regions > 30 && sim.plain < 30, "{} regions, {} plain", sim.regions, sim.plain);
+}
+
+#[test]
+fn small_pictures_for_want_of_bits_are_no_quiet_screen() {
+    let mut c = RegionCoder::new(W as u16, H as u16, true);
+    let (mut prev, mut id) = (typed(0), 1);
+    let job = encode(c.plan(None, prev.view(), false, 2_000, 0, false));
+    c.finish(job, &au(30_000), true).unwrap();
+    c.commit(id);
+    // 2 Mbit/s at 60 pictures a second: 4 KB each is all there is.
+    for t in 1..6 {
+        let cur = typed(t);
+        let job = encode(c.plan(Some(prev.view()), cur.view(), false, 2_000, t as u64 * 16_667, false));
+        assert!(job.video && job.atlas.is_none(), "picture {t}");
+        c.finish(job, &au(4_000), false).unwrap();
+        id += 1;
+        c.commit(id);
+        prev = cur;
+    }
 }

@@ -813,7 +813,7 @@ pub unsafe extern "C" fn uulan_hs_region_estimate(id: u64, prev: *const UulanNv1
     let mut g = c.regions.lock().unwrap();
     if let Some(Regions { coder: Some(coder), .. }) = g.as_mut() {
         if coder.size() == (w, h) {
-            coder.estimate(plan, cur);
+            coder.estimate(plan, cur, uulan_core::net::now_us());
         }
     }
 }
