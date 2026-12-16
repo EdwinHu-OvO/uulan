@@ -934,6 +934,66 @@ fn blurred_blocks_are_sent_again_sharp_once_they_stop_changing() {
 }
 
 #[test]
+fn a_short_drag_from_a_settled_canvas_repairs_both_planes() {
+    // After a pause the viewer starts with a sharp canvas. A single move can
+    // copy a different dithering pattern, even without a new atlas picture.
+    let a = Image { y: vec![43; W * H], uv: vec![128; W * H / 2] };
+    let mut b = Image { y: a.y.clone(), uv: a.uv.clone() };
+    for row in (64..192).step_by(4) {
+        for x in (96..352).step_by(4) {
+            b.y[row * W + x] += 1;
+            b.uv[(row / 2) * W + x] -= 1;
+            b.uv[(row / 2) * W + x + 1] += 1;
+        }
+    }
+    let mut c = regions_coder();
+    let mut id = 1;
+    c.full_key = false;
+    c.commit(id);
+    let plan = Plan {
+        route: Route::Moves, tier: Some(0), near: true, copies: vec![],
+        moves: vec![regions::Move { src_x: 64, src_y: 32, dst: Rect { x: 96, y: 64, w: 256, h: 128 } }],
+    };
+    let mut canvas = a;
+    let step = c.decide(Some(plan), b.view(), 80_000, 10_000);
+    assert_eq!(lossy(&mut c, step, &mut canvas, &b, &mut id, 0), Some((Route::Moves as u8, false)));
+    assert!(canvas.y != b.y && canvas.uv != b.uv);
+    assert!(c.refine_due(10_000).is_some());
+    assert_eq!(c_refine(&mut c, &b, 100_000), Step::Still);
+    let step = c_refine(&mut c, &b, 250_000);
+    lossy(&mut c, step, &mut canvas, &b, &mut id, 0);
+    assert!(canvas.y == b.y && canvas.uv == b.uv);
+    assert_eq!(c.refine_due(250_000), None);
+}
+
+#[test]
+fn overlapping_plans_keep_their_own_motion_accuracy() {
+    let a = Image::new();
+    let mut c = started(&a);
+    c.canvas.clear();
+    let plan = |near, x| Plan {
+        route: Route::Moves, tier: Some(0), near, copies: vec![],
+        moves: vec![regions::Move { src_x: 0, src_y: 0, dst: Rect { x, y: 0, w: 32, h: 32 } }],
+    };
+    // A ready packet can wait behind an atlas job. Its inexact move must
+    // not change the quality of the earlier job's exact move.
+    let mut first = plan(false, 64);
+    first.route = Route::Atlas;
+    first.tier = Some(2);
+    first.copies.push(regions::Move { src_x: 0, src_y: 0, dst: Rect { x: 256, y: 64, w: 256, h: 128 } });
+    let first = encode(c.decide(Some(first), a.view(), 80_000, 10_000));
+    let second = encode(c.decide_after(Some(plan(true, 128)), a.view(), 80_000, 20_000, Some(&first)));
+    assert!(second.ready());
+    c.finish(first, &[0, 0, 1, 5], true).unwrap();
+    c.commit(2);
+    c.finish(second, &[], false).unwrap();
+    c.commit(3);
+    c.sent();
+    assert_eq!(c.canvas.qp[64 / 8], 0);
+    assert!(c.canvas.qp[128 / 8] > REFINE_QP);
+}
+
+#[test]
 fn a_dithered_window_is_exact_again_once_it_stands_still() {
     // Dragged 60 steps, dithered by the place on the screen: moved all the same, nearly right, and
     // sent again when it stands still.

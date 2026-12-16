@@ -37,7 +37,7 @@
 //! it was sent at) and, once a blurred block has stopped changing, sends it again sharp:
 //! [`RegionCoder::refine`], on the platform's timer ([`RegionCoder::refine_due`]). A little at a
 //! time while the screen changes elsewhere; all of it at once when a scroll or a drag stops.
-//! What was moved many times over counts as blurred, too: it may differ a little
+//! A move can carry the previous picture's compression error or a different dithering pattern
 //! ([`regions::analyze_near`]).
 
 use uulan_core::regions::{self, Nv12, Plan, Rect, Route};
@@ -105,8 +105,9 @@ const ATLAS_COST_CAREFUL: u64 = 13_000;
 /// What that start counts for (pixels), and the pictures the measured cost is averaged over.
 const LEARN_START: f64 = 100_000.0;
 const LEARN_PICTURES: f64 = 32.0;
-/// A block sent above this QP is sent again at it once it stops changing ([`RegionCoder::refine`]).
-pub const REFINE_QP: u8 = 14;
+/// Restore the one-code variations in shaded backgrounds. At QP 14 the encoder
+/// can still flatten them differently on opposite sides of an atlas seam.
+pub const REFINE_QP: u8 = 4;
 /// What a block the full-size encoder's rate control sent (a masked or a whole picture) counts as.
 const RATE_CONTROLLED: u8 = 51;
 /// How long a blurred block must stay the same before it is sent again.
@@ -129,11 +130,8 @@ const REFINE_EVERY_US: u64 = 100_000;
 const REFINE_LARGE: usize = 64;
 const REFINE_SOON_US: u64 = 150_000;
 const REFINE_SOON_SHARE: u64 = 75;
-/// Captures in a row may move what they take for the same but for dithering: each may be off by a
-/// little (at most a 14th of a level on average). After this many, what moves is sent again once it
-/// stands still...
-const DRIFT_REFINE: u32 = 32;
-/// ...and after this many (10 s at 144 fps) without standing still, all that moves is sent once.
+/// After this many inexact moves without settling (10 s at 144 fps),
+/// require an exact match for one capture to bound cumulative drift.
 const DRIFT_MOST: u32 = 1440;
 /// Refinement's bytes per pixel (× 65536) before any was measured.
 const REFINE_COST_START: u64 = 40_000;
@@ -226,7 +224,7 @@ pub struct Job {
 }
 
 impl Job {
-    fn new(kbps: u32, key: bool, planned_us: u64, header: Option<Vec<u8>>) -> Self {
+    fn new(kbps: u32, key: bool, planned_us: u64, plan: Option<PlanBytes>) -> Self {
         Self {
             atlas: None,
             second: None,
@@ -235,7 +233,7 @@ impl Job {
             qp: 0,
             close: Vec::new(),
             stream_kbps: kbps,
-            plan: header.map(|header| PlanBytes { header }),
+            plan,
             pixels: 0,
             video: false,
             estimate: false,
@@ -268,6 +266,15 @@ pub struct Packet {
 #[derive(Debug, PartialEq, Eq)]
 struct PlanBytes {
     header: Vec<u8>,
+    // Local to this job: a second plan can be in flight before this one commits.
+    near: bool,
+}
+
+struct SentRegion {
+    packet: Vec<u8>,
+    qp: u8,
+    near: bool,
+    now_us: u64,
 }
 
 struct Track {
@@ -295,7 +302,7 @@ pub struct RegionCoder {
     chooser: Chooser,
     canvas: Canvas,
     /// The region packet sent last, its blocks' QP and when, until `canvas` knows ([`Self::sent`]).
-    unmarked: Option<(Vec<u8>, u8, u64)>,
+    unmarked: Option<SentRegion>,
     quick: Quick,
     /// Atlas encoders can be had at once ([`Self::atlases_ready`]).
     ready: bool,
@@ -367,8 +374,7 @@ struct Canvas {
     /// left blurred ([`REFINE_LARGE`]).
     moved: u64,
     soon: bool,
-    /// Captures since it was last all exact or sharp that moved something inexactly
-    /// ([`DRIFT_REFINE`]).
+    /// Captures that moved something inexactly since the last repair.
     drift: u32,
 }
 
@@ -612,7 +618,7 @@ impl RegionCoder {
             Route::Moves => Some(plan.header(base, self.w, self.h)),
             _ => regions::inline(&plan, cur, base),
         };
-        if self.canvas.drift > DRIFT_REFINE && self.canvas.blurred == 0 || !self.near() {
+        if self.canvas.blurred == 0 || !self.near() {
             self.canvas.drift = 0;
         }
         self.canvas.drift += plan.near as u32;
@@ -629,9 +635,9 @@ impl RegionCoder {
         if let Some(bytes) = packet {
             if prior.is_some() {
                 // Ready before its base: queue it in the same FIFO, without calling the encoder.
-                return Step::Encode(Job::new(kbps, false, now_us, Some(bytes)));
+                return Step::Encode(Job::new(kbps, false, now_us, Some(PlanBytes { header: bytes, near: plan.near })));
             }
-            self.packet(&bytes, now_us);
+            self.packet(&bytes, plan.near, now_us);
             return Step::Packet(bytes);
         }
         if plan.route == Route::Full {
@@ -651,10 +657,10 @@ impl RegionCoder {
     }
 
     /// A moves or inline packet goes out.
-    fn packet(&mut self, data: &[u8], now_us: u64) {
+    fn packet(&mut self, data: &[u8], near: bool, now_us: u64) {
         self.stats.add(data[16], data.len());
         self.count_update(data.len(), data.len(), data.len(), now_us);
-        self.unmarked = Some((data.to_vec(), 0, now_us));
+        self.unmarked = Some(SentRegion { packet: data.to_vec(), qp: 0, near, now_us });
     }
 
     /// Advance LRU in the same order as the viewer, independent of callback order.
@@ -743,7 +749,7 @@ impl RegionCoder {
                 let second = b.dimensions(self.w, self.h).unwrap();
                 if !self.retry.iter().any(|&(s, _)| s == first || s == second) {
                     let header = a.paired_header(&b, base, self.w, self.h);
-                    let mut job = Job::new(kbps, false, now_us, Some(header));
+                    let mut job = Job::new(kbps, false, now_us, Some(PlanBytes { header, near: plan.near }));
                     let canvas = (self.w, self.h);
                     job.atlas = Some(first);
                     job.kbps = atlas_kbps(kbps, first, canvas);
@@ -764,7 +770,7 @@ impl RegionCoder {
         }
         let header = plan.header(base, self.w, self.h);
         let atlas = if plan.route == Route::Atlas { plan.dimensions(self.w, self.h) } else { None };
-        let mut job = Job::new(kbps, self.full_key, now_us, Some(header));
+        let mut job = Job::new(kbps, self.full_key, now_us, Some(PlanBytes { header, near: plan.near }));
         job.refine = refine;
         match atlas {
             Some(size) if !self.retry.iter().any(|&(s, _)| s == size) => {
@@ -811,7 +817,7 @@ impl RegionCoder {
                 self.stats.add(Route::Inline as u8, bytes.len());
                 self.stats.refined.0 += 1;
                 self.stats.refined.1 += bytes.len() as u64;
-                self.unmarked = Some((bytes.clone(), 0, now_us));
+                self.unmarked = Some(SentRegion { packet: bytes.clone(), qp: 0, near: false, now_us });
                 self.canvas.spent(bytes.len() as u64, kbps, now_us);
                 self.count_refined(bytes.len());
                 return Step::Packet(bytes);
@@ -1039,8 +1045,8 @@ impl RegionCoder {
             }
         }
         if job.ready() {
-            let data = job.plan.unwrap().header;
-            self.packet(&data, job.planned_us);
+            let PlanBytes { header: data, near } = job.plan.unwrap();
+            self.packet(&data, near, job.planned_us);
             return Some(Packet { data, key: false, region: true });
         }
         if job.key && !key {
@@ -1106,7 +1112,7 @@ impl RegionCoder {
                 self.settle(&job, au.len() as u64, key);
                 Some(Packet { data: au.to_vec(), key, region: false })
             }
-            Some(PlanBytes { header }) => {
+            Some(PlanBytes { header, near }) => {
                 let mut header = header.clone();
                 if key {
                     header[17] |= 1;
@@ -1126,7 +1132,7 @@ impl RegionCoder {
                 // A refinement that went masked is no sharper than what the viewer has.
                 let qp = if job.atlas.is_some() { job.qp } else { RATE_CONTROLLED };
                 if job.atlas.is_some() || !job.refine {
-                    self.unmarked = Some((header.clone(), qp, job.planned_us));
+                    self.unmarked = Some(SentRegion { packet: header.clone(), qp, near: *near, now_us: job.planned_us });
                 }
                 Some(Packet { data: header, key: false, region: true })
             }
@@ -1175,8 +1181,8 @@ impl RegionCoder {
     /// After a region packet was handed over: notes what it did to the viewer's canvas (up to half
     /// a millisecond the packet needn't wait for; done with the next picture otherwise).
     pub fn sent(&mut self) {
-        if let Some((packet, qp, at)) = self.unmarked.take() {
-            self.canvas.mark(&packet, self.w, self.h, qp, at);
+        if let Some(sent) = self.unmarked.take() {
+            self.canvas.mark(sent, self.w, self.h);
         }
     }
 
@@ -1301,19 +1307,20 @@ impl Canvas {
         self.changed[i] = (now_us / 1000) as u32;
     }
 
-    /// The viewer pasted `packet` (a region packet as sent, on a `w`×`h` canvas): its copies are
-    /// as sharp as `qp` now, its moves as the blocks they came from (or not quite: `drift`).
-    fn mark(&mut self, packet: &[u8], w: u16, h: u16, qp: u8, now_us: u64) {
+    /// The viewer pasted this packet. Even one inexact move can leave a visible
+    /// step on a smooth gradient. Exact moves inherit only their source quality.
+    fn mark(&mut self, sent: SentRegion, w: u16, h: u16) {
+        let SentRegion { packet, qp, near, now_us } = sent;
         let Some(base) = packet.get(4..8) else { return };
         let base = u32::from_le_bytes(base.try_into().unwrap());
-        let Some(update) = regions::Update::decode(packet, (w as u32, h as u32), base.wrapping_add(1)) else { return };
+        let Some(update) = regions::Update::decode(&packet, (w as u32, h as u32), base.wrapping_add(1)) else { return };
         // Moves read the canvas as it was before the packet.
         let mut moved = Vec::new();
         for m in &update.plan.moves {
             let (dx, dy) = (m.src_x as i64 - m.dst.x as i64, m.src_y as i64 - m.dst.y as i64);
             for (i, r) in blocks(self.cols, m.dst) {
                 let (x, y) = (r.x as i64 + dx, r.y as i64 + dy);
-                let mut worst = if self.drift > DRIFT_REFINE { REFINE_QP + 1 } else { 0 };
+                let mut worst = if near { REFINE_QP + 1 } else { 0 };
                 for by in y / 8..=(y + r.h as i64 - 1) / 8 {
                     for bx in x / 8..=(x + r.w as i64 - 1) / 8 {
                         worst = worst.max(self.qp[by as usize * self.cols + bx as usize]);

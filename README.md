@@ -75,8 +75,9 @@
 
 ### 采集
 
-- **Mac** 在屏幕刷新率和连接初始帧率都超过 60 时，优先用 CGDisplayStream 采集 4:2:0 画面，
-  减轻拖动窗口时 WindowServer 的负担。打开隐私屏、使用 4:4:4 或系统不支持这个接口时，
+- **Mac** 在屏幕刷新率和连接初始帧率都超过 60 时，优先用 CGDisplayStream 采集 10 位 RGB，
+  减轻拖动窗口时 WindowServer 的负担。Metal 用固定的有序抖动将画面转成 8 位 4:2:0，
+  减轻半透明背景的色带，静止画面不会因抖动而反复变化。打开隐私屏、使用 4:4:4 或转换不可用时，
   由 ScreenCaptureKit（SCK）采集。设置环境变量 `UULAN_CAPTURE=sck` 可以切回原来的采集方式。
   两条路径都能把 IOSurface 直接交给 VideoToolbox。流比屏幕小的时候，先按全尺寸采集，
   再用 Metal 做面积平均缩小，保留 HiDPI 文字细节。

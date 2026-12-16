@@ -214,8 +214,8 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                 guard let source = DisplayStream(display: displayID, width: cfg.width, height: cfg.height,
                                                  cursor: cfg.showsCursor, queue: queue, frame: { [weak self] pb, time in
                     self?.displayFrame(pb, time: time, epoch: epoch)
-                }, interrupted: { [weak self] stopped in
-                    self?.configQueue.async { [weak self] in self?.displayInterrupted(epoch: epoch, stopped: stopped) }
+                }, interrupted: { [weak self] reason in
+                    self?.configQueue.async { [weak self] in self?.displayInterrupted(epoch: epoch, reason: reason) }
                 }) else { throw HostError.capture("CGDisplayStream unavailable") }
                 try activate(source, filter: filter, cfg: cfg, hz: hz)
                 configQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
@@ -336,7 +336,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         let format = cfg.pixelFormat == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
             ? "444v" : (cfg.pixelFormat == kCVPixelFormatType_32BGRA ? "BGRA" : "420v")
-        let backend = source == nil ? "ScreenCaptureKit" : "CGDisplayStream"
+        let backend = source == nil ? "ScreenCaptureKit" : "CGDisplayStream (RGB10)"
         log("capture: display \(displayID) (\(hz)Hz) -> \(cfg.width)x\(cfg.height) @\(activeFps)fps \(format) " +
             "via \(backend), pacing=\(pace ? "fractional" : "source"), cursor in video=\(cfg.showsCursor), audio=\(cfg.capturesAudio)")
     }
@@ -659,19 +659,27 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let missing = lastFrameArrivalUs == 0
         lock.unlock()
         guard missing else { return }
+        fallbackFromDisplayStream()
+    }
+
+    private func fallbackFromDisplayStream() {
         log("capture: no usable CGDisplayStream frame, falling back to ScreenCaptureKit")
         preferDisplayStream = false
         stopSources()
         restart(attempt: 1)
     }
 
-    private func displayInterrupted(epoch: UInt64, stopped: Bool) {
+    private func displayInterrupted(epoch: UInt64, reason: DisplayStream.Interruption) {
         guard sessionEpoch == epoch, displayStream != nil else { return }
+        if reason == .conversionFailed {
+            fallbackFromDisplayStream()
+            return
+        }
         // There is no error code. Never re-open a stream stopped on an active
         // display: the user may have ended sharing in the system menu.
         let offline = CGDisplayIsOnline(displayID) == 0 || CGDisplayIsActive(displayID) == 0 || CGDisplayIsAsleep(displayID) != 0
         // A blank frame alone need not mean a disconnect (e.g. a transient blank).
-        if stopped || offline { sourcesEnded(userStopped: !offline) }
+        if reason == .stopped || offline { sourcesEnded(userStopped: !offline) }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
