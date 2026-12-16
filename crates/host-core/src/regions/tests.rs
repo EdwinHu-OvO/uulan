@@ -184,6 +184,158 @@ fn needs(a: &Image, b: &Image) -> (u16, u16) {
     encode(started(a).plan(Some(a.view()), b.view(), false, 80_000, 0, false)).atlas.unwrap()
 }
 
+fn next_region(c: &mut RegionCoder, prev: &Image, cur: &Image, now: u64, prior: Option<&Job>) -> Job {
+    assert_eq!(c.begin(true, false, 80_000, now, prior.is_some_and(|j| !j.region())), None);
+    let plan = analyze(true, prev.view(), cur.view());
+    encode(c.decide_after(plan, cur.view(), 80_000, now, prior))
+}
+
+#[test]
+fn two_atlases_one_idr_and_only_committed_bases() {
+    let a = Image::new();
+    let mut b = Image::new();
+    b.noise(64, 64, 400, 300, 17);
+    let mut d = Image::new();
+    d.noise(64, 64, 400, 300, 18);
+    let mut c = started(&a);
+    let first = next_region(&mut c, &a, &b, 10_000, None);
+    let second = next_region(&mut c, &b, &d, 20_000, Some(&first));
+    assert!(first.atlas.is_some() && first.key);
+    assert_eq!((second.atlas, second.key), (first.atlas, false));
+    assert_eq!(c.base, Some(1));
+    assert_eq!(c.refine(b.view(), 80_000, 500_000, true), Step::Wait);
+    for (i, job) in [first, second].into_iter().enumerate() {
+        let id = i as u32 + 2;
+        let p = c.finish(job, &[0, 0, 1, 5], i == 0).unwrap();
+        let update = regions::Update::decode(&p.data, (W as u32, H as u32), id).unwrap();
+        assert_eq!(update.intra, i == 0);
+        assert_eq!(c.canvas.changed[8 * c.canvas.cols + 8], (i as u32 + 1) * 10);
+        c.commit(id);
+    }
+}
+
+#[test]
+fn two_tracks_commit_as_one_and_share_the_provisional_base() {
+    let a = Image::new();
+    let mut b = Image::new();
+    let mut d = Image::new();
+    b.noise(64, 64, 1280, 800, 17);
+    d.noise(64, 64, 1280, 800, 18);
+    let single = next_region(&mut started(&a), &a, &b, 10_000, None);
+    assert_eq!(single.atlas, Some((1536, 1024)));
+    assert!(single.second.is_none());
+    let mut c = started(&a).with_dual_atlas(true);
+    let first = next_region(&mut c, &a, &b, 10_000, None);
+    let second = next_region(&mut c, &b, &d, 20_000, Some(&first));
+    assert_eq!(first.atlas, Some((1024, 768)));
+    let other = first.second.as_ref().unwrap();
+    assert_eq!(other.size, (768, 512));
+    assert!(first.key && other.key);
+    assert!(!second.key && !second.second.as_ref().unwrap().key);
+    assert_eq!(c.base, Some(1));
+    for (i, job) in [first, second].into_iter().enumerate() {
+        let id = i as u32 + 2;
+        let key = i == 0;
+        let au = [0, 0, 1, 38, 1];
+        let extra = [0, 0, 0, 1, 38, 1];
+        let p = c.finish_parts(job, &au, key, Some((&extra, key))).unwrap();
+        let update = regions::Update::decode(&p.data, (W as u32, H as u32), id).unwrap();
+        let tail = update.second.unwrap();
+        assert!(update.plan.copies.len() <= 10);
+        assert_eq!((update.intra, tail.intra), (key, key));
+        assert_eq!((update.data, tail.data), (au.as_slice(), extra.as_slice()));
+        assert_eq!(c.canvas.changed[8 * c.canvas.cols + 8], (i as u32 + 1) * 10);
+        assert_eq!(c.canvas.changed[107 * c.canvas.cols + 167], (i as u32 + 1) * 10);
+        c.commit(id);
+    }
+}
+
+#[test]
+fn paired_track_failure_never_commits_half_a_picture() {
+    let a = Image::new();
+    let mut b = Image::new();
+    b.noise(64, 64, 1280, 800, 17);
+    let mut c = started(&a).with_dual_atlas(true);
+    let first = next_region(&mut c, &a, &b, 10_000, None);
+    let au = [0, 0, 1, 38, 1];
+    assert!(c.finish_parts(first, &au, true, Some((&au, false))).is_none());
+    assert!(c.tracks.is_empty());
+    assert_eq!(c.base, Some(1));
+    let mut retry = next_region(&mut c, &a, &b, 20_000, None);
+    assert!(retry.key && retry.second.as_ref().unwrap().key);
+    c.unavailable(&mut retry, 20_000);
+    assert!(retry.second.is_none() && retry.atlas.is_none());
+    let p = c.finish(retry, &au, false).unwrap();
+    let update = regions::Update::decode(&p.data, (W as u32, H as u32), 2).unwrap();
+    assert_eq!(update.plan.route, Route::Masked);
+    assert!(update.plan.copies.iter().all(|m| (m.src_x, m.src_y) == (m.dst.x, m.dst.y)));
+    assert_eq!(pixels(&update.plan), 1280 * 800);
+}
+
+#[test]
+fn ready_packet_waits_for_its_base_even_across_id_wrap() {
+    let a = Image::new();
+    let mut b = Image::new();
+    b.noise(64, 64, 400, 300, 17);
+    let mut d = Image { y: b.y.clone(), uv: b.uv.clone() };
+    d.noise(64, 64, 8, 8, 19);
+    let mut c = started(&a);
+    c.commit(u32::MAX);
+    let first = next_region(&mut c, &a, &b, 10_000, None);
+    let second = next_region(&mut c, &b, &d, 20_000, Some(&first));
+    assert!(second.ready());
+    assert_eq!(c.take_stats().packets[Route::Inline as usize], 0);
+    let p = c.finish(first, &[0, 0, 1, 5], true).unwrap();
+    assert!(regions::Update::decode(&p.data, (W as u32, H as u32), 0).is_some());
+    c.commit(0);
+    let p = c.finish(second, &[], false).unwrap();
+    assert!(regions::Update::decode(&p.data, (W as u32, H as u32), 1).is_some());
+    assert_eq!(c.take_stats().packets[Route::Inline as usize], 1);
+    assert_eq!(c.canvas.qp[8 * c.canvas.cols + 8], 0);
+}
+
+#[test]
+fn a_callback_during_comparison_uses_the_newly_committed_base() {
+    let a = Image::new();
+    let mut b = Image::new();
+    b.noise(64, 64, 400, 300, 17);
+    let mut d = Image { y: b.y.clone(), uv: b.uv.clone() };
+    d.noise(640, 320, 8, 8, 18);
+    let mut c = started(&a);
+    let first = next_region(&mut c, &a, &b, 10_000, None);
+    assert_eq!(c.begin(true, false, 80_000, 20_000, false), None);
+    let plan = analyze(true, b.view(), d.view());
+    c.finish(first, &[0, 0, 1, 5], true).unwrap();
+    c.commit(2);
+    let Step::Packet(bytes) = c.decide_after(plan, d.view(), 80_000, 20_000, None) else { panic!("expected inline") };
+    let update = regions::Update::decode(&bytes, (W as u32, H as u32), 3).unwrap();
+    assert_eq!(update.plan.route, Route::Inline);
+}
+
+#[test]
+fn lost_atlas_discards_dependent_picture_and_restarts_full() {
+    let a = Image::new();
+    let mut b = Image::new();
+    b.noise(64, 64, 400, 300, 17);
+    let mut d = Image::new();
+    d.noise(64, 64, 1024, 700, 19);
+    let mut c = started(&a);
+    let first = next_region(&mut c, &a, &b, 10_000, None);
+    let second = next_region(&mut c, &b, &d, 20_000, Some(&first));
+    assert_ne!(first.atlas, second.atlas);
+    assert!(c.finish(first, &[0, 0, 1, 5], false).is_none());
+    assert!(c.finish(second, &[0, 0, 1, 5], true).is_none());
+    assert_eq!(c.base, Some(1));
+    c.reset();
+    assert!(c.tracks.is_empty());
+    let recovery = encode(c.plan(Some(b.view()), d.view(), false, 80_000, 30_000, false));
+    assert!(recovery.key && !recovery.region());
+    c.finish(recovery, &[0, 0, 1, 5], true).unwrap();
+    c.commit(2);
+    let resumed = next_region(&mut c, &d, &b, 40_000, None);
+    assert!(resumed.atlas.is_some() && resumed.key);
+}
+
 #[test]
 fn an_open_atlas_one_size_up_takes_a_smaller_picture() {
     let a = Image::new();
@@ -852,4 +1004,203 @@ fn an_idr_is_refined_plain_video_is_not() {
     c.commit(id + 1);
     assert_eq!(c.refine_due(30_000), None);
     assert_eq!(c.refine(a.view(), 80_000, 5_000_000, false), Step::Still);
+}
+
+#[test]
+fn no_priority_switch_when_plain_already_reaches_target_fps() {
+    // Plain hits 100 fps (or encodes every frame of slow 25 fps content on a 144 Hz screen) and
+    // region updates would cost more bits: keep plain video without an unconditional startup trial.
+    let mut full_rate = Chooser::new();
+    full_rate.target_fps = 100;
+    full_rate.stream_kbps = 80_000;
+    for i in 0..60 {
+        let now = i * 10_000;
+        full_rate.tick(now);
+        full_rate.note_offered(1);
+        full_rate.count(20_000, false, now);
+        full_rate.estimated(40_000, false, true);
+    }
+    assert_eq!((full_rate.mode, full_rate.switches), (Mode::Plain, 0));
+
+    let mut slow_content = Chooser::new();
+    slow_content.target_fps = 144;
+    slow_content.stream_kbps = 80_000;
+    for i in 0..20 {
+        let now = i * 40_000;
+        slow_content.tick(now);
+        slow_content.note_offered(1);
+        slow_content.count(20_000, false, now);
+        slow_content.estimated(40_000, false, true);
+    }
+    assert_eq!((slow_content.mode, slow_content.switches), (Mode::Plain, 0));
+}
+
+#[test]
+fn fps_gap_on_local_updates_triggers_regions_and_stays_within_stream_budget() {
+    let mut c = Chooser::new();
+    c.target_fps = 144;
+    c.stream_kbps = 80_000;
+    let mut full_video = Chooser::new();
+    full_video.target_fps = 144;
+    full_video.stream_kbps = 80_000;
+
+    // 4K plain video manages only ~80 fps (1 frame per 12.5 ms) while capture offers ~144 fps
+    // (roughly 2 captures per plain step). Local window drag switches early; full-screen video
+    // (`local = false`) stays on plain video.
+    for (chooser, local) in [(&mut c, true), (&mut full_video, false)] {
+        for i in 0..8 {
+            let now = i * 12_500;
+            chooser.tick(now);
+            chooser.note_offered(2);
+            chooser.count(25_000, false, now); // ~16 Mbit/s at 80 fps
+            chooser.estimated(32_000, !local, local); // ~20.5 Mbit/s > plain, but well under 80 Mbit/s
+        }
+        chooser.tick(100_000);
+    }
+    assert_eq!(full_video.mode, Mode::Plain);
+    assert_eq!(c.mode, Mode::Regions);
+
+    // Region updates deliver 144 fps (~6.94 ms) at ~28 Mbit/s (> plain's 16 Mbit/s, <= 80 Mbit/s):
+    // kept because they close the FPS gap within the stream budget.
+    let mut now = 100_000;
+    for _ in 0..160 {
+        now += 7_000;
+        c.note_offered(1);
+        c.count(24_500, false, now);
+        c.tick(now);
+    }
+    assert_eq!(c.mode, Mode::Regions);
+
+    // Blowing past the stream's 80 Mbit/s budget (5.25 MB per 500 ms window) returns to plain
+    // video immediately, without banking unused link ceiling as burst credit.
+    for _ in 0..5 {
+        now += 7_000;
+        c.note_offered(1);
+        c.count(1_200_000, false, now);
+        c.tick(now);
+    }
+    assert_eq!(c.mode, Mode::Plain);
+}
+
+#[test]
+fn intermittent_updates_and_idle_refinements_do_not_starve_or_evict_regions() {
+    let scene = Scene::new();
+    let mut c = RegionCoder::new(W as u16, H as u16, true);
+    let first = scene.drag(0);
+    let idr = encode(c.plan(None, first.view(), false, 80_000, 0, false));
+    c.finish(idr, &au(80_000), true).unwrap();
+    c.commit(1);
+
+    // 10 fps intermittent drag (< 8 frames per 500 ms): window keeps accumulating past 500 ms and
+    // switches once 8 frames are observed.
+    let mut prev = first;
+    let mut now = 0;
+    let mut id = 1;
+    for t in 1..=8 {
+        now += 100_000;
+        let cur = scene.drag(t);
+        assert_eq!(c.mode(), Mode::Plain);
+        let job = encode(c.plan(Some(prev.view()), cur.view(), false, 80_000, now, false));
+        let key = job.key;
+        c.finish(job, &au(40_000), key).unwrap();
+        id += 1;
+        c.commit(id);
+        prev = cur;
+    }
+    now += 100_000;
+    let cur = scene.drag(9);
+    let step = c.plan(Some(prev.view()), cur.view(), false, 80_000, now, false);
+    assert_eq!(c.mode(), Mode::Regions);
+    // Cold-start atlas IDR spike (180 KB) and large QP=14 refinement don't evict region mode.
+    let job = encode(step);
+    assert!(job.atlas.is_some() && job.key);
+    c.finish(job, &au(180_000), true).unwrap();
+    id += 1;
+    c.commit(id);
+    prev = cur;
+
+    now += REFINE_AFTER_US + 10_000;
+    if let Step::Encode(ref_job) = c.refine(prev.view(), 80_000, now, false) {
+        let key = ref_job.key;
+        c.finish(ref_job, &au(300_000), key).unwrap();
+        id += 1;
+        c.commit(id);
+    }
+    for t in 10..22 {
+        now += 33_333;
+        let cur = scene.drag(t);
+        match c.plan(Some(prev.view()), cur.view(), false, 80_000, now, false) {
+            Step::Packet(_) | Step::Still => {}
+            Step::Encode(job) => {
+                let key = job.key;
+                c.finish(job, &au(6_000), key).unwrap();
+            }
+            Step::Wait => unreachable!(),
+        }
+        id += 1;
+        c.commit(id);
+        prev = cur;
+    }
+    assert_eq!(c.mode(), Mode::Regions);
+}
+
+#[test]
+fn transient_spike_and_decayed_multiplier_recover_without_extra_backoff() {
+    let mut c = Chooser::new();
+    let mut now = 0;
+    // Plain at ~24 Mbit/s, shadow estimate ~6 Mbit/s -> switches to Regions.
+    for _ in 0..16 {
+        c.tick(now);
+        c.note_offered(1);
+        c.count(93_750, false, now);
+        c.estimated(23_000, false, true);
+        now += 33_333;
+    }
+    c.tick(now);
+    assert_eq!(c.mode, Mode::Regions);
+
+    // Regions wins its trial window (~6 Mbit/s), then hits a short 64 Mbit/s burst and leaves.
+    for _ in 0..16 {
+        c.note_offered(1);
+        c.count(24_000, false, now);
+        now += 33_333;
+        c.tick(now);
+    }
+    assert_eq!(c.mode, Mode::Regions);
+    for _ in 0..8 {
+        c.note_offered(1);
+        c.count(500_000, false, now);
+        now += 33_333;
+        c.tick(now);
+    }
+    assert_eq!(c.mode, Mode::Plain);
+
+    // Burst already ended before Plain's check window finishes: switches right back without
+    // convicting Regions into exponential backoff.
+    for i in 0..17 {
+        c.note_offered(1);
+        c.count(93_750, false, now);
+        if i > 0 {
+            c.estimated(20_000, false, true);
+        }
+        now += 33_333;
+        c.tick(now);
+    }
+    assert_eq!(c.mode, Mode::Regions);
+    assert_eq!(c.backoff[Mode::Regions as usize], BACKOFF_MIN_US);
+
+    // Also verify `k` decay switches immediately once the decayed guess beats Plain.
+    let mut d = Chooser::new();
+    d.k = 3000;
+    d.next[Mode::Regions as usize] = 4_000_000;
+    let mut t = 4_000_000;
+    for _ in 0..16 {
+        d.tick(t);
+        d.note_offered(1);
+        d.count(100_000, false, t); // ~24 Mbit/s
+        d.estimated(60_000, false, true); // raw ~14.4 Mbit/s; ×3.0 loses, decayed ×1.5 (21.6) wins
+        t += 33_333;
+    }
+    d.tick(t);
+    assert_eq!(d.mode, Mode::Regions);
 }

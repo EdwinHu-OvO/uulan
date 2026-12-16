@@ -383,6 +383,21 @@ impl RegionLog {
         })
     }
 
+    fn dump_atlas(&mut self, (w, h): (u16, u16), data: &[u8]) -> Result<(String, String)> {
+        let Some(d) = &self.dump else { return Ok(("-".into(), "-".into())) };
+        let e = match self.atlases.entry((w, h)) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let file = std::fs::File::create(format!("{d}.atlas-{w}x{h}.hevc"))?;
+                v.insert((std::io::BufWriter::new(file), 0))
+            }
+        };
+        e.0.write_all(data)?;
+        let index = e.1;
+        e.1 += 1;
+        Ok((format!("{w}x{h}"), index.to_string()))
+    }
+
     /// The access unit of the full-size stream in `f`, if any.
     fn frame<'a>(&mut self, f: &'a crate::net::Frame) -> Result<Option<&'a [u8]>> {
         use crate::regions::{Route, Update};
@@ -404,7 +419,8 @@ impl RegionLog {
         self.packets[r].0 += 1;
         self.packets[r].1 += f.data.len() as u64;
         // An inline packet's payload (raw blocks, at most 4 KB) is needed to rebuild the canvas.
-        let header = if route == Route::Inline { &f.data[..] } else { &f.data[..f.data.len() - u.data.len()] };
+        let payload = u.data.len() + u.second.as_ref().map_or(0, |b| b.data.len());
+        let header = if route == Route::Inline { &f.data[..] } else { &f.data[..f.data.len() - payload] };
         let hex: String = header.iter().map(|b| format!("{b:02x}")).collect();
         let (mut full, mut atlas, mut atlas_n) = ("-".to_string(), "-".to_string(), "-".to_string());
         let mut out = None;
@@ -415,18 +431,13 @@ impl RegionLog {
                 out = Some(u.data);
             }
             Route::Atlas => {
-                if let (Some(d), Some((w, h))) = (&self.dump, u.plan.dimensions(self.size.0 as u16, self.size.1 as u16)) {
-                    let e = match self.atlases.entry((w, h)) {
-                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(v) => {
-                            let file = std::fs::File::create(format!("{d}.atlas-{w}x{h}.hevc"))?;
-                            v.insert((std::io::BufWriter::new(file), 0))
-                        }
-                    };
-                    e.0.write_all(u.data)?;
-                    atlas = format!("{w}x{h}");
-                    atlas_n = e.1.to_string();
-                    e.1 += 1;
+                if let Some(size) = u.plan.dimensions(self.size.0 as u16, self.size.1 as u16) {
+                    (atlas, atlas_n) = self.dump_atlas(size, u.data)?;
+                    if let Some(extra) = u.second {
+                        let (second, index) = self.dump_atlas(extra.size, extra.data)?;
+                        atlas += &format!(",{second}");
+                        atlas_n += &format!(",{index}");
+                    }
                 }
             }
             _ => {}

@@ -131,7 +131,7 @@ pub trait HostSession: Send + Sync {
 /// How to open the video pipeline.
 pub struct VideoSpec {
     pub req: (u32, u32),
-    /// HEVC region updates granted (`regions::CAP_REGIONS`, `CAP_TIERS`; 0: plain video). A
+    /// HEVC region updates granted (`regions::CAP_REGIONS`, `CAP_TIERS`, `CAP_DUAL_ATLAS`; 0: plain video). A
     /// platform that sends them sets `VideoInfo::regions` and sends with `FrameOut::send_region`.
     pub regions: u32,
     /// The viewer's window: start at its size.

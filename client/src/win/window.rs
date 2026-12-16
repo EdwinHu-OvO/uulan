@@ -708,6 +708,7 @@ impl Ui {
             video: (info.width, info.height),
             hevc: info.hevc,
             regions: info.regions,
+            dual_atlas: info.dual_atlas,
             fps: info.fps,
             stats: stats.clone(),
             input: input.clone(),

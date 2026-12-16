@@ -17,7 +17,7 @@ pub struct Hello {
     pub viewport: Option<(u32, u32)>,
     /// Trailer: the screen the viewer shows the session on (pixels, scale in percent).
     pub screen: Option<(u16, u16, u16)>,
-    /// Trailer: stream extensions the viewer can take (`regions::CAP_REGIONS`, `CAP_TIERS`).
+    /// Trailer: stream extensions the viewer can take (`regions::CAP_REGIONS`, `CAP_TIERS`, `CAP_DUAL_ATLAS`).
     /// The HelloAck then ends with the ones granted.
     pub stream: Option<u32>,
 }
@@ -68,10 +68,11 @@ impl Hello {
     /// The stream extensions granted: region updates to an HEVC 4:2:0 viewer of a host that
     /// can send them (`caps`: the host's CAP_* bits).
     pub fn grant_stream(&self, caps: u32) -> u32 {
-        use uulan_core::regions::{CAP_REGIONS, CAP_TIERS};
+        use uulan_core::regions::{CAP_DUAL_ATLAS, CAP_REGIONS, CAP_TIERS};
         let asked = self.stream.unwrap_or(0);
         if asked & CAP_REGIONS != 0 && self.hevc && self.flags & F_CHROMA_444 == 0 && caps & CAP_HEVC_REGIONS != 0 {
-            asked & (CAP_REGIONS | CAP_TIERS)
+            let dual = if asked & CAP_TIERS != 0 { CAP_DUAL_ATLAS } else { 0 };
+            asked & (CAP_REGIONS | CAP_TIERS | dual)
         } else {
             0
         }
@@ -201,11 +202,15 @@ mod tests {
         };
         assert_eq!(Hello::parse(&h.encode()), Ok(h.clone()));
         // The stream trailer, with and without a screen.
-        use uulan_core::regions::{CAP_REGIONS, CAP_TIERS};
+        use uulan_core::regions::{CAP_DUAL_ATLAS, CAP_REGIONS, CAP_TIERS};
         for screen in [None, Some((2560, 1440, 200))] {
             let s = Hello { screen, stream: Some(CAP_REGIONS | CAP_TIERS), ..h.clone() };
             assert_eq!(Hello::parse(&s.encode()), Ok(s.clone()));
             assert_eq!(s.grant_stream(CAP_HEVC_REGIONS | CAP_SMALL_PACKETS), CAP_REGIONS | CAP_TIERS);
+            let dual = CAP_REGIONS | CAP_TIERS | CAP_DUAL_ATLAS;
+            assert_eq!(Hello { stream: Some(dual), ..s.clone() }.grant_stream(CAP_HEVC_REGIONS), dual);
+            assert_eq!(Hello { stream: Some(CAP_REGIONS | CAP_DUAL_ATLAS), ..s.clone() }.grant_stream(CAP_HEVC_REGIONS), CAP_REGIONS);
+            assert_eq!(Hello { stream: Some(CAP_DUAL_ATLAS), ..s.clone() }.grant_stream(CAP_HEVC_REGIONS), 0);
             // Not from a host without it, not for H.264 or 4:4:4.
             assert_eq!(s.grant_stream(CAP_SMALL_PACKETS), 0);
             assert_eq!(Hello { hevc: false, ..s.clone() }.grant_stream(CAP_HEVC_REGIONS), 0);

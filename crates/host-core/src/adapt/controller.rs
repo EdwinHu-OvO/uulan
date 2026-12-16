@@ -220,10 +220,12 @@ impl AdaptiveController {
             self.net_clean_secs += 1;
         }
 
-        // 2. Encode-bound: genuine drops (> 5 % superseded), or a sustained queue stall together
-        // with deep in-flight residence (two frames in flight read as ~2x the interval normally).
+        // 2. Encode-bound: genuine drops (> 5 % and at least 4 frames superseded), or a sustained
+        // queue stall together with deep in-flight residence (two frames in flight read as ~2x the
+        // interval normally).
         let superseded = if m.cap_frames >= 10 { m.enc_superseded as f64 / m.cap_frames as f64 } else { 0.0 };
-        let enc_bad = superseded > 0.05
+        let drop_bad = m.enc_superseded >= 4 && superseded > 0.05;
+        let enc_bad = drop_bad
             || (m.enc_queue_p95_us > frame_us.max(10_000) && m.encode_p95_us > frame_us * 180 / 100);
 
         // 3. Decode-bound (viewer side, only when fresh).
@@ -291,16 +293,20 @@ impl AdaptiveController {
             return None;
         }
 
-        // Priority 2: encode-bound drops the frame rate; when the encoder drops frames, straight
-        // to the highest rung at or below what it managed.
+        // Priority 2: encode-bound drops the frame rate; when the encoder drops frames across a
+        // representative window, straight to the highest rung at or below the rate it managed
+        // while captures were actually arriving (an intermittent burst offers fewer frames than
+        // `self.fps` even when the encoder runs much faster than `m.enc_frames`).
         if self.bad_encode >= 2 {
             self.reset_streaks();
             if self.rung == 0 {
                 return None;
             }
             let mut target = self.rung - 1;
-            if superseded > 0.05 {
-                if let Some(fit) = self.ladder.iter().rposition(|&f| f <= m.enc_frames) {
+            if drop_bad && m.cap_frames >= self.fps / 3 {
+                let offered = m.cap_frames.min(self.fps).max(1);
+                let managed = (m.enc_frames as u64 * self.fps as u64 / offered as u64) as u32;
+                if let Some(fit) = self.ladder.iter().rposition(|&f| f <= managed) {
                     target = target.min(fit);
                 }
             }
@@ -322,18 +328,29 @@ impl AdaptiveController {
             return None;
         }
 
-        let is_clean = !net_bad
+        let full_busy = m.enc_frames as f64 >= self.fps as f64 * 0.75;
+        let burst_kept_up = m.cap_frames >= 15
+            && m.enc_frames * 20 >= m.cap_frames * 19
+            && (m.encode_p95_us == 0 || m.encode_p95_us < frame_us * 120 / 100);
+        let healthy = !net_bad
             && !enc_bad
             && !dec_bad
             && m.enc_queue_p95_us < 7_000
             && superseded < 0.01
-            && m.enc_frames as f64 >= self.fps as f64 * 0.75
             && m.decode_p95_us < frame_us * 70 / 100
             && m.queue_p95_us < frame_us * 25 / 100
             && m.drops_net == 0
             && m.drops_decode == 0
             && loss_rate < 0.002;
-        self.clean = if is_clean { self.clean + 1 } else { 0 };
+        if !healthy {
+            self.clean = 0;
+            return None;
+        }
+        if full_busy || (self.rung + 1 < self.ladder.len() && burst_kept_up) {
+            self.clean += 1;
+        } else if m.cap_frames > 0 && m.enc_frames * 20 < m.cap_frames * 19 {
+            self.clean = 0;
+        }
         if self.clean < 6 {
             return None;
         }
@@ -345,7 +362,7 @@ impl AdaptiveController {
                 return Some(r);
             }
         }
-        if self.net_cap_kbps < self.ceiling_kbps && now_us >= self.bitrate_suppress_until_us {
+        if full_busy && self.net_cap_kbps < self.ceiling_kbps && now_us >= self.bitrate_suppress_until_us {
             let step = (self.net_cap_kbps * 5 / 100).clamp(500, 5_000);
             let cand_cap = self.ceiling_kbps.min(self.net_cap_kbps + step);
             let cand = coupled(self.fps, self.ceiling_fps, cand_cap, self.ceiling_kbps, self.floor_kbps);
@@ -366,10 +383,14 @@ impl AdaptiveController {
             return None;
         }
         let next_us = 1_000_000 / self.ladder[self.rung + 1].max(1) as u64;
+        let kept_up = m.enc_frames as f64 >= self.fps as f64 * 0.75
+            || (m.cap_frames >= 15
+                && m.enc_frames * 20 >= m.cap_frames * 19
+                && (m.encode_p95_us == 0 || m.encode_p95_us < next_us * 150 / 100));
         // Gate on throughput and queue pressure; 2.15x leaves room for two frames in flight.
         if !(m.enc_queue_p95_us < 7_000
             && superseded < 0.01
-            && m.enc_frames as f64 >= self.fps as f64 * 0.75
+            && kept_up
             && m.decode_p95_us < next_us * 75 / 100
             && m.encode_avg_us < next_us * 215 / 100)
         {
@@ -526,5 +547,46 @@ mod tests {
             }
         }
         assert_eq!(up.unwrap().new_kbps, 100_000);
+    }
+
+    #[test]
+    fn intermittent_desktop_bursts_do_not_collapse_to_floor_and_can_recover_fps() {
+        let mut c = AdaptiveController::new(3840, 2160, 60, 144, 200_000, 0);
+        let mut t = 5_000_000;
+        // 1-2 transient collisions in a 20-frame burst are ignored.
+        let mut light = busy(20);
+        light.enc_frames = 18;
+        light.enc_superseded = 2;
+        for _ in 0..4 {
+            t += 1_000_000;
+            assert_eq!(c.tick(&light, t), None);
+        }
+        assert_eq!(c.fps(), 144);
+
+        // Half-second active drag (72 of 144 frames offered, 50 encoded = ~100 fps capacity):
+        // drops to 100 fps rather than mistaking 50 partial-second frames for a 48 fps ceiling.
+        let mut half = busy(72);
+        half.enc_frames = 50;
+        half.enc_superseded = 22;
+        t += 1_000_000;
+        assert_eq!(c.tick(&half, t), None);
+        t += 1_000_000;
+        let down = c.tick(&half, t).unwrap();
+        assert_eq!((down.reason, down.new_fps), (REASON_ENCODE, 100));
+
+        // Clean intermittent drags (24 frames/s, interleaved with 12-frame pauses) recover FPS.
+        let burst = busy(24);
+        let pause = busy(12);
+        let mut probed = None;
+        for i in 0..25 {
+            t += 1_000_000;
+            let sample = if i % 3 == 1 { &pause } else { &burst };
+            if let Some(r) = c.tick(sample, t) {
+                probed = Some(r);
+                break;
+            }
+        }
+        let up = probed.expect("fps recovery probe on intermittent desktop");
+        assert_eq!((up.reason, up.new_fps), (REASON_PROBE, 120));
     }
 }

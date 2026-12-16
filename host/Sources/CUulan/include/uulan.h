@@ -168,35 +168,37 @@ typedef struct {
     uint8_t *uv;
     size_t uv_stride;
 } UulanNv12;
-/// What the capture `cur` (w×h) becomes, against `prev` (the capture sent last; NULL none);
-/// `busy`: full-size pictures are still being encoded. 0: nothing to send; 1: a packet went out as
-/// frame `frame_id`; 2: encode, out[10] = atlas w, h (0: the whole capture with the full-size
-/// encoder), kbps, IDR, up to two atlas sizes to close first (w, h; 0 none), the atlas picture's
-/// QP (0: the encoder's rate control at kbps), then whether to call uulan_hs_region_estimate once
-/// the picture is with the encoder; 3: finish the pictures in flight first, then ask again; 4: the
-/// pictures' planes are needed (y may be NULL until then): lock them, then ask again.
+/// Compare cur with the newest submitted source (prev, NULL if none). One thread plans.
+/// Output callbacks may run during comparison. Finish at most two jobs in submission order.
+/// 0: nothing to send; 1: a packet went out as frame_id; 2: encode, out[14] = atlas w, h
+/// (0: full-size encoder), kbps, IDR, two atlas sizes to close (w, h; 0 none), atlas QP
+/// (0: rate control), call uulan_hs_region_estimate, second atlas w, h, kbps, IDR (w = 0 if absent);
+/// 3: wait for the oldest job and retry;
+/// 4: lock the pictures and retry with planes; 5: a queued move/inline packet, finish with
+/// an empty access unit when it reaches the front.
 uint8_t uulan_hs_region_plan(uint64_t id, const UulanNv12 *prev, const UulanNv12 *cur, uint16_t w, uint16_t h,
-                             bool force_key, uint32_t kbps, uint64_t capture_us, uint32_t frame_id, bool busy,
-                             uint32_t *out);
+                             bool force_key, uint32_t kbps, uint32_t fps, uint32_t offered,
+                             uint64_t capture_us, uint32_t frame_id, uint32_t *out);
 /// Blocks the viewer got blurred (atlas pictures at a high QP, masked pictures) that have stopped
 /// changing, sent again sharp from `cur` (the capture sent last): returns and does as
 /// uulan_hs_region_plan (its packet or picture carries no capture: now is its capture time).
 uint8_t uulan_hs_region_refine(uint64_t id, const UulanNv12 *cur, uint16_t w, uint16_t h, uint32_t kbps,
-                               uint32_t frame_id, bool busy, uint32_t *out);
+                               uint32_t frame_id, uint32_t *out);
 /// When to call uulan_hs_region_refine next: µs from now; 0: nothing is blurred.
 uint64_t uulan_hs_region_refine_due(uint64_t id);
 /// A plain picture handed to the encoder (out[9] of the plan): `cur` compared with `prev` (the
 /// capture before it), for what region updates would have sent instead.
 void uulan_hs_region_estimate(uint64_t id, const UulanNv12 *prev, const UulanNv12 *cur, uint16_t w, uint16_t h);
 /// Copies the changed blocks of `cur` into `atlas` (the planned atlas size).
-bool uulan_hs_region_pack(uint64_t id, const UulanNv12 *cur, uint16_t w, uint16_t h, const UulanNv12 *atlas);
+bool uulan_hs_region_pack(uint64_t id, const UulanNv12 *cur, uint16_t w, uint16_t h, const UulanNv12 *atlas, bool second);
 /// The atlas encoder couldn't be opened or packed: encode the whole capture with the full-size
 /// encoder instead; out[2] = IDR, kbps.
 bool uulan_hs_region_unavailable(uint64_t id, uint32_t *out);
-/// The oldest picture being encoded failed (its encoder starts over with an IDR).
+/// Discard all pending jobs and reset the reference chain. The next picture is a full IDR.
 void uulan_hs_region_failed(uint64_t id);
 /// The oldest picture being encoded, its access unit: true if it went out as frame `frame_id`.
-bool uulan_hs_region_finish(uint64_t id, const uint8_t *au, size_t len, bool key, uint64_t capture_us,
+bool uulan_hs_region_finish(uint64_t id, const uint8_t *au, size_t len, bool key,
+                            const uint8_t *au2, size_t len2, bool key2, uint64_t capture_us,
                             uint64_t encode_done_us, uint32_t frame_id);
 
 /// In ls_hs_video_resize, before the new encoder takes a frame: its first frame id and whether it
