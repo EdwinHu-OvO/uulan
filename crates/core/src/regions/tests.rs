@@ -252,6 +252,51 @@ fn tiered_inline_multiple_rows_and_legacy_rejection() {
     assert!(Update::decode(&legacy, (1920, 1080), 13).is_none());
 }
 
+/// A window with a soft shadow over a smooth wallpaper, at (`x0`, `y0`).
+fn shadowed(img: &mut Image, x0: usize, y0: usize, w: usize, h: usize) {
+    let (width, height, stride) = (img.w, img.h, img.stride);
+    for y in 0..height {
+        for x in 0..width {
+            let wall = 120.0 + 60.0 * ((x as f32 / 310.0).sin() + (y as f32 / 170.0).cos() * 0.7);
+            let (dx, dy) = ((x0.saturating_sub(x)).max(x.saturating_sub(x0 + w)), (y0.saturating_sub(y)).max(y.saturating_sub(y0 + h)));
+            let far = ((dx * dx + dy * dy) as f32).sqrt();
+            img.y[y * stride + x] = match (dx, dy) {
+                (0, 0) => (40 + (((x - x0) / 7 * 31 + (y - y0) / 11 * 17) % 160)) as u8,
+                _ => (wall * (1.0 - 0.45 * (-far / 30.0).exp())) as u8,
+            };
+        }
+    }
+}
+
+#[test]
+fn a_dragged_window_goes_in_large_pieces() {
+    let (w, h) = (1920, 1080);
+    let mut prev = Image::new(w, h, 0);
+    let mut cur = Image::new(w, h, 0);
+    shadowed(&mut prev, 500, 260, 800, 500);
+    shadowed(&mut cur, 522, 270, 800, 500);
+    let plan = analyze_tiered(prev.view(), cur.view()).unwrap();
+    assert!(!plan.moves.is_empty());
+    let (pieces, thin) = (plan.copies.len(), plan.copies.iter().filter(|c| c.dst.w.min(c.dst.h) < 32).count());
+    let pair = paired_atlases(&plan, w as u16, h as u16);
+    check_plan(&prev, &cur, Route::Atlas, plan);
+    assert!(pieces <= 100 && thin * 4 <= pieces, "{pieces} pieces, {thin} thin");
+    if let Some(pair) = pair {
+        assert!(pair[0].copies.len() + pair[1].copies.len() <= 140);
+    }
+    // Little new in each changed block (dots, thin lines): only that is sent.
+    let mut dots = Image::new(w, h, 0);
+    shadowed(&mut dots, 500, 260, 800, 500);
+    for y in (8..h).step_by(64) {
+        for x in (8..w).step_by(64) {
+            dots.y[y * dots.stride + x] ^= 64;
+        }
+    }
+    let plan = analyze_tiered(prev.view(), dots.view()).unwrap();
+    assert_eq!(sent(&plan), 64 * h.div_ceil(64) * w.div_ceil(64));
+    check_plan(&prev, &dots, Route::Atlas, plan);
+}
+
 /// Three runs over identical synthetic NV12 captures. Includes the first full
 /// intra picture, region metadata and any fallback images. No network framing.
 /// Text-like rows in a `w`×`h` box at (`x0`, `y0`), scrolled up `scroll` rows: the same glyphs on

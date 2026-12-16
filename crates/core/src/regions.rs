@@ -576,6 +576,13 @@ fn changed(prev: Nv12, cur: Nv12) -> Vec<Rect> {
     .concat()
 }
 
+/// More changed blocks than this (and not found moved) are sent whole if a [`WHOLE_SHARE`]th of them
+/// is new and that makes half as many pieces: cut down to the 8 px that are new, what a dragged
+/// window uncovers is hundreds of strips, each encoded next to others it has nothing to do with.
+/// They cost more than the pixels they save, and where they meet on the screen shows as a grid.
+const WHOLE_MIN: usize = 64;
+const WHOLE_SHARE: usize = 4;
+
 /// The most move vectors tried per picture (the one moving the most blocks first).
 const VECTORS: usize = 3;
 /// Samples that look for the nearest place with their content, per picture.
@@ -929,6 +936,63 @@ fn rectangles(dirty: &[Rect], aw: u16, ah: u16, grid: u16) -> Option<Vec<Move>> 
     Some(output)
 }
 
+/// The most pieces [`place`] makes of the rectangles of one picture.
+const MAX_PIECES: usize = 768;
+
+/// `blocks`, in raster order, as the rectangles they make up.
+fn joined(blocks: impl Iterator<Item = Rect>) -> Vec<Rect> {
+    let mut runs = Vec::new();
+    for dst in blocks {
+        merge(&mut runs, Move { src_x: dst.x, src_y: dst.y, dst });
+    }
+    vertical(&mut runs);
+    runs.into_iter().map(|m| m.dst).collect()
+}
+
+/// A place in the atlases of the sizes `slots` for every rectangle, largest first, cut only where it
+/// fits none whole: neighbours on the screen stay neighbours for the encoder, which predicts them
+/// from each other and smooths over where they meet. The atlas (by index) and the copy from it.
+fn place(mut pending: Vec<Rect>, slots: &[(u16, u16)]) -> Option<Vec<(usize, Move)>> {
+    // Take a top-left rectangle out of a source or a free slot. Keep the full width below it.
+    // Only canvas right/bottom edges may have a partial 8 px block.
+    fn remainder(r: Rect, cut: Rect, mut push: impl FnMut(Rect)) {
+        if r.w > cut.w {
+            push(Rect { x: r.x + cut.w, w: r.w - cut.w, h: cut.h.min(r.h), ..r });
+        }
+        if r.h > cut.h {
+            push(Rect { y: r.y + cut.h, h: r.h - cut.h, ..r });
+        }
+    }
+    if pending.len() > MAX_PIECES {
+        return None;
+    }
+    let area = |r: &Rect| r.w as u32 * r.h as u32;
+    pending.sort_by_key(area);
+    let mut free: Vec<(usize, Rect)> = slots.iter().enumerate().map(|(i, &(w, h))| (i, Rect { x: 0, y: 0, w, h })).collect();
+    let mut out = Vec::with_capacity(pending.len());
+    while let Some(r) = pending.pop() {
+        // The smallest free place it fits whole, or the one that takes the most of it.
+        let covers = |s: &Rect| s.w.min(r.w) as u32 * s.h.min(r.h) as u32;
+        let best = free.iter().enumerate().min_by_key(|(_, (_, s))| match covers(s) {
+            all if all == area(&r) => (0, area(s)),
+            part => (1, u32::MAX - part),
+        });
+        let (part, space) = free.swap_remove(best?.0);
+        let dst = Rect { w: r.w.min(space.w), h: r.h.min(space.h), ..r };
+        out.push((part, Move { src_x: space.x, src_y: space.y, dst }));
+        if out.len() + pending.len() > MAX_PIECES {
+            return None;
+        }
+        remainder(r, dst, |rest| {
+            let at = pending.partition_point(|p| area(p) <= area(&rest));
+            pending.insert(at, rest);
+        });
+        let used = Rect { w: dst.w.next_multiple_of(8), h: dst.h.next_multiple_of(8), ..dst };
+        remainder(space, used, |rest| free.push((part, rest)));
+    }
+    Some(out)
+}
+
 pub fn analyze(prev: Nv12, cur: Nv12) -> Option<Plan> {
     plan_regions(prev, cur, false)
 }
@@ -1000,11 +1064,11 @@ fn plan_regions(prev: Nv12, cur: Nv12, tiered: bool) -> Option<Plan> {
     };
     if fine < BLOCK {
         let mut fringe = Vec::new();
-        let mut extra = Vec::new();
+        let mut moved = Vec::new();
         // Visit in raster order so both lists can be merged without sorting.
         let bands: Vec<&[Rect]> = dirty.chunk_by(|a, b| a.y == b.y).collect();
-        for (moved, left) in split(bands.len(), |part| {
-            let (mut moved, mut left) = (Vec::new(), Vec::new());
+        for (some, left) in split(bands.len(), |part| {
+            let (mut some, mut left) = (Vec::new(), Vec::new());
             for band in &bands[part] {
                 for y in (band[0].y..band[0].y + band[0].h).step_by(fine) {
                     for r in *band {
@@ -1019,22 +1083,44 @@ fn plan_regions(prev: Nv12, cur: Nv12, tiered: bool) -> Option<Plan> {
                                 continue;
                             }
                             match shifted(dst) {
-                                Some(m) => merge(&mut moved, m),
+                                Some(m) => some.push(m),
                                 None => left.push(dst),
                             }
                         }
                     }
                 }
             }
-            (moved, left)
+            (some, left)
         }) {
-            extra.extend(moved);
+            moved.extend(some);
             fringe.extend(left);
+        }
+        let area = |list: &[Rect]| list.iter().map(|r| r.w as usize * r.h as usize).sum::<usize>();
+        let pieces = |list: &[Rect]| joined(list.iter().copied()).len();
+        let mut grid = fine;
+        if tiered && dirty.len() > WHOLE_MIN && area(&fringe) * WHOLE_SHARE >= area(&dirty) {
+            // Whole blocks, but for those all moved or unchanged.
+            let cols = w.div_ceil(BLOCK);
+            let block = |r: &Rect| r.y as usize / BLOCK * cols + r.x as usize / BLOCK;
+            let mut new = vec![false; cols * h.div_ceil(BLOCK)];
+            for r in &fringe {
+                new[block(r)] = true;
+            }
+            let whole: Vec<Rect> = dirty.iter().copied().filter(|r| new[block(r)]).collect();
+            if pieces(&whole) * 2 <= pieces(&fringe) {
+                moved.retain(|m| !new[block(&m.dst)]);
+                fringe = whole;
+                grid = BLOCK;
+            }
+        }
+        let mut extra = Vec::new();
+        for m in moved {
+            merge(&mut extra, m);
         }
         vertical(&mut extra);
         let original = plan.moves.len();
         plan.moves.extend(extra);
-        let refined = layout(&fringe, fine, w, h, plan);
+        let refined = layout(&fringe, grid, w, h, plan);
         if !tiered || refined.copies.len() + refined.moves.len() <= 768 {
             return Some(bounded(refined));
         }
@@ -1088,9 +1174,13 @@ fn layout(dirty: &[Rect], block: usize, w: usize, h: usize, mut plan: Plan) -> P
         Route::Masked
     };
     if let Some((aw, ah)) = size {
-        let grid = if tiered { 8 } else { 16 };
         if dirty.len() > aw as usize / block {
-            if let Some(copies) = rectangles(dirty, aw, ah, grid) {
+            let copies = match tiered {
+                true => place(joined(dirty.iter().copied()), &[(aw, ah)])
+                    .map(|placed| placed.into_iter().map(|(_, copy)| copy).collect()),
+                false => rectangles(dirty, aw, ah, 16),
+            };
+            if let Some(copies) = copies {
                 if copies.len() + plan.moves.len() <= MAX_RUNS {
                     plan.copies = copies;
                     return plan;
@@ -1153,42 +1243,11 @@ pub fn paired_atlases(plan: &Plan, w: u16, h: u16) -> Option<[Plan; 2]> {
         copies: vec![],
     };
     let mut pair = [atlas(i), atlas(j)];
-    // Undo the single atlas's wrapping. Keeping adjacent rows together makes HEVC prediction
-    // useful and avoids hundreds of D3D copies for one window. No pixels are read here.
-    let mut runs = Vec::new();
+    // Undo the single atlas's wrapping. No pixels are read here.
     let mut dirty: Vec<_> = plan.copies.iter().map(|m| m.dst).collect();
     dirty.sort_unstable_by_key(|r| (r.y, r.x));
-    for dst in dirty {
-        merge(&mut runs, Move { src_x: dst.x, src_y: dst.y, dst });
-    }
-    vertical(&mut runs);
-    if runs.len() > 768 {
-        return None;
-    }
-    let mut pending: Vec<_> = runs.into_iter().map(|m| m.dst).collect();
-    pending.sort_by_key(|r| r.w as u32 * r.h as u32);
-    let slot = |(w, h)| Rect { x: 0, y: 0, w, h };
-    let mut free = vec![(1, slot(TIERS[j])), (0, slot(TIERS[i]))];
-    // Take a top-left rectangle out of a source or a free slot. Keep the full width below it.
-    // Only canvas right/bottom edges may have a partial 8 px block.
-    fn remainder(r: Rect, cut: Rect, mut push: impl FnMut(Rect)) {
-        if r.w > cut.w {
-            push(Rect { x: r.x + cut.w, w: r.w - cut.w, h: cut.h.min(r.h), ..r });
-        }
-        if r.h > cut.h {
-            push(Rect { y: r.y + cut.h, h: r.h - cut.h, ..r });
-        }
-    }
-    while let Some(r) = pending.pop() {
-        let (part, space) = free.pop()?;
-        let dst = Rect { w: r.w.min(space.w), h: r.h.min(space.h), ..r };
-        pair[part].copies.push(Move { src_x: space.x, src_y: space.y, dst });
-        if pair[0].copies.len() + pair[1].copies.len() + pending.len() > 768 {
-            return None;
-        }
-        remainder(r, dst, |rest| pending.push(rest));
-        let used = Rect { w: dst.w.next_multiple_of(8), h: dst.h.next_multiple_of(8), ..dst };
-        remainder(space, used, |rest| free.push((part, rest)));
+    for (part, copy) in place(joined(dirty.into_iter()), &[TIERS[i], TIERS[j]])? {
+        pair[part].copies.push(copy);
     }
     let count = pair[0].copies.len() + pair[1].copies.len();
     if pair[1].copies.is_empty() || count + plan.moves.len() > MAX_RUNS {
