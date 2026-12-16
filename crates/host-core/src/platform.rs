@@ -176,6 +176,9 @@ pub struct VideoStats {
     pub superseded: u32,
     pub dropped: u32,
     pub keyframes: u32,
+    /// Whole pictures among `encoded`, where region updates can take their place (None: they
+    /// can't, every picture is a whole one).
+    pub whole: Option<u32>,
     /// Times the screen changed, where the platform can tell (Windows): with `captured` it tells
     /// a still screen from a pipeline that can't keep up.
     pub desktop: Option<u32>,

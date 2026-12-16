@@ -86,6 +86,9 @@ struct Regions {
     coder: Option<RegionCoder>,
     /// At most two. The tail may be a ready move/inline packet waiting on its base.
     jobs: VecDeque<Job>,
+    /// Captures planned since the last `take_stats`, and those sent as whole pictures.
+    planned: u32,
+    whole: u32,
     /// The atlas encoders are open (uulan_hs_region_ready).
     ready: bool,
     logged_us: u64,
@@ -241,7 +244,7 @@ impl HostSession for MacSession {
         if spec.regions != 0 {
             let tiered = spec.regions & uulan_core::regions::CAP_TIERS != 0;
             let dual = spec.regions & uulan_core::regions::CAP_DUAL_ATLAS != 0;
-            *c.regions.lock().unwrap() = Some(Regions { tiered, dual, coder: None, jobs: VecDeque::new(), ready: false, logged_us: 0 });
+            *c.regions.lock().unwrap() = Some(Regions { tiered, dual, coder: None, jobs: VecDeque::new(), planned: 0, whole: 0, ready: false, logged_us: 0 });
         }
         let v = json_of(unsafe {
             ls_hs_video_start(self.id, spec.hevc, spec.chroma_444, spec.cursor_in_video, spec.audio, spec.regions)
@@ -359,12 +362,20 @@ impl Video for MacVideo {
         let mut a = [0u64; 20];
         unsafe { ls_hs_video_stats(self.id, a.as_mut_ptr(), a.len()) };
         let stage = |i: usize| hc::stats::StageSummary { count: a[i], sum_us: a[i + 1], avg_us: a[i + 2], p95_us: a[i + 3], max_us: a[i + 4] };
+        // None planned although pictures went out: the plain encoder is at work.
+        let whole = ctx(self.id).and_then(|c| {
+            let mut g = c.regions.lock().unwrap();
+            let r = g.as_mut()?;
+            let (planned, whole) = (std::mem::take(&mut r.planned), std::mem::take(&mut r.whole));
+            (planned > 0 || a[1] == 0).then_some(whole)
+        });
         VideoStats {
             captured: a[0] as u32,
             encoded: a[1] as u32,
             superseded: a[2] as u32,
             dropped: a[3] as u32,
             keyframes: a[4] as u32,
+            whole,
             desktop: None,
             enc_queue: stage(5),
             encode: stage(10),
@@ -699,6 +710,10 @@ pub unsafe extern "C" fn uulan_hs_region_plan(
             coder.decide_after(plan, cur, kbps, now, r.jobs.back())
         }
     };
+    if let Some(r) = g.as_mut().filter(|_| !matches!(step, Step::Wait)) {
+        r.planned += 1;
+        r.whole += matches!(&step, Step::Encode(job) if !job.region()) as u32;
+    }
     region_step(&c, g, step, capture_us, frame_id, out)
 }
 

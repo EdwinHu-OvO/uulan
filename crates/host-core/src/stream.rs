@@ -2,7 +2,8 @@
 //! window and, on a congested link, by the resolution step, always keeping the display's
 //! aspect ratio. The viewer letterboxes with the same math, so the picture lands 1:1.
 
-use crate::adapt::CONGEST_SCALES;
+use crate::adapt::{RateChange, CONGEST_SCALES};
+use uulan_core::proto::{REASON_DECODE, REASON_ENCODE};
 
 /// Hardware H.264 encoders and decoders stop at 4096 pixels a side (HEVC: 8192).
 pub const H264_MAX_SIDE: u32 = 4096;
@@ -65,6 +66,60 @@ pub fn effective_kbps(kbps: u32, base: (u32, u32), cur: (u32, u32)) -> u32 {
 /// The kbps for a minimized viewer: the frame rate drops to HIDDEN_FPS and the bitrate with it.
 pub fn hidden_kbps(kbps: u32, fps: u32) -> u32 {
     (kbps as u64 * uulan_core::proto::HIDDEN_FPS as u64 / fps.max(1) as u64).max(2_000) as u32
+}
+
+/// The rates while region updates are sent. Whole pictures turn the frame rate down when they are
+/// too many for the encoder ([`REASON_ENCODE`]), and it comes back a step at a time, over a minute.
+/// Region updates are a fraction of that work: they go at the rate from before, at once, and so
+/// does what comes after a still screen, until it turns out to be whole pictures.
+#[derive(Debug)]
+pub struct RegionRates {
+    /// What the frame rate would be but for whole pictures.
+    fps: u32,
+    /// Ticks in a row that region updates kept to.
+    ticks: u32,
+    active: bool,
+}
+
+/// Fewer whole pictures in a tick (20 a second) are no load for the encoder.
+const WHOLE_FEW: u32 = 10;
+
+impl RegionRates {
+    pub fn new(fps: u32) -> Self {
+        RegionRates { fps, ticks: 0, active: false }
+    }
+
+    /// After each 500 ms tick: of `encoded` pictures `whole` were whole ones (None: all, the stream
+    /// has no region updates). Whether the encoder ran at another rate than `ctrl`'s on account
+    /// of region updates, but had whole pictures: too many of them say nothing about `ctrl`'s rate.
+    pub fn sent(&mut self, encoded: u32, whole: Option<u32>, ctrl_fps: u32) -> bool {
+        let was = self.active && self.fps > ctrl_fps;
+        self.active = whole.is_some_and(|n| n < WHOLE_FEW || n * 4 <= encoded);
+        self.ticks = if self.active { self.ticks + 1 } else { 0 };
+        was && !self.active
+    }
+
+    /// The controller changed the rates.
+    pub fn changed(&mut self, c: &RateChange) {
+        match c.reason {
+            // Too much for the encoder even so (the cut is judged over two seconds): a step down,
+            // to the controller's rate first.
+            REASON_ENCODE if self.ticks >= 4 => self.fps = if self.fps > c.old_fps { c.old_fps } else { c.new_fps },
+            REASON_ENCODE => self.fps = self.fps.max(c.old_fps),
+            REASON_DECODE => self.fps = c.new_fps,
+            _ => {}
+        }
+    }
+
+    /// The frame rate and bitrate (at the session's full size) now, for `ctrl`'s.
+    pub fn now(&self, fps: u32, kbps: u32, net_cap_kbps: u32) -> (u32, u32) {
+        if !self.active || self.fps <= fps {
+            return (fps, kbps);
+        }
+        // The controller turned the bitrate down with the frame rate.
+        let up = (kbps as u64 * self.fps as u64).div_ceil(fps.max(1) as u64);
+        (self.fps, (up.min(net_cap_kbps as u64) as u32).max(kbps))
+    }
 }
 
 /// The session's stream geometry and when it may change.
@@ -135,6 +190,43 @@ mod tests {
         assert!(w * h <= 1920 * 1080 && w.abs_diff(h * 16 / 10) <= 2, "{w}x{h}");
         assert_eq!(effective_kbps(100_000, (2560, 1440), (1280, 720)), 50_000);
         assert_eq!(hidden_kbps(60_000, 60), 10_000);
+    }
+
+    #[test]
+    fn region_updates_keep_their_rate() {
+        let cut = |old_fps, new_fps, reason| RateChange { old_fps, old_kbps: 0, new_fps, new_kbps: 0, net_cap_kbps: 0, reason, revision: 2 };
+        let mut r = RegionRates::new(144);
+        // Whole pictures: the controller's rates.
+        assert!(!r.sent(60, Some(60), 144));
+        r.changed(&cut(144, 100, REASON_ENCODE));
+        assert_eq!(r.now(100, 69_444, 100_000), (100, 69_444));
+        // Region updates go on at the rate from before, within what the network is good for.
+        assert!(!r.sent(50, Some(6), 100));
+        assert_eq!(r.now(100, 69_444, 100_000), (144, 100_000));
+        assert_eq!(r.now(100, 50_000, 50_000), (144, 50_000));
+        // Whole pictures again: what they did at that rate is not the controller's doing.
+        assert!(r.sent(55, Some(50), 100));
+        assert_eq!(r.now(100, 69_444, 100_000), (100, 69_444));
+        assert!(!r.sent(50, Some(50), 100));
+        // Few pictures, or none: the next change starts at the full rate.
+        assert!(!r.sent(5, Some(5), 100));
+        assert_eq!(r.now(100, 69_444, 100_000).0, 144);
+        // Too fast for the viewer.
+        r.changed(&cut(100, 90, REASON_DECODE));
+        assert_eq!(r.now(90, 62_500, 100_000), (90, 62_500));
+        // Region updates themselves too many for the encoder: back to the controller's rate first.
+        let mut r = RegionRates::new(144);
+        r.changed(&cut(144, 100, REASON_ENCODE));
+        for _ in 0..4 {
+            r.sent(70, Some(0), 100);
+        }
+        r.changed(&cut(100, 90, REASON_ENCODE));
+        assert_eq!(r.now(90, 62_500, 100_000).0, 100);
+        r.changed(&cut(90, 72, REASON_ENCODE));
+        assert_eq!(r.now(72, 50_000, 100_000).0, 90);
+        // A stream without them.
+        r.sent(70, None, 72);
+        assert_eq!(r.now(72, 50_000, 100_000).0, 72);
     }
 
     #[test]

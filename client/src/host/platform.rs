@@ -500,6 +500,7 @@ impl Video for WinVideo {
             superseded: d[1] as u32,
             encoded: d[2] as u32,
             keyframes: d[3] as u32,
+            whole: None,
             dropped: 0,
             desktop: Some(d[5] as u32),
             enc_queue: c.enc_queue.lock().unwrap().take(),

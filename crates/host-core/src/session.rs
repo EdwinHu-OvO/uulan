@@ -8,7 +8,7 @@ use crate::hello::{self, Hello, HelloAck, HelloError};
 use crate::platform::*;
 use crate::privacy::PrivacyCtl;
 use crate::server::{Server, Status};
-use crate::stream::{effective_kbps, hidden_kbps, Geometry};
+use crate::stream::{effective_kbps, hidden_kbps, Geometry, RegionRates};
 use crate::telemetry::{TelemetryDelta, TelemetryInbox};
 use crate::telemetry_log::{self, TelemetryLog};
 use serde_json::json;
@@ -840,6 +840,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         let control = Control {
             session: session.clone(),
             video,
+            regions: RegionRates::new(ctrl.fps()),
             adapt: Adaptation::new(ctrl, PaceController::new(server.opts.pace_max_mbps), telemetry),
             geometry,
             hidden: false,
@@ -892,6 +893,7 @@ struct Control {
     session: Arc<Session>,
     video: Arc<dyn Video>,
     adapt: Adaptation,
+    regions: RegionRates,
     geometry: Geometry,
     hidden: bool,
     resize_due: bool,
@@ -947,14 +949,43 @@ impl Control {
         &self.session.link
     }
 
-    fn rate_now(&self) -> (u32, u32) {
+    /// The frame rate and bitrate aimed for, at the session's full size.
+    fn targets(&self) -> (u32, u32) {
         let c = &self.adapt.ctrl;
-        let kbps = effective_kbps(c.kbps(), self.geometry.base, self.geometry.cur);
+        self.regions.now(c.fps(), c.kbps(), c.net_cap_kbps())
+    }
+
+    /// What the encoder gets: for the stream's size, and for a minimized viewer.
+    fn rate_now(&self) -> (u32, u32) {
+        let (fps, kbps) = self.targets();
+        let kbps = effective_kbps(kbps, self.geometry.base, self.geometry.cur);
         if self.hidden {
-            (HIDDEN_FPS, hidden_kbps(kbps, c.fps()))
+            (HIDDEN_FPS, hidden_kbps(kbps, fps))
         } else {
-            (c.fps(), kbps)
+            (fps, kbps)
         }
+    }
+
+    /// Puts changed targets into effect and tells the viewer.
+    fn retarget(&mut self, reason: Option<u8>) {
+        let (fps, kbps) = self.targets();
+        if (fps, kbps) == (self.status.fps, self.status.kbps) {
+            return;
+        }
+        if reason.is_none() {
+            log(format!("{} now: {fps} fps / {kbps} kbps", if fps > self.adapt.ctrl.fps() { "region updates" } else { "whole pictures" }));
+        }
+        if !self.hidden {
+            let (fps, kbps) = self.rate_now();
+            self.video.set_rate(fps, kbps);
+        }
+        if self.telemetry {
+            let reason = reason.unwrap_or(if fps < self.status.fps { REASON_ENCODE } else { REASON_PROBE });
+            self.session.link.send(T_STREAM_TARGETS, &hello::stream_targets(reason, fps, kbps, self.adapt.ctrl.revision()));
+        }
+        self.status.fps = fps;
+        self.status.kbps = kbps;
+        self.publish();
     }
 
     /// Minimized viewer: nobody is looking, so a low frame rate.
@@ -1037,10 +1068,10 @@ impl Control {
     /// One 500 ms interval for the telemetry log: the host's stages and, if the viewer reported,
     /// its latest report and the counters since the last interval.
     fn interval_json(&self, v: &VideoStats, u: &crate::udp::IntervalStats, deltas: &[TelemetryDelta]) -> serde_json::Value {
-        let c = &self.adapt.ctrl;
+        let (fps, kbps) = self.targets();
         let mut o = json!({
-            "target_fps": c.fps(),
-            "target_kbps": c.kbps(),
+            "target_fps": fps,
+            "target_kbps": kbps,
             "width": self.geometry.cur.0,
             "height": self.geometry.cur.1,
             "hidden": self.hidden,
@@ -1138,7 +1169,9 @@ impl Control {
         let u = s.udp.take_interval();
         let (deltas, last_rx) = s.inbox.lock().unwrap().take();
         let now = now_us();
-        let host = HostInterval {
+        let other_rate = self.regions.sent(v.encoded, v.whole, self.adapt.ctrl.fps());
+        let mut reason = None;
+        let mut host = HostInterval {
             cap_frames: v.captured,
             enc_frames: v.encoded,
             enc_superseded: v.superseded,
@@ -1147,6 +1180,9 @@ impl Control {
             send_queue: u.send_queue,
             send_errors: u.send_errors as u32,
         };
+        if other_rate {
+            (host.cap_frames, host.enc_superseded, host.enc_queue) = (v.encoded, 0, Default::default());
+        }
         for act in self.adapt.tick(&host, &deltas, last_rx, self.hidden, now) {
             match act {
                 Action::Pace { old, new } => {
@@ -1166,13 +1202,8 @@ impl Control {
                     }
                 }
                 Action::Rate(c) => {
-                    if !self.hidden {
-                        let kbps = effective_kbps(c.new_kbps, self.geometry.base, self.geometry.cur);
-                        self.video.set_rate(c.new_fps, kbps);
-                    }
-                    if self.telemetry {
-                        s.link.send(T_STREAM_TARGETS, &hello::stream_targets(c.reason, c.new_fps, c.new_kbps, c.revision));
-                    }
+                    self.regions.changed(&c);
+                    reason = Some(c.reason);
                     log(format!(
                         "adapt [{}] rev={}: {} fps / {} kbps -> {} fps / {} kbps (net cap {} kbps)",
                         reason_name(c.reason),
@@ -1186,9 +1217,6 @@ impl Control {
                     if let Some(t) = &self.tlog {
                         t.event("rate_change", telemetry_log::rate_change(&c));
                     }
-                    self.status.fps = c.new_fps;
-                    self.status.kbps = c.new_kbps;
-                    self.publish();
                 }
                 Action::Congest { level, reason } => {
                     self.geometry.congest = level;
@@ -1197,6 +1225,7 @@ impl Control {
                 }
             }
         }
+        self.retarget(reason);
         self.try_resize("window");
         if let Some(t) = &self.tlog {
             t.event("interval", self.interval_json(&v, &u, &deltas));
@@ -1226,13 +1255,13 @@ impl Control {
         self.ticks += 1;
         if self.ticks % 10 == 0 {
             let f = std::mem::take(&mut self.five);
-            let c = &self.adapt.ctrl;
+            let (fps, kbps) = self.targets();
             let mut line = format!(
                 "{}x{} target {} fps / {} kbps | {}capture {:.0} fps | encode {:.0} fps avg {:.1} max {:.1} ms (drop {}, key {}) | capture→send {:.1} ms | send {:.1} Mbit/s, retx {}, err {} | pace {} Mbit/s",
                 self.geometry.cur.0,
                 self.geometry.cur.1,
-                c.fps(),
-                c.kbps(),
+                fps,
+                kbps,
                 f.desktop.map(|n| format!("desktop {:.0}/s, ", n as f64 / 5.0)).unwrap_or_default(),
                 f.cap as f64 / 5.0,
                 f.enc as f64 / 5.0,
