@@ -1668,6 +1668,7 @@ impl Ui {
         let s = c.stats.take();
         let i = &c.info;
         let codec = match (i.hevc, i.chroma_444) {
+            _ if i.regions => "HEVC 局部更新",
             (true, true) => "HEVC 4:4:4",
             (true, false) => "HEVC",
             (false, true) => "H.264 4:4:4",

@@ -598,6 +598,13 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             // Short names, hotkey text only for 全屏 (the rest are in 更多 or in the spec), so the
             // menu stays narrow; the connection details are in 更多.
             stream_items(st, &mut out);
+            // In fullscreen this is the only menu: the switch is under 画质, where the toolbar's
+            // menu of that name has it.
+            if v == Viewer::Windows {
+                if let Some(Entry::Sub { items, .. }) = out.iter_mut().find(|e| matches!(e, Entry::Sub { icon: Some(Icon::Quality), .. })) {
+                    items.extend([Entry::Separator, regions_entry(st)]);
+                }
+            }
             out.push(Entry::Separator);
             out.push(Entry::cmd("声音", Cmd::Audio, s.audio).with_icon(Icon::Audio));
             out.push(Entry::cmd("剪贴板同步", Cmd::Clipboard, s.clipboard).with_icon(Icon::Clipboard));
@@ -666,9 +673,6 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             more.push(Entry::cmd("显示统计", Cmd::Stats, s.show_stats).with_hotkey(v));
             more.push(Entry::cmd("全屏时显示悬浮按钮", Cmd::Toolbar, s.show_toolbar).with_hotkey(v));
             more.push(chroma_444_entry(st));
-            if v == Viewer::Windows {
-                more.push(regions_entry(st));
-            }
             more.push(Entry::cmd("光标画进视频", Cmd::CursorInVideo, s.cursor_in_video));
             if st.swap_applies() {
                 more.push(Entry::cmd(st.swap_label(), Cmd::SwapCtrlCmd, s.swap_ctrl_cmd));
@@ -1062,6 +1066,21 @@ mod tests {
                 let missing: Vec<_> = quality.iter().filter(|id| !full.contains(id)).map(|&id| Cmd::from_id(id)).collect();
                 assert!(missing.is_empty(), "{v:?}: {missing:?}");
             }
+        }
+        // 局部更新 is once in the full menu, under 画质 (where one looks for it).
+        let st = stream(OS_MAC, 1);
+        for (v, n) in [(Viewer::Mac, 0), (Viewer::Windows, 1)] {
+            let full = menu(MenuKind::Full, &state(v, &s, Some(&st)));
+            let count = |m: &[Entry]| {
+                let mut all = Vec::new();
+                ids(m, &mut all);
+                all.iter().filter(|&&id| id == Cmd::Regions.id()).count()
+            };
+            let quality = full.iter().find_map(|e| match e {
+                Entry::Sub { label, items, .. } if label == "画质" => Some(items),
+                _ => None,
+            });
+            assert_eq!((count(&full), count(quality.unwrap())), (n, n), "{v:?}");
         }
     }
 
