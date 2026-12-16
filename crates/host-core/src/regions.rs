@@ -77,6 +77,9 @@ const REFINE_AFTER_US: u64 = 200_000;
 /// to carry it before the next.
 const REFINE_SHARE: u64 = 25;
 const REFINE_MAX_BLOCKS: usize = 4096;
+/// Small refinements go no more often than this: while the screen changes, some block stops
+/// changing with nearly every capture, and each picture is in the next capture's way.
+const REFINE_EVERY_US: u64 = 100_000;
 /// Refinement's bytes per pixel (× 65536) before any was measured.
 const REFINE_COST_START: u64 = 40_000;
 
@@ -509,9 +512,7 @@ impl RegionCoder {
         if busy {
             return Step::Wait;
         }
-        // A picture carries a twentieth of a second of the share.
-        let budget = kbps as u64 * REFINE_SHARE / 16;
-        let most = (budget * 1024 / self.canvas.cost.max(1)).clamp(64, REFINE_MAX_BLOCKS as u64) as usize;
+        let most = (refine_budget(kbps) * 1024 / self.canvas.cost.max(1)).clamp(64, REFINE_MAX_BLOCKS as u64) as usize;
         let blocks = self.canvas.settled(most, self.w, self.h, now_us);
         if blocks.is_empty() {
             return Step::Still;
@@ -913,7 +914,8 @@ impl Canvas {
     /// A refinement of `bytes` went out: the next waits as long as the share of `kbps` needs to
     /// carry it.
     fn spent(&mut self, bytes: u64, kbps: u32, now_us: u64) {
-        self.next = now_us + bytes * 800_000 / (kbps.max(1) as u64 * REFINE_SHARE);
+        let share = bytes * 800_000 / (kbps.max(1) as u64 * REFINE_SHARE);
+        self.next = now_us + if bytes * 2 < refine_budget(kbps) { share.max(REFINE_EVERY_US) } else { share };
     }
 
     fn learn(&mut self, bytes: u64, pixels: u64) {
@@ -948,6 +950,11 @@ fn masked(job: &mut Job) {
         h.copy_within(at + 4..at + 8, at);
     }
     job.atlas = None;
+}
+
+/// What a refinement picture carries at most (bytes): a twentieth of a second of the share.
+fn refine_budget(kbps: u32) -> u64 {
+    kbps as u64 * REFINE_SHARE / 16
 }
 
 /// The changes from `prev` to `cur` (`tiered`: as [`RegionCoder::new`]'s).

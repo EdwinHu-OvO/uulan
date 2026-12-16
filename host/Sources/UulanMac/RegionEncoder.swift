@@ -45,6 +45,9 @@ final class RegionEncoder: FrameEncoder {
     /// Earliest time (Clock µs) `pending` was allowed to start, so `encQueue` excludes intentional
     /// pacing sleep.
     private var paceReadyUs: UInt64 = 0
+    /// When the last capture came and the time between them lately (0: they don't flow).
+    private var lastArrivalUs: UInt64 = 0
+    private var periodUs: UInt64 = 0
     private var estimating = false
     private var nextFrameId: UInt32
     private let wake = DispatchSemaphore(value: 0)
@@ -87,6 +90,8 @@ final class RegionEncoder: FrameEncoder {
     private var waitForBase = false
     /// One ASIC throughput model for full-size and atlas pictures (outputLock).
     private var pacer = AtlasPacer()
+    /// How long blurred blocks sent again are in a capture's way (outputLock; µs).
+    private var refineCostUs: UInt64 = 5_000
 
     // Stats (lock).
     private var statEncoded = 0
@@ -168,6 +173,9 @@ final class RegionEncoder: FrameEncoder {
         }
         pending = (pixelBuffer, pts, captureUs, enqueuedUs)
         pendingOffered &+= 1
+        let gap = enqueuedUs &- lastArrivalUs
+        periodUs = gap >= Self.flowUs ? 0 : periodUs == 0 ? gap : (periodUs * 7 + gap) / 8
+        lastArrivalUs = enqueuedUs
         let signal = !wakePending
         wakePending = true
         lock.unlock()
@@ -317,19 +325,22 @@ final class RegionEncoder: FrameEncoder {
             outputLock.lock()
             let idle = flight.isEmpty && !broken
             let committed = previous
+            let refineCost = refineCostUs
             outputLock.unlock()
             if !idle { continue }
-            lock.lock()
-            let hasNewerCapture = pending != nil
-            lock.unlock()
-            if hasNewerCapture { continue }
             var now = Clock.nowUs()
-            if refineAtUs != 0 && now >= refineAtUs && !backlogged {
+            let refineWait = refineAtUs != 0 && now >= refineAtUs ? captureDueUs(now, refineCost) : 0
+            if refineAtUs != 0 && now >= refineAtUs && !backlogged && refineWait == 0 {
                 refineAtUs = 0
                 if let pb = committed {
                     let pts = CMClockGetTime(CMClockGetHostTimeClock())
                     encode(pb, pts: pts, captureUs: now, enqueuedUs: now, force: false, fps: fps, kbps: kbps, offered: 0, refine: true)
                 }
+                // With an encoder: its output wakes us, then the engine knows what is left.
+                outputLock.lock()
+                let encoding = !flight.isEmpty || broken
+                outputLock.unlock()
+                if encoding { continue }
                 now = Clock.nowUs()
             }
             if refineAtUs == 0 {
@@ -337,7 +348,7 @@ final class RegionEncoder: FrameEncoder {
                 if due > 0 { refineAtUs = now + due }
             }
             if refineAtUs != 0 {
-                let left = refineAtUs > now ? Int(min(refineAtUs - now, 1_000_000)) : 1_000
+                let left = refineAtUs > now ? Int(min(refineAtUs - now, 1_000_000)) : Int(max(refineWait, 1_000))
                 timeoutUs = timeoutUs > 0 ? min(timeoutUs, left) : left
             }
         }
@@ -358,6 +369,22 @@ final class RegionEncoder: FrameEncoder {
         pools.removeAll()
         atlasUse.removeAll()
         closer.sync {}
+    }
+
+    /// Captures further apart than this don't flow: none is expected.
+    private static let flowUs: UInt64 = 50_000
+    /// Refinement gives way to captures for this long at most.
+    private static let refineLateUs: UInt64 = 100_000
+
+    /// How long refinement should wait (µs) so as not to be in a capture's way: one is waiting, or
+    /// expected before the refinement would be done. 0: now.
+    private func captureDueUs(_ now: UInt64, _ cost: UInt64) -> UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        if pending != nil { return 1_000 }
+        guard periodUs > 0, now < refineAtUs + Self.refineLateUs else { return 0 }
+        // Half a period late: they have stopped.
+        let next = lastArrivalUs + periodUs, stopped = next + periodUs / 2
+        return now + cost <= next || now >= stopped ? 0 : stopped - now
     }
 
     /// `refine`: not a capture but the capture sent last (`pb`), for the blurred blocks to send
@@ -655,6 +682,10 @@ final class RegionEncoder: FrameEncoder {
                 lock.lock()
                 statAsicMpps = mpps
                 lock.unlock()
+            }
+            if first.refine {
+                let took = first.prepareUs + (doneUs > first.submitUs ? doneUs - first.submitUs : 0)
+                refineCostUs = (refineCostUs * 3 + min(took, 20_000)) / 4
             }
             sent(first.source, key: fullSize && au.key, captureUs: first.captureUs, refine: first.refine,
                  encodeUs: busyUs)
