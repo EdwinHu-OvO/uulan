@@ -70,6 +70,14 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         displayHz > 0 && targetFps > (displayHz / 2) && targetFps < displayHz
     }
 
+    /// How SCK is asked for `targetFps`. Above half the display's rate: every refresh. A minimum
+    /// interval there falls between 1 and 2 vblanks (1/90 or 1/100 collapse to 72 fps at 144 Hz);
+    /// even the refresh interval itself loses one refresh in eight and hands each picture over
+    /// 3 ms later (1/144 at 144 Hz, macOS 27).
+    private static func frameInterval(targetFps: Int, displayHz: Int) -> CMTime {
+        displayHz > 0 && targetFps > displayHz / 2 ? .zero : CMTime(value: 1, timescale: CMTimeScale(targetFps))
+    }
+
     static func shareableContent() throws -> SCShareableContent {
         let sem = DispatchSemaphore(value: 0)
         var result: SCShareableContent?
@@ -162,9 +170,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             let cfg = SCStreamConfiguration()
             cfg.width = width
             cfg.height = height
-            // On e.g. 144 Hz displays, minimumFrameInterval=1/90 or 1/100 falls between 1 and 2 vblanks
-            // and collapses SCK to 72 fps. Capture at native refresh (.zero) and pace fractionally instead.
-            cfg.minimumFrameInterval = useFractional ? .zero : CMTime(value: 1, timescale: CMTimeScale(clampedFps))
+            cfg.minimumFrameInterval = Self.frameInterval(targetFps: clampedFps, displayHz: hz)
             cfg.pixelFormat = pixelFormat
             if pixelFormat != kCVPixelFormatType_32BGRA {
                 cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
@@ -260,17 +266,16 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             let desiredPacing: UInt64 = useFractional ? (1_000_000 / UInt64(clamped)) : 0
             let already = self.activeFps == clamped && self.pacingIntervalUs == desiredPacing
             self.activeFps = clamped
-            if useFractional {
+            let newInterval = Self.frameInterval(targetFps: clamped, displayHz: hz)
+            // Stepping between rates above half the display's (e.g. 100 <-> 144 fps on 144 Hz) keeps
+            // SCK at .zero with zero hitch: only the pacing here changes.
+            let same = self.streamConfig.map { CMTimeCompare($0.minimumFrameInterval, newInterval) == 0 } ?? false
+            if useFractional || same {
                 self.pacingIntervalUs = desiredPacing
                 self.paceLastUs = 0
             }
             self.lock.unlock()
-            guard let s = s, let cfg = self.streamConfig, !already else { return }
-            let newInterval = useFractional ? CMTime.zero : CMTime(value: 1, timescale: CMTimeScale(clamped))
-            // Stepping between fractional rates (e.g. 90 <-> 100 fps on 144 Hz) keeps SCK at .zero with zero hitch.
-            if useFractional && CMTimeCompare(cfg.minimumFrameInterval, newInterval) == 0 {
-                return
-            }
+            guard let s = s, let cfg = self.streamConfig, !already, !same else { return }
             cfg.minimumFrameInterval = newInterval
             s.updateConfiguration(cfg) { [weak self] err in
                 guard let self = self else { return }
@@ -572,7 +577,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         let hz = displayRefreshRate(id)
         let fractional = Self.needsFractionalPacing(targetFps: fps, displayHz: hz)
-        cfg.minimumFrameInterval = fractional ? .zero : CMTime(value: 1, timescale: CMTimeScale(fps))
+        cfg.minimumFrameInterval = Self.frameInterval(targetFps: fps, displayHz: hz)
         let s = SCStream(filter: makeFilter(display: display, content: content).0, configuration: cfg, delegate: self)
         do {
             try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
