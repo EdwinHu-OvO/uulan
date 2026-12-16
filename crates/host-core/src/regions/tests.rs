@@ -944,6 +944,7 @@ fn refinement_waits_its_share_of_the_rate() {
     let kbps = 8_000;
     let step = c.plan(None, a.view(), false, kbps, 0, false);
     lossy(&mut c, step, &mut canvas, &a, &mut id, 3);
+    c.sent();
     c.canvas.clear(); // only the change to refine here
     let step = c.plan(Some(a.view()), b.view(), false, kbps, 10_000, false);
     assert_eq!(lossy(&mut c, step, &mut canvas, &b, &mut id, 3), Some((Route::Atlas as u8, false)));
@@ -974,6 +975,7 @@ fn refinement_waits_its_share_of_the_rate() {
     let bytes: usize = sent[..sent.len() - 1].iter().map(|s| s.2).sum();
     let kbit_s = bytes as u64 * 8_000 / (last.0 - first.0);
     assert!((kbps as u64 * 20 / 100..=kbps as u64 * 30 / 100).contains(&kbit_s), "{kbit_s} kbit/s: {sent:?}");
+    c.sent();
     assert_eq!(c.canvas.blurred, 0);
 }
 
@@ -993,6 +995,7 @@ fn an_idr_is_refined_plain_video_is_not() {
     // A keyframe request: the IDR replaces the canvas, all of it blurred.
     let step = c.plan(Some(a.view()), b.view(), true, 80_000, 20_000, false);
     assert_eq!(lossy(&mut c, step, &mut canvas, &b, &mut id, 3), Some((Route::Full as u8, false)));
+    c.sent();
     assert_eq!(c.canvas.blurred, c.canvas.qp.len());
     assert!(c.refine_due(20_000).is_some_and(|due| due <= REFINE_AFTER_US));
     // Plain video: its next picture leaves nothing blurred.

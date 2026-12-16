@@ -718,6 +718,7 @@ unsafe fn region_step(
             if let Some(out) = out {
                 out.send_region(bytes, capture_us, uulan_core::net::now_us(), frame_id);
             }
+            region_sent(c);
             1
         }
         Step::Encode(job) => {
@@ -741,6 +742,13 @@ unsafe fn region_step(
     }
 }
 
+/// A region packet is on its way: the coder's notes on it, which it didn't wait for.
+fn region_sent(c: &Ctx) {
+    if let Some(Regions { coder: Some(coder), .. }) = c.regions.lock().unwrap().as_mut() {
+        coder.sent();
+    }
+}
+
 /// Blocks the viewer got blurred, sent again sharp from `cur` (the capture sent last), as
 /// `RegionCoder::refine`: returns and does as `uulan_hs_region_plan`.
 #[no_mangle]
@@ -759,8 +767,8 @@ pub unsafe extern "C" fn uulan_hs_region_refine(id: u64, cur: *const UulanNv12, 
 #[no_mangle]
 pub extern "C" fn uulan_hs_region_refine_due(id: u64) -> u64 {
     let Some(c) = ctx(id) else { return 0 };
-    let g = c.regions.lock().unwrap();
-    g.as_ref().and_then(|r| r.coder.as_ref()).and_then(|c| c.refine_due(uulan_core::net::now_us())).unwrap_or(0)
+    let mut g = c.regions.lock().unwrap();
+    g.as_mut().and_then(|r| r.coder.as_mut()).and_then(|c| c.refine_due(uulan_core::net::now_us())).unwrap_or(0)
 }
 
 /// A plain picture handed to the encoder (out[9] of the plan): `cur` compared with `prev`, for
@@ -849,6 +857,7 @@ pub unsafe extern "C" fn uulan_hs_region_finish(
     if let Some(out) = out {
         if p.region {
             out.send_region(p.data, capture_us, encode_done_us, frame_id);
+            coder.sent();
         } else {
             out.send_frame(p.data, p.key, capture_us, encode_done_us, frame_id);
         }

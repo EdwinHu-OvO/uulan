@@ -204,6 +204,8 @@ pub struct RegionCoder {
     stats: RouteStats,
     chooser: Chooser,
     canvas: Canvas,
+    /// The region packet sent last, its blocks' QP and when, until `canvas` knows ([`Self::sent`]).
+    unmarked: Option<(Vec<u8>, u8, u64)>,
 }
 
 /// What the viewer's canvas has, per 8 px block: how sharp, and since when.
@@ -274,6 +276,7 @@ impl RegionCoder {
             stats: RouteStats::default(),
             chooser: Chooser::new(),
             canvas: Canvas::new(w, h),
+            unmarked: None,
         }
     }
 
@@ -327,6 +330,7 @@ impl RegionCoder {
         now_us: u64,
         busy: bool,
     ) -> Option<Step> {
+        self.sent();
         if force_key {
             self.full_key = true;
         }
@@ -405,7 +409,7 @@ impl RegionCoder {
                 // Ready before its base: queue it in the same FIFO, without calling the encoder.
                 return Step::Encode(Job::new(kbps, false, now_us, Some(bytes)));
             }
-            self.mark_packet(&bytes, now_us);
+            self.packet(&bytes, now_us);
             return Step::Packet(bytes);
         }
         let mut step = self.job(plan, base, kbps, now_us, false);
@@ -421,10 +425,11 @@ impl RegionCoder {
         step
     }
 
-    fn mark_packet(&mut self, data: &[u8], now_us: u64) {
+    /// A moves or inline packet goes out.
+    fn packet(&mut self, data: &[u8], now_us: u64) {
         self.stats.add(data[16], data.len());
         self.count(data.len(), false, now_us);
-        self.canvas.mark(data, self.w, self.h, 0, now_us);
+        self.unmarked = Some((data.to_vec(), 0, now_us));
     }
 
     /// Advance LRU in the same order as the viewer, independent of callback order.
@@ -496,6 +501,7 @@ impl RegionCoder {
     /// result and the steps after it are as [`plan`](Self::plan)'s; the platform asks again after
     /// [`refine_due`](Self::refine_due).
     pub fn refine(&mut self, cur: Nv12, kbps: u32, now_us: u64, busy: bool) -> Step {
+        self.sent();
         let (Some(base), false) = (self.base, self.full_key) else { return Step::Still };
         if !self.tiered || self.canvas.blurred == 0 || now_us < self.canvas.next.max(self.canvas.due) {
             return Step::Still;
@@ -516,7 +522,7 @@ impl RegionCoder {
                 self.stats.add(Route::Inline as u8, bytes.len());
                 self.stats.refined.0 += 1;
                 self.stats.refined.1 += bytes.len() as u64;
-                self.canvas.mark(&bytes, self.w, self.h, 0, now_us);
+                self.unmarked = Some((bytes.clone(), 0, now_us));
                 self.canvas.spent(bytes.len() as u64, kbps, now_us);
                 return Step::Packet(bytes);
             }
@@ -532,7 +538,8 @@ impl RegionCoder {
     }
 
     /// When to call [`refine`](Self::refine) next (µs from now), while blocks are blurred.
-    pub fn refine_due(&self, now_us: u64) -> Option<u64> {
+    pub fn refine_due(&mut self, now_us: u64) -> Option<u64> {
+        self.sent();
         (self.tiered && self.canvas.blurred > 0 && self.base.is_some() && !self.full_key)
             .then(|| self.canvas.next.max(self.canvas.due).saturating_sub(now_us).max(1_000))
     }
@@ -676,6 +683,7 @@ impl RegionCoder {
 
     /// No state advances until all requested access units and both random access flags are valid.
     pub fn finish_parts(&mut self, job: Job, au: &[u8], key: bool, second: Option<(&[u8], bool)>) -> Option<Packet> {
+        self.sent();
         let second_bytes = match (&job.second, second) {
             (None, None) => &[][..],
             (Some(extra), Some((bytes, intra))) if (!extra.key || intra) && regions::has_nal_header(bytes)
@@ -693,7 +701,7 @@ impl RegionCoder {
         }
         if job.ready() {
             let data = job.plan.unwrap().header;
-            self.mark_packet(&data, job.planned_us);
+            self.packet(&data, job.planned_us);
             return Some(Packet { data, key: false, region: true });
         }
         if job.key && !key {
@@ -763,10 +771,9 @@ impl RegionCoder {
                     self.stats.refined.1 += header.len() as u64;
                 }
                 // A refinement that went masked is no sharper than what the viewer has.
-                match (job.atlas, job.refine) {
-                    (Some(_), _) => self.canvas.mark(&header, self.w, self.h, job.qp, job.planned_us),
-                    (None, false) => self.canvas.mark(&header, self.w, self.h, RATE_CONTROLLED, job.planned_us),
-                    (None, true) => {}
+                let qp = if job.atlas.is_some() { job.qp } else { RATE_CONTROLLED };
+                if job.atlas.is_some() || !job.refine {
+                    self.unmarked = Some((header.clone(), qp, job.planned_us));
                 }
                 Some(Packet { data: header, key: false, region: true })
             }
@@ -775,6 +782,14 @@ impl RegionCoder {
 
     pub fn take_stats(&mut self) -> RouteStats {
         std::mem::take(&mut self.stats)
+    }
+
+    /// After a region packet was handed over: notes what it did to the viewer's canvas (up to half
+    /// a millisecond the packet needn't wait for; done with the next picture otherwise).
+    pub fn sent(&mut self) {
+        if let Some((packet, qp, at)) = self.unmarked.take() {
+            self.canvas.mark(&packet, self.w, self.h, qp, at);
+        }
     }
 
     /// The packet just sent has frame id `id`: its capture is the next base.
@@ -787,6 +802,7 @@ impl RegionCoder {
         self.base = None;
         self.full_key = true;
         self.tracks.clear();
+        self.unmarked = None;
         self.canvas.clear();
     }
 }

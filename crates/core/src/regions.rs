@@ -501,14 +501,26 @@ fn apply<F: Fn(usize) + Sync>(n: usize, f: &F) {
 }
 
 /// The 32 px blocks that changed, in raster order. Compared a row of the picture at a time, as it
-/// lies in memory.
+/// lies in memory, without the blocks already known to differ: most of the time is reading the
+/// pictures.
 fn changed(prev: Nv12, cur: Nv12) -> Vec<Rect> {
     let (w, h) = (cur.width, cur.height);
     let mark = |a: &[u8], b: &[u8], differ: &mut [bool]| {
-        if a != b {
-            for ((a, b), d) in a.chunks(BLOCK).zip(b.chunks(BLOCK)).zip(differ) {
-                *d |= a != b;
+        let mut i = 0;
+        while i < differ.len() {
+            if differ[i] {
+                i += 1;
+                continue;
             }
+            let end = differ[i..].iter().position(|&d| d).map_or(differ.len(), |n| i + n);
+            let bytes = i * BLOCK..(end * BLOCK).min(w);
+            let (a, b) = (&a[bytes.clone()], &b[bytes]);
+            if a != b {
+                for ((a, b), d) in a.chunks(BLOCK).zip(b.chunks(BLOCK)).zip(&mut differ[i..end]) {
+                    *d = a != b;
+                }
+            }
+            i = end;
         }
     };
     split(h.div_ceil(BLOCK), |bands| {
