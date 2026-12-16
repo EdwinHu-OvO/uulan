@@ -756,6 +756,7 @@ mod tests {
                 route: Route::Atlas,
                 moves: vec![],
                 copies: vec![copy(0, 96, 96), copy(16, 640, 320)],
+                near: false,
             };
             let picture = regions::Nv12::new(
                 &changed[..w * h],
@@ -806,6 +807,7 @@ mod tests {
                 route: Route::Moves,
                 moves: moves.to_vec(),
                 copies: vec![],
+                near: false,
             };
             regions.apply(
                 &mut canvas,
@@ -901,6 +903,7 @@ mod tests {
                 route: Route::Atlas,
                 moves: vec![],
                 copies: vec![square(0, x)],
+                near: false,
             };
             let new = send(1, atlas(64), true, small[0]);
             regions.apply(&mut canvas, &mut full, &new, 2)?;
@@ -913,6 +916,7 @@ mod tests {
                 route: Route::Moves,
                 moves: vec![square(64, 0), square(0, 64)],
                 copies: vec![],
+                near: false,
             };
             regions.apply(&mut canvas, &mut full, &send(2, moves, false, &[]), 3)?;
             let moved = read_pixels(&canvas)?;
@@ -928,6 +932,7 @@ mod tests {
                 route: Route::Masked,
                 moves: vec![],
                 copies: vec![square(0, 0)],
+                near: false,
             };
             regions.apply(&mut canvas, &mut full, &send(4, masked, false, main[1]), 5)?;
             let result = read_pixels(&canvas)?;

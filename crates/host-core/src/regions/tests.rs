@@ -186,7 +186,7 @@ fn needs(a: &Image, b: &Image) -> (u16, u16) {
 
 fn next_region(c: &mut RegionCoder, prev: &Image, cur: &Image, now: u64, prior: Option<&Job>) -> Job {
     assert_eq!(c.begin(true, false, 80_000, now, prior.is_some_and(|j| !j.region())), None);
-    let plan = analyze(true, prev.view(), cur.view());
+    let plan = analyze(true, true, prev.view(), cur.view());
     encode(c.decide_after(plan, cur.view(), 80_000, now, prior))
 }
 
@@ -307,7 +307,7 @@ fn a_callback_during_comparison_uses_the_newly_committed_base() {
     let mut c = started(&a);
     let first = next_region(&mut c, &a, &b, 10_000, None);
     assert_eq!(c.begin(true, false, 80_000, 20_000, false), None);
-    let plan = analyze(true, b.view(), d.view());
+    let plan = analyze(true, true, b.view(), d.view());
     c.finish(first, &[0, 0, 1, 5], true).unwrap();
     c.commit(2);
     let Step::Packet(bytes) = c.decide_after(plan, d.view(), 80_000, 20_000, None) else { panic!("expected inline") };
@@ -927,6 +927,49 @@ fn blurred_blocks_are_sent_again_sharp_once_they_stop_changing() {
     assert!(refinements >= 2, "{refinements}");
     // Nothing more to do: refine sends nothing.
     assert_eq!(c.refine(cur.view(), 80_000, now + 10_000_000, false), Step::Still);
+}
+
+#[test]
+fn a_dithered_window_is_exact_again_once_it_stands_still() {
+    // Dragged 60 steps, dithered by the place on the screen: moved all the same, nearly right, and
+    // sent again when it stands still.
+    let frame = |t: usize| {
+        let mut img = Image::new();
+        let x = 40 + 4 * t;
+        img.noise(x, 200, 300, 200, 7);
+        for (i, v) in img.y.iter_mut().enumerate() {
+            if (x..x + 300).contains(&(i % W)) && (200..400).contains(&(i / W)) && i.wrapping_mul(0x9e3779b1) >> 7 & 15 == 0 {
+                *v = v.saturating_add(1);
+            }
+        }
+        img
+    };
+    let mut c = regions_coder();
+    let mut canvas = Image { y: vec![0; W * H], uv: vec![0; W * H / 2] };
+    let (mut id, mut now, mut prev, mut pixels) = (0, 0, None::<Image>, 0);
+    for t in 0..60 {
+        let cur = frame(t);
+        now = t as u64 * 8_333;
+        let step = c.plan(prev.as_ref().map(|p| p.view()), cur.view(), false, 80_000, now, false);
+        if let (Step::Encode(job), true) = (&step, t > 0) {
+            pixels += job.pixels;
+        }
+        lossy(&mut c, step, &mut canvas, &cur, &mut id, 0);
+        assert!(canvas.y.iter().zip(&cur.y).all(|(a, b)| a.abs_diff(*b) <= 3), "step {t}");
+        prev = Some(cur);
+    }
+    let cur = prev.unwrap();
+    assert!(canvas.y != cur.y, "nothing was moved inexactly");
+    assert!(pixels < 59 * 300 * 200 / 2, "{pixels} pixels sent");
+    let mut rounds = 0;
+    while let Some(due) = c.refine_due(now) {
+        now += due;
+        let step = c_refine(&mut c, &cur, now);
+        lossy(&mut c, step, &mut canvas, &cur, &mut id, 0);
+        rounds += 1;
+        assert!(rounds < 50, "refinement never ends");
+    }
+    assert!(canvas.y == cur.y && canvas.uv == cur.uv, "exact once it stands still");
 }
 
 fn c_refine(c: &mut RegionCoder, cur: &Image, now: u64) -> Step {

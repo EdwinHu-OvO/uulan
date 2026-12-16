@@ -130,6 +130,70 @@ fn nv12_edges_chroma_moves_and_overflow() {
     assert!(Nv12::new(&old.y, 100, &old.uv, 1296, 1282, 722).is_none());
 }
 
+/// Dark "text" on light ground, `dy` px further down the same page, dithered by the place on the
+/// screen (`dither` samples in 256 by 1, some by 2).
+fn page(image: &mut Image, x: usize, y: usize, w: usize, h: usize, dy: usize, dither: u32) {
+    let mix = |a: usize, b: usize| (a as u32).wrapping_mul(0x9e3779b1).wrapping_add(b as u32).wrapping_mul(0x85ebca6b).rotate_left(13).wrapping_mul(0xc2b2ae35) >> 24;
+    for r in 0..h {
+        for c in 0..w {
+            let (line, inside) = ((r + dy) / 24, (r + dy) % 24 < 14);
+            let ink = inside && mix(line * 977 + c / 3, (r + dy) % 24 / 3) < 110;
+            let noise = mix((y + r) * 3 + dy * 7919, x + c);
+            let value = if ink { 60 + (mix(line, c / 3) / 4) as u8 } else { 210 };
+            image.y[(y + r) * image.stride + x + c] = match noise {
+                n if n < dither / 2 => value - 1 - (n < dither / 16) as u8,
+                n if n < dither => value + 1,
+                _ => value,
+            };
+        }
+    }
+}
+
+#[test]
+fn dithered_moves() {
+    let shot = |dx: usize, dy: usize, scroll: usize, dither| {
+        let mut image = Image::new(1920, 1080, 0);
+        page(&mut image, 300 + dx, 200 + dy, 1000, 600, scroll, dither);
+        image
+    };
+    let area = |list: &[Move]| list.iter().map(|m| m.dst.w as usize * m.dst.h as usize).sum::<usize>();
+    // A scroll (the whole window, 12 px) and a drag.
+    for (name, prev, cur, left) in [
+        ("scroll", shot(0, 0, 0, 16), shot(0, 0, 12, 16), 1000 * 48),
+        ("drag", shot(0, 0, 0, 16), shot(8, 6, 0, 16), 1000 * 64 + 600 * 64),
+        ("rough", shot(0, 0, 0, 64), shot(8, 6, 0, 64), 1000 * 64 + 600 * 64),
+    ] {
+        let exact = analyze_tiered(prev.view(), cur.view()).unwrap();
+        assert!(area(&exact.copies) > 400_000, "{name}");
+        let plan = analyze_near(prev.view(), cur.view()).unwrap();
+        assert!(plan.near && area(&plan.copies) < left, "{name}: {} copied", area(&plan.copies));
+        for m in &plan.moves {
+            let r = m.dst;
+            for y in 0..r.h as usize {
+                let at = |image: &Image, x: u16, y0: u16| (y0 as usize + y) * image.stride + x as usize;
+                let (a, b) = (at(&cur, r.x, r.y), at(&prev, m.src_x, m.src_y));
+                let n = r.w as usize;
+                assert!(cur.y[a..a + n].iter().zip(&prev.y[b..b + n]).all(|(a, b)| a.abs_diff(*b) <= 3));
+            }
+        }
+    }
+    // The same without dithering: as ever.
+    let (prev, cur) = (shot(0, 0, 0, 0), shot(0, 0, 12, 0));
+    let plan = analyze_near(prev.view(), cur.view()).unwrap();
+    assert!(!plan.near && area(&plan.copies) < 1000 * 48);
+    check_plan(&prev, &cur, plan.route, plan);
+    // Scrolled while all of it gets a little darker: that adds up, so it is sent.
+    let (prev, mut cur) = (shot(0, 0, 0, 16), shot(0, 0, 12, 16));
+    cur.y.iter_mut().for_each(|p| *p -= 1);
+    let plan = analyze_near(prev.view(), cur.view()).unwrap();
+    assert!(area(&plan.moves) < 20_000, "{} moved", area(&plan.moves));
+    // Or only the text.
+    let mut cur = shot(0, 0, 12, 16);
+    cur.y.iter_mut().filter(|p| **p > 58 && **p < 130).for_each(|p| *p -= 1);
+    let plan = analyze_near(prev.view(), cur.view()).unwrap();
+    assert!(area(&plan.moves) < 200_000, "{} moved", area(&plan.moves));
+}
+
 #[test]
 fn move_only_and_bad_headers() {
     let mut prev = Image::new(1600, 960, 0);
@@ -452,7 +516,7 @@ fn nvenc_drag_payload_comparison() {
                 main.push(&cur);
                 full += 1;
             } else {
-                let p = plan_regions(prev.view(), cur.view(), mode == 2).unwrap();
+                let p = plan_regions(prev.view(), cur.view(), mode == 2, false).unwrap();
                 if let Some(data) = inline(&p, cur.view(), n as u32) {
                     meta += data.len() as u64;
                 } else {
@@ -635,6 +699,7 @@ fn paired_atlases_keep_moves_and_skip_small_or_tightly_packed_regions() {
         tier: Some(3),
         moves: vec![rect(0, 2048, 512, 64)],
         copies: vec![rect(0, 0, 512, 480)],
+        near: false,
     };
     assert!(paired_atlases(&plan, 3840, 2160).is_none());
     plan.tier = Some(5);

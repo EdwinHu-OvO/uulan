@@ -701,9 +701,9 @@ pub unsafe extern "C" fn uulan_hs_region_plan(
         None => {
             let Some((prev, cur)) = pictures else { return 4 };
             // Avoid holding the session mutex during the parallel pixel comparison.
-            let tiered = r.tiered;
+            let (tiered, near) = (r.tiered, r.coder.as_ref().is_some_and(|c| c.near()));
             drop(g);
-            let plan = host_regions::analyze(tiered, prev, cur);
+            let plan = host_regions::analyze(tiered, near, prev, cur);
             g = c.regions.lock().unwrap();
             let Some(r) = g.as_mut() else { return 0 };
             let Some(coder) = r.coder.as_mut().filter(|c| c.size() == (w, h)) else { return 0 };
@@ -853,7 +853,7 @@ pub unsafe extern "C" fn uulan_hs_region_estimate(id: u64, prev: *const UulanNv1
     let Some(c) = ctx(id) else { return };
     let (Some(prev), Some(cur)) = (UulanNv12::view(prev, w, h), UulanNv12::view(cur, w, h)) else { return };
     let Some(tiered) = c.regions.lock().unwrap().as_ref().map(|r| r.tiered) else { return };
-    let plan = host_regions::analyze(tiered, prev, cur);
+    let plan = host_regions::analyze(tiered, true, prev, cur);
     let mut g = c.regions.lock().unwrap();
     if let Some(Regions { coder: Some(coder), .. }) = g.as_mut() {
         if coder.size() == (w, h) {

@@ -37,6 +37,8 @@
 //! it was sent at) and, once a blurred block has stopped changing, sends it again sharp:
 //! [`RegionCoder::refine`], on the platform's timer ([`RegionCoder::refine_due`]). A little at a
 //! time while the screen changes elsewhere; all of it at once when a scroll or a drag stops.
+//! What was moved many times over counts as blurred, too: it may differ a little
+//! ([`regions::analyze_near`]).
 
 use uulan_core::regions::{self, Nv12, Plan, Rect, Route};
 
@@ -122,6 +124,12 @@ const REFINE_EVERY_US: u64 = 100_000;
 const REFINE_LARGE: usize = 64;
 const REFINE_SOON_US: u64 = 150_000;
 const REFINE_SOON_SHARE: u64 = 75;
+/// Captures in a row may move what they take for the same but for dithering: each may be off by a
+/// little (at most a 14th of a level on average). After this many, what moves is sent again once it
+/// stands still...
+const DRIFT_REFINE: u32 = 32;
+/// ...and after this many (10 s at 144 fps) without standing still, all that moves is sent once.
+const DRIFT_MOST: u32 = 1440;
 /// Refinement's bytes per pixel (× 65536) before any was measured.
 const REFINE_COST_START: u64 = 40_000;
 
@@ -354,6 +362,9 @@ struct Canvas {
     /// left blurred ([`REFINE_LARGE`]).
     moved: u64,
     soon: bool,
+    /// Captures since it was last all exact or sharp that moved something inexactly
+    /// ([`DRIFT_REFINE`]).
+    drift: u32,
 }
 
 /// Packets and bytes per route (`Route as usize`) since the last `take_stats`.
@@ -439,13 +450,18 @@ impl RegionCoder {
     /// `busy`: pictures of the full-size encoder are in flight.
     pub fn plan(&mut self, prev: Option<Nv12>, cur: Nv12, force_key: bool, kbps: u32, now_us: u64, busy: bool) -> Step {
         let Some(step) = self.begin(prev.is_some(), force_key, kbps, now_us, busy) else {
-            let plan = analyze(self.tiered, prev.unwrap(), cur);
+            let plan = analyze(self.tiered, self.near(), prev.unwrap(), cur);
             return self.decide(plan, cur, kbps, now_us);
         };
         if let (Step::Encode(Job { estimate: true, .. }), Some(prev)) = (&step, prev) {
-            self.estimate(analyze(self.tiered, prev, cur), cur, now_us);
+            self.estimate(analyze(self.tiered, true, prev, cur), cur, now_us);
         }
         step
+    }
+
+    /// Whether [`analyze`] may take what moved for the same but for dithering.
+    pub fn near(&self) -> bool {
+        self.canvas.drift < DRIFT_MOST
     }
 
     /// [`plan`](Self::plan) in steps, for a coder behind a lock that the full-size encoder's
@@ -591,6 +607,10 @@ impl RegionCoder {
             Route::Moves => Some(plan.header(base, self.w, self.h)),
             _ => regions::inline(&plan, cur, base),
         };
+        if self.canvas.drift > DRIFT_REFINE && self.canvas.blurred == 0 || !self.near() {
+            self.canvas.drift = 0;
+        }
+        self.canvas.drift += plan.near as u32;
         if plan.route == Route::Full || (moved(&plan) + pixels(&plan)) * REFINE_LARGE as u64 > self.w as u64 * self.h as u64 {
             self.canvas.moved = now_us;
         }
@@ -1238,6 +1258,7 @@ impl Canvas {
             cost: REFINE_COST_START,
             moved: 0,
             soon: false,
+            drift: 0,
         }
     }
 
@@ -1246,10 +1267,12 @@ impl Canvas {
         self.qp.fill(0);
         self.blurred = 0;
         self.due = u64::MAX;
+        self.drift = 0;
     }
 
     /// A whole picture sent once replaced it.
     fn blur(&mut self, now_us: u64) {
+        self.drift = 0;
         self.qp.fill(RATE_CONTROLLED);
         self.changed.fill((now_us / 1000) as u32);
         self.blurred = self.qp.len();
@@ -1274,7 +1297,7 @@ impl Canvas {
     }
 
     /// The viewer pasted `packet` (a region packet as sent, on a `w`×`h` canvas): its copies are
-    /// as sharp as `qp` now, its moves as the blocks they came from.
+    /// as sharp as `qp` now, its moves as the blocks they came from (or not quite: `drift`).
     fn mark(&mut self, packet: &[u8], w: u16, h: u16, qp: u8, now_us: u64) {
         let Some(base) = packet.get(4..8) else { return };
         let base = u32::from_le_bytes(base.try_into().unwrap());
@@ -1285,7 +1308,7 @@ impl Canvas {
             let (dx, dy) = (m.src_x as i64 - m.dst.x as i64, m.src_y as i64 - m.dst.y as i64);
             for (i, r) in blocks(self.cols, m.dst) {
                 let (x, y) = (r.x as i64 + dx, r.y as i64 + dy);
-                let mut worst = 0;
+                let mut worst = if self.drift > DRIFT_REFINE { REFINE_QP + 1 } else { 0 };
                 for by in y / 8..=(y + r.h as i64 - 1) / 8 {
                     for bx in x / 8..=(x + r.w as i64 - 1) / 8 {
                         worst = worst.max(self.qp[by as usize * self.cols + bx as usize]);
@@ -1396,9 +1419,14 @@ fn refine_budget(kbps: u32) -> u64 {
     kbps as u64 * REFINE_SHARE / 16
 }
 
-/// The changes from `prev` to `cur` (`tiered`: as [`RegionCoder::new`]'s).
-pub fn analyze(tiered: bool, prev: Nv12, cur: Nv12) -> Option<Plan> {
-    if tiered { regions::analyze_tiered(prev, cur) } else { regions::analyze(prev, cur) }
+/// The changes from `prev` to `cur` (`tiered`: as [`RegionCoder::new`]'s; `near`:
+/// [`RegionCoder::near`]).
+pub fn analyze(tiered: bool, near: bool, prev: Nv12, cur: Nv12) -> Option<Plan> {
+    match (tiered, near) {
+        (true, true) => regions::analyze_near(prev, cur),
+        (true, false) => regions::analyze_tiered(prev, cur),
+        _ => regions::analyze(prev, cur),
+    }
 }
 
 /// The pixels a plan moves.

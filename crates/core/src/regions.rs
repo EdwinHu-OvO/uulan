@@ -3,7 +3,8 @@
 //!
 //! The host compares each capture with the one before (the original NV12, never the lossy HEVC
 //! reference pictures) in 32 px blocks, then refines the changed ones to 8 or 16 px. Blocks that
-//! moved (a scroll, a dragged window) are copied on the viewer's canvas (`moves`); the rest are
+//! moved (a scroll, a dragged window) are copied on the viewer's canvas (`moves`), also where the
+//! system's dithering came out another way at the new place ([`analyze_near`]); the rest are
 //! packed into an atlas picture of one of seven sizes, each with its own HEVC stream (`copies`).
 //! A caret or a few glyphs go uncompressed in the packet (LZ4, `Inline`); too many changes go as
 //! a full-size HEVC picture of which only the changed blocks are pasted (`Masked`).
@@ -20,6 +21,7 @@
 use crate::proto::{Reader, Writer};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_vendor = "apple")]
 use std::sync::Mutex;
 
@@ -113,6 +115,8 @@ pub struct Plan {
     pub tier: Option<u8>,
     pub moves: Vec<Move>,
     pub copies: Vec<Move>,
+    /// Some of the moves are not exact ([`analyze_near`]).
+    pub near: bool,
 }
 
 impl Plan {
@@ -122,6 +126,7 @@ impl Plan {
             tier: None,
             moves: vec![],
             copies: vec![],
+            near: false,
         }
     }
 
@@ -377,6 +382,54 @@ fn valid_size(w: u16, h: u16) -> bool {
 }
 
 /// Independent strides are common for IOSurfaces, even with equal visible dimensions.
+/// How a block compares with the place it came from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Match {
+    Exact,
+    /// But for dithering ([`Noise`]).
+    Near,
+}
+
+/// How the samples of a block differ from those it came from: sum of the differences, and of those
+/// upwards.
+///
+/// macOS dithers what it puts together for the display, by the place on the screen: a window's
+/// pixels come out another way wherever it is moved (about one in 15 by 1, few by 2 or 3), and
+/// hardly a block would be found to have moved. Nobody sees that; but a fade adds up over
+/// many moves, so each difference is small, not all of the block differs, and as much of it up as
+/// down.
+#[derive(Default)]
+struct Noise {
+    sum: u32,
+    up: u32,
+}
+
+/// The most one sample differs by.
+const NOISE_MOST: u8 = 3;
+
+impl Noise {
+    /// A row's. False: more than dithering.
+    #[inline(always)]
+    fn add(&mut self, a: &[u8], b: &[u8]) -> bool {
+        let (mut most, mut sum, mut up) = (0, 0u32, 0u32);
+        for (&a, &b) in a.iter().zip(b) {
+            let d = a.abs_diff(b);
+            most = most.max(d);
+            sum += d as u32;
+            up += a.saturating_sub(b) as u32;
+        }
+        self.sum += sum;
+        self.up += up;
+        most <= NOISE_MOST
+    }
+
+    /// Whether that of `n` samples is dithering.
+    fn dithering(&self, n: usize) -> bool {
+        let n = n as u32;
+        self.sum * 8 <= n * 5 && (self.up * 2).abs_diff(self.sum) <= n / 16 + 8
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Nv12<'a> {
     y: &'a [u8],
@@ -414,8 +467,9 @@ impl<'a> Nv12<'a> {
         })
     }
 
+    /// Whether `dst` came from (`sx`, `sy`) of `prev`: exactly, or (`near`) but for dithering.
     #[inline]
-    fn matches(self, prev: Self, dst: Rect, sx: usize, sy: usize) -> bool {
+    fn matches(self, prev: Self, dst: Rect, sx: usize, sy: usize, near: bool) -> Option<Match> {
         let (x, y, w, h) = (
             dst.x as usize,
             dst.y as usize,
@@ -425,40 +479,51 @@ impl<'a> Nv12<'a> {
         // For odd displacements only reuse pixels with invariant chroma across
         // the shifted sample boundary. Otherwise send new chroma in the atlas.
         if sx + w + (sx & 1) > self.width || sy + h + (sy & 1) > self.height {
-            return false;
+            return None;
         }
-        let equal = |a: &[u8], b: &[u8]| {
-            if w == BLOCK {
-                a[..BLOCK] == b[..BLOCK]
-            } else {
-                a[..w] == b[..w]
-            }
+        let (mut luma, mut chroma) = (Noise::default(), Noise::default());
+        let equal = |a: &[u8], b: &[u8], noise: &mut Noise| {
+            let same = if w == BLOCK { a[..BLOCK] == b[..BLOCK] } else { a[..w] == b[..w] };
+            same || near
+                && match (a.first_chunk::<BLOCK>(), b.first_chunk::<BLOCK>()) {
+                    (Some(a), Some(b)) if w == BLOCK => noise.add(a, b),
+                    _ => noise.add(&a[..w], &b[..w]),
+                }
         };
         for row in 0..h {
             if !equal(
                 &self.y[(y + row) * self.ys + x..],
                 &prev.y[(sy + row) * prev.ys + sx..],
+                &mut luma,
             ) {
-                return false;
+                return None;
             }
+        }
+        if !luma.dithering(w * h) {
+            return None;
         }
         for row in 0..h / 2 {
             let cur = &self.uv[(y / 2 + row) * self.uvs + x..];
             let start = (sy / 2 + row) * prev.uvs + (sx & !1);
-            if !equal(cur, &prev.uv[start..]) {
-                return false;
+            // (The sample next to the one taken counts for the limit on each pixel only.)
+            let mut other = Noise::default();
+            if !equal(cur, &prev.uv[start..], &mut chroma) {
+                return None;
             }
-            if sx & 1 != 0 && !equal(cur, &prev.uv[start + 2..]) {
-                return false;
+            if sx & 1 != 0 && !equal(cur, &prev.uv[start + 2..], &mut other) {
+                return None;
             }
             if sy & 1 != 0 {
                 let next = &prev.uv[start + prev.uvs..];
-                if !equal(cur, next) || (sx & 1 != 0 && !equal(cur, &next[2..])) {
-                    return false;
+                if !equal(cur, next, &mut other) || (sx & 1 != 0 && !equal(cur, &next[2..], &mut other)) {
+                    return None;
                 }
             }
         }
-        true
+        chroma.dithering(w * h / 2).then_some(match luma.sum + chroma.sum {
+            0 => Match::Exact,
+            _ => Match::Near,
+        })
     }
 }
 
@@ -512,6 +577,21 @@ fn apply<F: Fn(usize) + Sync>(n: usize, f: &F) {
             one::<F>,
         )
     }
+}
+
+/// Where 8 pixels get lighter (1) or darker (2) to the right by more than dithering does: a byte each.
+#[inline(always)]
+fn edges(p: &[u8; 9]) -> u64 {
+    const LOW: u64 = 0x7f7f7f7f7f7f7f7f;
+    // Half the values, so that each byte has room for a borrow.
+    let a = u64::from_le_bytes(p[..8].try_into().unwrap()) >> 1 & LOW;
+    let b = u64::from_le_bytes(p[1..].try_into().unwrap()) >> 1 & LOW;
+    // The high bit of a byte: larger by 2 or more.
+    let larger = |a: u64, b: u64| {
+        let d = (a | !LOW) - b;
+        d & ((d & LOW) + 0x7e7e7e7e7e7e7e7e) & !LOW
+    };
+    larger(b, a) >> 7 | larger(a, b) >> 6
 }
 
 /// The 32 px blocks that changed, in raster order. Compared a row of the picture at a time, as it
@@ -598,11 +678,22 @@ const NEAR_SAMPLES: usize = 1024;
 // sampled (one in 169, the steps being 11 and 13) that is the true vector, nearer than any
 // repetition. The vectors voted most are ranked by how many of (a sample of) the changed blocks
 // they move.
-fn motion(prev: Nv12, cur: Nv12, dirty: &[Rect]) -> Vec<(i32, i32)> {
+//
+// `near`: a sample's content is where it gets lighter or darker, which dithering leaves alone.
+fn motion(prev: Nv12, cur: Nv12, dirty: &[Rect], near: bool) -> Vec<(i32, i32)> {
     if dirty.len() < 48 {
         return Vec::new();
     }
     let hash = |image: Nv12, x: usize, y: usize| {
+        if near {
+            let at = |dy: usize, dx: usize| {
+                let start = (y + dy) * image.ys + x + dx;
+                edges(image.y[start..start + 9].try_into().unwrap())
+            };
+            // 2 bits of each byte, side by side.
+            let s = at(0, 0) | at(3, 8) << 2 | at(7, 0) << 4 | at(11, 8) << 6;
+            return (s != 0).then(|| ((s ^ s >> 29).wrapping_mul(0x9e3779b97f4a7c15) >> 48) as usize);
+        }
         // One short horizontal run is highly ambiguous on text and can land
         // entirely in line spacing. Mix four rows spanning adjacent glyphs.
         let at = |dy: usize, dx: usize| {
@@ -628,10 +719,11 @@ fn motion(prev: Nv12, cur: Nv12, dirty: &[Rect]) -> Vec<(i32, i32)> {
         }
         let a = y * cur.ys + x;
         let b = py * prev.ys + px;
-        let same = cur.y[a..a + 16] == prev.y[b..b + 16]
-            && cur.y[a + cur.ys..a + cur.ys + 16] == prev.y[b + prev.ys..b + prev.ys + 16]
-            && cur.y[a + 7 * cur.ys..a + 7 * cur.ys + 16] == prev.y[b + 7 * prev.ys..b + 7 * prev.ys + 16];
-        same.then_some(d)
+        let same = |row: usize| {
+            let (a, b) = (&cur.y[a + row * cur.ys..][..16], &prev.y[b + row * prev.ys..][..16]);
+            a == b || near && Noise::default().add(a, b)
+        };
+        (same(0) && same(1) && same(7)).then_some(d)
     };
     let norm = |(dx, dy): (i32, i32)| (dx.unsigned_abs() + dy.unsigned_abs()) as usize;
     // Every sample of `cur` in the changes `dirty`, in order.
@@ -639,7 +731,7 @@ fn motion(prev: Nv12, cur: Nv12, dirty: &[Rect]) -> Vec<(i32, i32)> {
         for r in dirty {
             let (x0, y0) = (r.x as usize, r.y as usize);
             for y in ((y0.div_ceil(11) * 11)..(y0 + r.h as usize).min(cur.height.saturating_sub(11))).step_by(11) {
-                for x in ((x0.div_ceil(11) * 11)..(x0 + r.w as usize).min(cur.width.saturating_sub(15))).step_by(11) {
+                for x in ((x0.div_ceil(11) * 11)..(x0 + r.w as usize).min(cur.width.saturating_sub(16))).step_by(11) {
                     f(x, y);
                 }
             }
@@ -655,7 +747,7 @@ fn motion(prev: Nv12, cur: Nv12, dirty: &[Rect]) -> Vec<(i32, i32)> {
         split(prev.height.saturating_sub(11).div_ceil(13), |rows| {
             let mut out = Vec::with_capacity(rows.len() * prev.width.div_ceil(13));
             for y in rows.map(|row| row * 13) {
-                for x in (0..prev.width.saturating_sub(15)).step_by(13) {
+                for x in (0..prev.width.saturating_sub(16)).step_by(13) {
                     if let Some(k) = hash(prev, x, y) {
                         out.push((k, ((y as u32) << 16) | x as u32));
                     }
@@ -693,7 +785,7 @@ fn motion(prev: Nv12, cur: Nv12, dirty: &[Rect]) -> Vec<(i32, i32)> {
     }
     let found: usize = far.values().sum();
     let scattered = found >= 32 && far.values().max().is_some_and(|&n| n * 2 < found);
-    let mut near = HashMap::<(i32, i32), usize>::new();
+    let mut nearby = HashMap::<(i32, i32), usize>::new();
     if scattered {
         // The samples to look for, and the places with the content of any of them, by content (in
         // the order first looked for), each content's in raster order: the i-th's are
@@ -792,7 +884,7 @@ fn motion(prev: Nv12, cur: Nv12, dirty: &[Rect]) -> Vec<(i32, i32)> {
         })
         .concat()
         {
-            *near.entry(d).or_default() += 1;
+            *nearby.entry(d).or_default() += 1;
         }
     }
     BUFFERS.set((table, index));
@@ -802,7 +894,7 @@ fn motion(prev: Nv12, cur: Nv12, dirty: &[Rect]) -> Vec<(i32, i32)> {
         v.into_iter().take(4).map(|(d, _)| d)
     };
     let mut candidates: Vec<(i32, i32)> = top(far).collect();
-    for d in top(near) {
+    for d in top(nearby) {
         if !candidates.contains(&d) {
             candidates.push(d);
         }
@@ -819,7 +911,7 @@ fn motion(prev: Nv12, cur: Nv12, dirty: &[Rect]) -> Vec<(i32, i32)> {
                 .step_by(step)
                 .filter(|r| {
                     let (x, y) = (r.x as i32 + d.0, r.y as i32 + d.1);
-                    x >= 0 && y >= 0 && cur.matches(prev, **r, x as usize, y as usize)
+                    x >= 0 && y >= 0 && cur.matches(prev, **r, x as usize, y as usize, near).is_some()
                 })
                 .count();
             (d, moved)
@@ -994,14 +1086,20 @@ fn place(mut pending: Vec<Rect>, slots: &[(u16, u16)]) -> Option<Vec<(usize, Mov
 }
 
 pub fn analyze(prev: Nv12, cur: Nv12) -> Option<Plan> {
-    plan_regions(prev, cur, false)
+    plan_regions(prev, cur, false, false)
 }
 
 pub fn analyze_tiered(prev: Nv12, cur: Nv12) -> Option<Plan> {
-    plan_regions(prev, cur, true)
+    plan_regions(prev, cur, true, false)
 }
 
-fn plan_regions(prev: Nv12, cur: Nv12, tiered: bool) -> Option<Plan> {
+/// [`analyze_tiered`], but what moved may differ by the system's dithering (`Plan::near`): the
+/// viewer gets the pixels as they were, for the caller to send again some time.
+pub fn analyze_near(prev: Nv12, cur: Nv12) -> Option<Plan> {
+    plan_regions(prev, cur, true, true)
+}
+
+fn plan_regions(prev: Nv12, cur: Nv12, tiered: bool, near: bool) -> Option<Plan> {
     if (prev.width, prev.height) != (cur.width, cur.height) {
         return None;
     }
@@ -1013,15 +1111,18 @@ fn plan_regions(prev: Nv12, cur: Nv12, tiered: bool) -> Option<Plan> {
     let mut plan = Plan::plain(Route::Moves);
     plan.tier = tiered.then_some(0);
     let legacy = atlas_size(w as u16, h as u16);
-    let vectors = motion(prev, cur, &dirty);
+    let vectors = motion(prev, cur, &dirty, near);
+    let inexact = AtomicBool::new(false);
     let shifted = |dst: Rect| {
         vectors.iter().find_map(|&(dx, dy)| {
             let (x, y) = (dst.x as i32 + dx, dst.y as i32 + dy);
-            (x >= 0 && y >= 0 && cur.matches(prev, dst, x as usize, y as usize)).then_some(Move {
-                src_x: x as u16,
-                src_y: y as u16,
-                dst,
-            })
+            if x < 0 || y < 0 {
+                return None;
+            }
+            if cur.matches(prev, dst, x as usize, y as usize, near)? == Match::Near {
+                inexact.store(true, Ordering::Relaxed);
+            }
+            Some(Move { src_x: x as u16, src_y: y as u16, dst })
         })
     };
     if !vectors.is_empty() {
@@ -1042,6 +1143,7 @@ fn plan_regions(prev: Nv12, cur: Nv12, tiered: bool) -> Option<Plan> {
         });
         vertical(&mut plan.moves);
     }
+    plan.near = inexact.load(Ordering::Relaxed);
     if dirty.is_empty() {
         return Some(bounded(plan));
     }
@@ -1079,7 +1181,7 @@ fn plan_regions(prev: Nv12, cur: Nv12, tiered: bool) -> Option<Plan> {
                                 w: (r.x + r.w - x).min(fine as u16),
                                 h: (r.y + r.h - y).min(fine as u16),
                             };
-                            if cur.matches(prev, dst, x as usize, y as usize) {
+                            if cur.matches(prev, dst, x as usize, y as usize, false).is_some() {
                                 continue;
                             }
                             match shifted(dst) {
@@ -1120,6 +1222,7 @@ fn plan_regions(prev: Nv12, cur: Nv12, tiered: bool) -> Option<Plan> {
         vertical(&mut extra);
         let original = plan.moves.len();
         plan.moves.extend(extra);
+        plan.near = inexact.load(Ordering::Relaxed);
         let refined = layout(&fringe, grid, w, h, plan);
         if !tiered || refined.copies.len() + refined.moves.len() <= 768 {
             return Some(bounded(refined));
@@ -1241,6 +1344,7 @@ pub fn paired_atlases(plan: &Plan, w: u16, h: u16) -> Option<[Plan; 2]> {
         tier: Some(tier as u8 + 1),
         moves: vec![],
         copies: vec![],
+        near: false,
     };
     let mut pair = [atlas(i), atlas(j)];
     // Undo the single atlas's wrapping. No pixels are read here.
