@@ -120,13 +120,15 @@ unsafe fn device_for(
 }
 
 /// Where the pointer is drawn into the picture: its cursor handle, top-left corner in `src`,
-/// and scan-out rotation (so switching between GDI snapshot and DXGI scan-out invalidates it).
+/// scan-out rotation (so switching between GDI snapshot and DXGI scan-out invalidates it) and
+/// the width of its lines.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct PointerAt {
     cursor: usize,
     x: i32,
     y: i32,
     turns: u8,
+    stroke: u32,
 }
 
 struct DrawnPointer {
@@ -144,6 +146,9 @@ struct Pointer {
     /// Pre-rotated pointer images keyed by (cursor handle, scanout_turns) for rotated monitors.
     rotated: HashMap<(usize, u8), Rc<Shape>>,
     drawn: Option<DrawnPointer>,
+    /// How wide the images draw the one-pixel lines of the text pointer: the picture is made
+    /// smaller with the pointer in it, which would leave little of them (0: not set yet).
+    stroke: u32,
     /// 128×128 readback texture for the pixels under the pointer (render() caps shapes at 128).
     staging: Option<(ID3D11Texture2D, DXGI_FORMAT)>,
     /// Rate-limit transient draw failures without permanently disabling cursor_in_video.
@@ -456,6 +461,7 @@ impl Capture {
         GetCursorInfo(&mut ci).ok()?;
         let cursor = super::mouse::visible(&ci)?;
         let key = cursor.0 as usize;
+        let stroke = self.pointer.stroke;
         if self.pointer.shapes.len() > 64 {
             self.pointer.shapes.clear();
             self.pointer.rotated.clear();
@@ -464,7 +470,7 @@ impl Capture {
             .pointer
             .shapes
             .entry(key)
-            .or_insert_with(|| super::mouse::render(cursor, 1.0).map(Rc::new))
+            .or_insert_with(|| super::mouse::render(cursor, 1.0, stroke).map(Rc::new))
             .clone()?;
         let ux = ci.ptScreenPos.x - self.origin.0 - base.hot.0 as i32;
         let uy = ci.ptScreenPos.y - self.origin.1 - base.hot.1 as i32;
@@ -490,7 +496,7 @@ impl Capture {
                 })
                 .clone()
         };
-        Some((PointerAt { cursor: key, x, y, turns }, shape))
+        Some((PointerAt { cursor: key, x, y, turns, stroke }, shape))
     }
 
     /// The pointer moved or changed since it was last drawn into the picture: time for a new
@@ -503,10 +509,18 @@ impl Capture {
         now != self.pointer.drawn.as_ref().map(|d| d.at)
     }
 
-    /// Puts the pointer into `src` where it is now (and the desktop back where it was).
-    fn update_pointer(&mut self) {
+    /// Puts the pointer into `src` where it is now (and the desktop back where it was), for a
+    /// picture of `w`×`h`.
+    fn update_pointer(&mut self, w: u32, h: u32) {
         if !self.cursor_in_video {
             return;
+        }
+        let desktop = self.src.as_ref().map_or(0, |s| s.1.max(s.2));
+        let stroke = crate::pixels::stroke_for(desktop, w.max(h));
+        if stroke != self.pointer.stroke {
+            self.pointer.stroke = stroke;
+            self.pointer.shapes.clear();
+            self.pointer.rotated.clear();
         }
         match unsafe { self.draw_pointer() } {
             Ok(()) => self.pointer.err_logged = false,
@@ -580,7 +594,7 @@ impl Capture {
     pub fn convert_cpu(&mut self, w: u32, h: u32) -> Result<&[u8]> {
         unsafe {
             let (src, sw, sh) = self.src.clone().ok_or_else(|| anyhow!("no desktop image yet"))?;
-            self.update_pointer();
+            self.update_pointer(w, h);
             if self.src_format != DXGI_FORMAT_B8G8R8A8_UNORM && self.src_format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB {
                 return Err(anyhow!("desktop image format {:?} is not BGRA", self.src_format));
             }
@@ -722,7 +736,7 @@ impl Capture {
     pub fn convert(&mut self, w: u32, h: u32, chroma_444: bool) -> Result<ID3D11Texture2D> {
         unsafe {
             let (sw, sh) = self.src.as_ref().map(|s| (s.1, s.2)).ok_or_else(|| anyhow!("no desktop image yet"))?;
-            self.update_pointer();
+            self.update_pointer(w, h);
             let vctx = self.video.as_ref().map(|v| v.1.clone()).ok_or_else(|| anyhow!("no GPU video processor"))?;
             let format = if chroma_444 { DXGI_FORMAT_AYUV } else { DXGI_FORMAT_NV12 };
             let rotated = self.src_rotated;

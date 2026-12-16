@@ -113,6 +113,6 @@ pub fn visible(ci: &CURSORINFO) -> Option<HCURSOR> {
 }
 
 /// `cursor::render`, or the plain arrow for a cursor that can't be drawn.
-pub unsafe fn render(h: HCURSOR, scale: f32) -> Option<super::cursor::Shape> {
-    super::cursor::render(h, scale).or_else(|| super::cursor::render(arrow(), scale))
+pub unsafe fn render(h: HCURSOR, scale: f32, stroke: u32) -> Option<super::cursor::Shape> {
+    super::cursor::render(h, scale, stroke).or_else(|| super::cursor::render(arrow(), scale, stroke))
 }

@@ -32,10 +32,11 @@ impl Drop for Cursors {
     }
 }
 
-/// Bilinear resize in premultiplied space, returned as straight alpha.
+/// Bilinear resize in premultiplied space, returned as straight alpha. Smaller, it would skip
+/// the thin lines of a text pointer: averaged instead.
 fn resize(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
-    if sw == dw && sh == dh {
-        return src.to_vec();
+    if dw <= sw && dh <= sh {
+        return crate::pixels::resize_bgra(src, (sw, sh), (dw, dh));
     }
     let px = |x: i64, y: i64| -> [f32; 4] {
         let x = x.clamp(0, sw as i64 - 1) as usize;
