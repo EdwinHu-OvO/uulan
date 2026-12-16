@@ -27,6 +27,7 @@ final class RegionEncoder: FrameEncoder {
     private let id: UInt64
     /// Swift's clock to the engine's.
     private let engineUs: (UInt64) -> UInt64
+    private let refineAfterUs: () -> UInt64
 
     private let lock = NSLock()
     private var pending: (CVPixelBuffer, CMTime, UInt64, UInt64)?   // (pb, pts, captureUs, enqueuedUs)
@@ -137,7 +138,7 @@ final class RegionEncoder: FrameEncoder {
     }
 
     init(id: UInt64, width: Int, height: Int, fps: Int, bitrateKbps: Int, firstFrameId: UInt32 = 1,
-         engineUs: @escaping (UInt64) -> UInt64) throws {
+         engineUs: @escaping (UInt64) -> UInt64, refineAfterUs: @escaping () -> UInt64) throws {
         guard width > 0, height > 0, width <= 8192, height <= 8192, width % 2 == 0, height % 2 == 0 else {
             throw HostError.encoder("HEVC regions: unsupported size \(width)x\(height)")
         }
@@ -148,6 +149,7 @@ final class RegionEncoder: FrameEncoder {
         self.kbps = bitrateKbps
         self.nextFrameId = max(1, firstFrameId)
         self.engineUs = engineUs
+        self.refineAfterUs = refineAfterUs
         // Fail now (the session falls back) rather than on the first picture.
         full = try Track(width: width, height: height, fps: fps, kbps: bitrateKbps, atlas: false)
         log("encoder: HEVC regions \(width)x\(height)@\(fps) \(bitrateKbps)kbps")
@@ -390,6 +392,10 @@ final class RegionEncoder: FrameEncoder {
     /// How long refinement should wait (µs) so as not to be in a capture's way: one is waiting, or
     /// expected before the refinement would be done. 0: now.
     private func captureDueUs(_ now: UInt64, _ cost: UInt64) -> UInt64 {
+        // Read outside our locks. A new capture wakes the loop immediately.
+        // Leave the engine timer armed so a final repair needs no new capture.
+        let after = refineAfterUs()
+        if after > now { return after - now }
         lock.lock(); defer { lock.unlock() }
         if pending != nil { return 1_000 }
         guard periodUs > 0, now < refineAtUs + Self.refineLateUs else { return 0 }
@@ -438,6 +444,7 @@ final class RegionEncoder: FrameEncoder {
         var plan = [UInt32](repeating: 0, count: 14)
         // Counted by the engine once, on the call that gets past its first checks (not on a
         // wait, and not again on the retry with the pictures locked).
+        let interacting = !refine && refineAfterUs() > Clock.nowUs()
         var unnoted = offered
         func ask() -> UInt8 {
             if refine {
@@ -450,11 +457,11 @@ final class RegionEncoder: FrameEncoder {
                 let targetFps = UInt32(max(1, fps))
                 if var o = old {
                     return withUnsafePointer(to: &o) { p in
-                        uulan_hs_region_plan(id, p, c, UInt16(width), UInt16(height), force, UInt32(kbps), targetFps, n,
+                        uulan_hs_region_plan(id, p, c, UInt16(width), UInt16(height), force, UInt32(kbps), targetFps, n, interacting,
                                              engineUs(captureUs), fid, &plan)
                     }
                 }
-                return uulan_hs_region_plan(id, nil, c, UInt16(width), UInt16(height), force, UInt32(kbps), targetFps, n,
+                return uulan_hs_region_plan(id, nil, c, UInt16(width), UInt16(height), force, UInt32(kbps), targetFps, n, interacting,
                                             engineUs(captureUs), fid, &plan)
             }
             if step != 3 { unnoted = 0 }

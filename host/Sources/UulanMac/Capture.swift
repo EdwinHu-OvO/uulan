@@ -336,7 +336,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         let format = cfg.pixelFormat == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
             ? "444v" : (cfg.pixelFormat == kCVPixelFormatType_32BGRA ? "BGRA" : "420v")
-        let backend = source == nil ? "ScreenCaptureKit" : "CGDisplayStream (RGB10)"
+        let backend = source.map { $0.usesRGB10 ? "CGDisplayStream (RGB10)" : "CGDisplayStream (NV12)" } ?? "ScreenCaptureKit"
         log("capture: display \(displayID) (\(hz)Hz) -> \(cfg.width)x\(cfg.height) @\(activeFps)fps \(format) " +
             "via \(backend), pacing=\(pace ? "fractional" : "source"), cursor in video=\(cfg.showsCursor), audio=\(cfg.capturesAudio)")
     }

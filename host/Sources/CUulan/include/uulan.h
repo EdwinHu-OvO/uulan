@@ -179,7 +179,7 @@ typedef struct {
 /// 4: lock the pictures and retry with planes; 5: a queued move/inline packet, finish with
 /// an empty access unit when it reaches the front.
 uint8_t uulan_hs_region_plan(uint64_t id, const UulanNv12 *prev, const UulanNv12 *cur, uint16_t w, uint16_t h,
-                             bool force_key, uint32_t kbps, uint32_t fps, uint32_t offered,
+                             bool force_key, uint32_t kbps, uint32_t fps, uint32_t offered, bool interacting,
                              uint64_t capture_us, uint32_t frame_id, uint32_t *out);
 /// The calling thread works in short bursts that the stream waits for: told of each and of when it
 /// has to be done, the system doesn't clock the cores and memory down in between. NULL (all take it)

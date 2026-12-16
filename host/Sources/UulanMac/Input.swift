@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import IOKit
+import os
 import UulanAppleCore
 
 /// Injects mouse/keyboard events received from the Windows client.
@@ -19,6 +20,18 @@ final class InputInjector {
     private var activePresses: [UInt8: ActivePress] = [:]
     private var nextEventNumber: Int64 = 0
     private var draggedSinceDown = false
+    private let motionUntilUs = OSAllocatedUnfairLock(initialState: UInt64(0))
+
+    /// Keep repair pictures out of a drag or scroll, including the short gaps
+    /// between wheel notches. The encoder must never wait for event delivery.
+    var refineAfterUs: UInt64 {
+        motionUntilUs.withLock { $0 }
+    }
+
+    private func noteMotionLocked() {
+        let deadline = Clock.nowUs() + 120_000
+        motionUntilUs.withLock { $0 = deadline }
+    }
 
     private var pressedKeys: Set<UInt16> = []   // mac virtual keycodes
     private var modifiers: CGEventFlags = []
@@ -124,6 +137,7 @@ final class InputInjector {
         applyModifiersLocked(to: ev)
         if let drag = drag {
             if p.x != lastPos.x || p.y != lastPos.y {
+                noteMotionLocked()
                 draggedSinceDown = true
                 clickCount = 0
             }
@@ -154,6 +168,7 @@ final class InputInjector {
         applyModifiersLocked(to: ev)
         if let drag = drag {
             if dx != 0 || dy != 0 {
+                noteMotionLocked()
                 draggedSinceDown = true
                 clickCount = 0
             }
@@ -230,6 +245,7 @@ final class InputInjector {
         let iy = Int32(scrollAccY.rounded(.towardZero))
         let ix = Int32(scrollAccX.rounded(.towardZero))
         guard iy != 0 || ix != 0 else { return }
+        noteMotionLocked()
         scrollAccY -= Double(iy)
         scrollAccX -= Double(ix)
         guard let ev = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,

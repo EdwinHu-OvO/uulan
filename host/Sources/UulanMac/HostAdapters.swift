@@ -293,7 +293,8 @@ final class HostSessionAdapter {
         if regions {
             do {
                 enc = try RegionEncoder(id: id, width: w, height: h, fps: fps, bitrateKbps: kbps, firstFrameId: firstFrameId,
-                                        engineUs: { $0 > offset ? $0 - offset : 0 })
+                                        engineUs: { $0 > offset ? $0 - offset : 0 },
+                                        refineAfterUs: { [weak self] in self?.injector?.refineAfterUs ?? 0 })
             } catch {
                 log("HEVC regions unavailable (\(error)), plain HEVC instead")
             }

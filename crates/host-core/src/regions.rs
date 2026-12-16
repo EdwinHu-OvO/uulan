@@ -481,7 +481,7 @@ impl RegionCoder {
     /// screen the other way around: see [`Quick`]). None:
     /// [`analyze`] them, a millisecond or two at 4K, without the lock, then [`decide`](Self::decide).
     pub fn begin(&mut self, has_prev: bool, force_key: bool, kbps: u32, now_us: u64, busy: bool) -> Option<Step> {
-        self.begin_paced(has_prev, force_key, kbps, self.chooser.target_fps, 1, now_us, busy)
+        self.begin_paced(has_prev, force_key, kbps, self.chooser.target_fps, 1, false, now_us, busy)
     }
 
     /// [`begin`](Self::begin) with the stream's `target_fps` and how many captures arrived from the
@@ -494,6 +494,7 @@ impl RegionCoder {
         kbps: u32,
         target_fps: u32,
         offered: u32,
+        interacting: bool,
         now_us: u64,
         busy: bool,
     ) -> Option<Step> {
@@ -508,6 +509,7 @@ impl RegionCoder {
         let mode = self.chooser.mode;
         self.chooser.qp = self.qp;
         self.chooser.kbps = kbps as u64;
+        self.chooser.interacting = interacting && self.chooser.target_fps > 60;
         self.chooser.sharpened(self.quick.quiet);
         self.chooser.tick(now_us, self.ready);
         if self.chooser.mode != mode {
@@ -1486,6 +1488,8 @@ struct Chooser {
     /// no more on average, whatever a window measured.
     target_fps: u32,
     kbps: u64,
+    /// Remote drag or wheel events are still arriving.
+    interacting: bool,
     /// The atlas QP now, and the one region updates start or go on at.
     qp: u8,
     start_qp: Option<u8>,
@@ -1587,6 +1591,7 @@ impl Chooser {
             skip: false,
             catching_up: 0,
             target_fps: 0,
+            interacting: false,
             kbps: u64::MAX,
             qp: ATLAS_QP_MIN,
             start_qp: None,
@@ -1736,7 +1741,11 @@ impl Chooser {
             true => WINDOW_US / 2,
             false => WINDOW_US,
         };
-        if dt < enough && !over && !gap_ready {
+        // A whole-picture encoder can already have throttled the capture rate.
+        // Meeting that lower rate doesn't make it fast enough for a drag.
+        let interactive_ready = self.interacting && self.mode == Mode::Plain && self.left.is_none()
+            && local_updates && dt >= 150_000 && w.frames >= WINDOW_MIN_FRAMES;
+        if dt < enough && !over && !gap_ready && !interactive_ready {
             return;
         }
         if w.frames < WINDOW_MIN_FRAMES && !over && !gap_ready {
@@ -1781,7 +1790,9 @@ impl Chooser {
                 let stale = stale && !(self.qp <= ATLAS_QP_SOONER && bar.is_some_and(|bar| rate * 2 <= bar));
                 // Far more than as many plain pictures were ever seen to cost here: that can't wait.
                 let dear = self.plain.is_some_and(|p| rate * 2 > p.rate * p.every / 1000 * 3);
-                if matters && settled && (dear || stale && now >= self.next[Mode::Plain as usize]) {
+                // Avoid a half-second full-screen probe in the middle of a gesture.
+                // An actual budget overrun still switches above.
+                if !self.interacting && matters && settled && (dear || stale && now >= self.next[Mode::Plain as usize]) {
                     self.switch(Mode::Plain, Some(rate), now);
                 }
             }
@@ -1807,11 +1818,12 @@ impl Chooser {
                 // so that it is about what plain pictures cost now. None: plain pictures do better.
                 let every = w.demanded(dt, self.target_fps) * 1000 / (w.frames + w.still).max(1) as u64;
                 let more = if fps_need > 0 { every.clamp(1000, 2000) } else { 1000 };
+                let prefer_motion = fps_need > 0 || self.interacting;
                 let fit = |raw: u64, k: u64, rate: u64| {
                     let guess = raw * k / 1000;
                     // What region updates may cost at least.
                     let fair = rate.max(ACCOUNT_MIN_KBPS * 1000 / ALLOWANCE);
-                    let most = match (local_updates, fps_need > 0) {
+                    let most = match (local_updates, prefer_motion) {
                         (true, true) => ATLAS_QP_FAIR,
                         (true, false) => ATLAS_QP_SOONER,
                         // Mostly the whole screen: no faster, only cheaper.

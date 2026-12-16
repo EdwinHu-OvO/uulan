@@ -1157,6 +1157,56 @@ fn plain_pictures_in_time_give_way_to_region_updates_of_about_the_same_cost() {
     }
 }
 
+#[test]
+fn drag_can_leave_a_throttled_full_encoder_without_relaxing_the_budget() {
+    // The controller already throttled captures to 90 fps: none are missed
+    // now, but each whole picture still costs about 11 ms to encode.
+    for (motion, local, cost, expected) in [
+        (true, true, 60_000, Mode::Regions),
+        (false, true, 60_000, Mode::Plain),
+        (true, false, 60_000, Mode::Plain),
+        (true, true, 120_000, Mode::Plain),
+    ] {
+        let mut c = Chooser { target_fps: 90, interacting: motion, kbps: 80_000, ..Chooser::new() };
+        for i in 0..60 {
+            let now = i * 11_111;
+            c.tick(now, true);
+            if c.mode == Mode::Regions {
+                assert!(now < 200_000);
+                assert!((ATLAS_QP_SOONER + 1..=ATLAS_QP_FAIR).contains(&c.start_qp.unwrap()));
+                break;
+            }
+            c.note_offered(1);
+            c.count(20_000, false, now);
+            c.estimated(cost, !local, local);
+        }
+        assert_eq!(c.mode, expected, "motion {motion}, local {local}, cost {cost}");
+    }
+}
+
+#[test]
+fn defer_a_full_size_probe_during_drag_but_still_act_on_overspending() {
+    for (motion, bytes, expected) in [
+        (false, 16_000, Mode::Plain),
+        (true, 16_000, Mode::Regions),
+        (true, 120_000, Mode::Plain),
+    ] {
+        let mut c = Chooser {
+            mode: Mode::Regions, target_fps: 144, interacting: motion, kbps: 80_000, qp: 32,
+            plain: Some(Plain { rate: 20_000, then: 20_000, cost: ATLAS_COST_START, every: 1000 }),
+            ..Chooser::new()
+        };
+        for i in 0..=50 {
+            let now = i * 10_000;
+            c.tick(now, true);
+            if c.mode == Mode::Plain { break }
+            c.count(bytes, false, now);
+            c.expected(bytes, bytes);
+        }
+        assert_eq!(c.mode, expected, "motion {motion}, bytes {bytes}");
+    }
+}
+
 /// A 4K window dragged on a 144 Hz screen: plain pictures manage 80 fps, `plain` bytes each, region
 /// updates all of them, at `region` bytes each at the best QP. Returns when region updates were
 /// tried, and the bytes of every picture after that against what plain ones cost.

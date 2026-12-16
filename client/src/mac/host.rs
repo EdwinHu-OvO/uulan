@@ -675,6 +675,7 @@ pub unsafe extern "C" fn uulan_hs_region_plan(
     kbps: u32,
     fps: u32,
     offered: u32,
+    interacting: bool,
     capture_us: u64,
     frame_id: u32,
     out: *mut u32,
@@ -696,7 +697,7 @@ pub unsafe extern "C" fn uulan_hs_region_plan(
         return 3;
     }
     let busy = r.jobs.back().is_some_and(|j| !j.region());
-    let step = match r.coder.as_mut().unwrap().begin_paced(has_prev, force_key, kbps, fps, offered, now, busy) {
+    let step = match r.coder.as_mut().unwrap().begin_paced(has_prev, force_key, kbps, fps, offered, interacting, now, busy) {
         Some(step) => step,
         None => {
             let Some((prev, cur)) = pictures else { return 4 };
