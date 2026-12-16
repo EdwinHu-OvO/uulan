@@ -325,11 +325,17 @@ impl RegionCoder {
         if self.chooser.mode != Mode::Plain {
             return;
         }
+        // The initial bytes/px guess knows nothing about this desktop. Count cheap hardware
+        // candidates separately so they can get one measured trial even if that guess is high.
+        let local = self.dual && plan.as_ref().is_some_and(|p| {
+            p.route == Route::Moves || p.route == Route::Atlas && p.dimensions(self.w, self.h)
+                .is_some_and(|(w, h)| 2 * w as u32 * h as u32 <= self.w as u32 * self.h as u32)
+        });
         let (bytes, whole) = match plan {
             Some(plan) => self.shadow(&plan, cur, self.base.unwrap_or(0)),
             None => (0, true),
         };
-        self.chooser.estimated(bytes, whole);
+        self.chooser.estimated(bytes, whole, local);
     }
 
     /// The step for a capture compared with the last committed picture.
@@ -885,7 +891,8 @@ fn pixels(plan: &Plan) -> u64 {
 
 /// Region updates or plain pictures, whichever costs less now. The mode in use is measured over
 /// windows of [`WINDOW_US`]; the other one is known from when it was last used, or estimated.
-/// It starts with plain pictures: region updates are used once they are shown to cost less.
+/// Starts with plain pictures. A UHR3 peer can take an early measured trial on sustained local
+/// changes. The same budget and backoff as for a normal trial apply.
 ///
 /// - Plain pictures are still analysed (a millisecond or two at 4K, while the encoder works on
 ///   them: plain video's frame rate): what region updates would have sent for them is estimated (moves and inline blocks exactly, atlas pictures at the
@@ -947,11 +954,12 @@ struct Window {
     estimated: u32,
     shadow: u64,
     whole: u32,
+    local: u32,
 }
 
 impl Window {
     fn at(start: u64) -> Self {
-        Window { start, bytes: 0, frames: 0, estimated: 0, shadow: 0, whole: 0 }
+        Window { start, bytes: 0, frames: 0, estimated: 0, shadow: 0, whole: 0, local: 0 }
     }
 
     /// What region updates would have sent (bytes) for the pictures counted.
@@ -996,9 +1004,10 @@ impl Chooser {
         }
     }
 
-    fn estimated(&mut self, bytes: u64, whole: bool) {
+    fn estimated(&mut self, bytes: u64, whole: bool, local: bool) {
         if let Some(w) = &mut self.win {
             w.estimated += 1;
+            w.local += local as u32;
             w.shadow += bytes;
             w.whole += whole as u32;
         }
@@ -1033,7 +1042,9 @@ impl Chooser {
         let credit = if self.mode == Mode::Regions { self.credit.max(0) as u64 } else { 0 };
         let over = w.frames >= WINDOW_MIN_FRAMES / 2
             && self.bar().is_some_and(|bar| w.bytes * 8_000 * 20 > bar.saturating_mul(WINDOW_US * 21) + credit * 20);
-        if dt < WINDOW_US && !over {
+        let probe = self.mode == Mode::Plain && self.last_switch.is_none() && dt >= 80_000
+            && w.frames >= WINDOW_MIN_FRAMES && w.local >= WINDOW_MIN_FRAMES && w.local * 4 >= w.estimated * 3;
+        if dt < WINDOW_US && !over && !probe {
             return;
         }
         self.win = Some(Window::at(now));
@@ -1106,7 +1117,8 @@ impl Chooser {
                 let guess = raw * self.k / 1000;
                 self.plain = Some((rate, guess));
                 let clear = guess * 2 < rate;
-                if guess * 20 < rate * 19 && settled && (clear || now >= self.next[Mode::Regions as usize]) {
+                if (probe && rate >= COMPARE_MIN_KBPS)
+                    || (guess * 20 < rate * 19 && settled && (clear || now >= self.next[Mode::Regions as usize])) {
                     self.switch(Mode::Regions, Some(rate), Some(raw), now);
                 }
             }

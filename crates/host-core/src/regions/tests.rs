@@ -1005,3 +1005,32 @@ fn an_idr_is_refined_plain_video_is_not() {
     assert_eq!(c.refine_due(30_000), None);
     assert_eq!(c.refine(a.view(), 80_000, 5_000_000, false), Step::Still);
 }
+
+#[test]
+fn early_local_trial_is_measured_once_and_respects_the_rate_budget() {
+    let mut c = Chooser::new();
+    let mut plain = Chooser::new();
+    for (chooser, local) in [(&mut c, true), (&mut plain, false)] {
+        for i in 0..8 {
+            chooser.tick(i * 10_000);
+            chooser.count(20_000, false);
+            chooser.estimated(200_000, false, local);
+        }
+        chooser.tick(80_000);
+    }
+    assert_eq!(plain.mode, Mode::Plain);
+    assert_eq!(c.mode, Mode::Regions);
+    // Over the comparison budget within four frames: go back to full HEVC immediately.
+    for i in 1..=4 {
+        c.count(400_000, false);
+        c.tick(80_000 + i * 10_000);
+    }
+    assert_eq!(c.mode, Mode::Plain);
+    for i in 1..=60 {
+        c.count(20_000, false);
+        c.estimated(200_000, false, true);
+        c.tick(120_000 + i * 10_000);
+    }
+    assert_eq!(c.switches, 2);
+    assert_eq!(c.mode, Mode::Plain);
+}
