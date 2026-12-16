@@ -397,42 +397,6 @@ impl Encoder {
         }
         let dev_id = unsafe { device_id(device) };
         let old_igpu = old_intel_igpu(vendor, dev_id);
-        // Intel: the driver's Quick Sync runtime directly, for its low-power mode (Sunshine's way).
-        // The MFT if that fails. An old iGPU only tries H.264 there: its HEVC encoder is the
-        // shader one, and the runtime of those years only had it as a plug-in.
-        if vendor == 0x8086 && !want_444 && super::qsv::enabled() {
-            let codecs: &[bool] = match (want_hevc, old_igpu) {
-                (true, false) => &[true, false],
-                _ => &[false],
-            };
-            match super::qsv::QsvEncoder::new(
-                device,
-                dev_id,
-                old_igpu,
-                w,
-                h,
-                fps,
-                kbps,
-                codecs,
-                next_id.clone(),
-                out.clone(),
-                stats.clone(),
-            ) {
-                Ok(q) => {
-                    let (hevc, name) = (q.hevc, q.name.clone());
-                    return Ok(Encoder {
-                        backend: Backend::Qsv(Worker::new(q, "host-qsv")?),
-                        width: w,
-                        height: h,
-                        hevc,
-                        chroma_444: false,
-                        software: false,
-                        name,
-                    });
-                }
-                Err(e) => super::log(format!("qsv: 不可用，改用 Media Foundation MFT: {e:#}")),
-            }
-        }
         unsafe {
             let mut token = 0u32;
             let mut manager = None;
@@ -441,18 +405,46 @@ impl Encoder {
             manager.ResetDevice(device, token)?;
             let vendor_id = format!("VEN_{vendor:04X}");
             let mut errors = Vec::new();
-            // HEVC (smaller at the same quality) where the GPU encodes it as fast as H.264; on an
-            // old Intel iGPU H.264 first, HEVC only if H.264 can't open (wider than 4096).
-            let h264_first = want_hevc && old_igpu;
-            if h264_first {
-                super::log("encoder: older Intel graphics, H.264 first (its HEVC encoder shares the GPU's shaders)");
-            }
-            let codecs: &[bool] = match (want_hevc, h264_first) {
-                (false, _) => &[false],
-                (true, false) => &[true, false],
-                (true, true) => &[false, true],
-            };
+            // The viewer already chose a codec (including Auto). Try all backends for that
+            // codec before falling back: QSV H.264 must not preempt a working HEVC MFT.
+            let codecs: &[bool] = if want_hevc { &[true, false] } else { &[false] };
             for &hevc in codecs {
+                // Keep shader-assisted HEVC on the MFT for older Intel GPUs to limit 3D load.
+                // Their H.264 path still uses the dedicated low-power QSV encoder.
+                if vendor == 0x8086 && !want_444 && !(old_igpu && hevc) && super::qsv::enabled() {
+                    match super::qsv::QsvEncoder::new(
+                        device,
+                        dev_id,
+                        old_igpu,
+                        w,
+                        h,
+                        fps,
+                        kbps,
+                        &[hevc],
+                        next_id.clone(),
+                        out.clone(),
+                        stats.clone(),
+                    ) {
+                        Ok(q) => {
+                            let hevc = q.hevc;
+                            let name = q.name.clone();
+                            return Ok(Encoder {
+                                backend: Backend::Qsv(Worker::new(q, "host-qsv")?),
+                                width: w,
+                                height: h,
+                                hevc,
+                                chroma_444: false,
+                                software: false,
+                                name,
+                            });
+                        }
+                        Err(e) => {
+                            let error = format!("QSV {}: {e:#}", if hevc { "HEVC" } else { "H.264" });
+                            super::log(format!("{error}，改用 Media Foundation MFT"));
+                            errors.push(error);
+                        }
+                    }
+                }
                 let mut list = enum_hw(if hevc { MFVideoFormat_HEVC } else { MFVideoFormat_H264 });
                 // The encoder of the GPU that owns the capture device first.
                 list.sort_by_key(|a| attr_string(a, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute) != vendor_id);
@@ -462,6 +454,10 @@ impl Encoder {
                         Ok(mft) => return Self::start(mft, a, manager, name, w, h, fps, hevc, next_id, out, stats),
                         Err(e) => errors.push(format!("{name}: {e:#}")),
                     }
+                }
+                if hevc {
+                    let why = if errors.is_empty() { "none installed".to_string() } else { errors.join("; ") };
+                    super::log(format!("HEVC encoder unavailable ({why}): trying H.264"));
                 }
             }
             // Better a slow picture than none: the CPU encodes (Capture::convert_cpu feeds it).
