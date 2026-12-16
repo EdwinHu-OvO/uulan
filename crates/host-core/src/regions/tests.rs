@@ -572,7 +572,7 @@ impl Scene {
 }
 
 /// A run of pictures through a coder as the encoders would make them (30 a second): an atlas
-/// picture costs `atlas` bytes per 1000 changed pixels, a whole capture `plain` bytes, times the
+/// picture costs `atlas` bytes per 1000 changed pixels at the best QP, a whole capture `plain` bytes, times the
 /// pictures since the full-size encoder's last one (its reference is that old), an IDR 10 times.
 /// The full-size encoder keeps up to two pictures in flight, as the Mac's does.
 struct Sim {
@@ -647,7 +647,7 @@ impl Sim {
                     let (aw, ah) = job.atlas.map(|(w, h)| (w as usize, h as usize)).unwrap();
                     let (mut y, mut uv) = (vec![0; aw * ah], vec![0; aw * ah / 2]);
                     assert!(self.c.pack(&job, cur.view(), &mut y, aw, &mut uv, aw));
-                    let size = (job.pixels * atlas / 1000) as usize;
+                    let size = ((job.pixels * atlas / 1000) as f64 * at_qp(job.qp)) as usize;
                     let key = job.key;
                     let p = self.c.finish(job, &au(size), key).unwrap();
                     self.bytes += p.data.len() as u64;
@@ -1018,7 +1018,6 @@ fn no_priority_switch_when_plain_already_reaches_target_fps() {
     // region updates would cost more bits: keep plain video without an unconditional startup trial.
     let mut full_rate = Chooser::new();
     full_rate.target_fps = 100;
-    full_rate.stream_kbps = 80_000;
     for i in 0..60 {
         let now = i * 10_000;
         full_rate.tick(now, true);
@@ -1030,7 +1029,6 @@ fn no_priority_switch_when_plain_already_reaches_target_fps() {
 
     let mut slow_content = Chooser::new();
     slow_content.target_fps = 144;
-    slow_content.stream_kbps = 80_000;
     for i in 0..20 {
         let now = i * 40_000;
         slow_content.tick(now, true);
@@ -1041,51 +1039,154 @@ fn no_priority_switch_when_plain_already_reaches_target_fps() {
     assert_eq!((slow_content.mode, slow_content.switches), (Mode::Plain, 0));
 }
 
-#[test]
-fn fps_gap_on_local_updates_triggers_regions_and_stays_within_stream_budget() {
-    let mut c = Chooser::new();
-    c.target_fps = 144;
-    c.stream_kbps = 80_000;
-    let mut full_video = Chooser::new();
-    full_video.target_fps = 144;
-    full_video.stream_kbps = 80_000;
-
-    // 4K plain video manages only ~80 fps (1 frame per 12.5 ms) while capture offers ~144 fps
-    // (roughly 2 captures per plain step). Local window drag switches early; full-screen video
-    // (`local = false`) stays on plain video.
-    for (chooser, local) in [(&mut c, true), (&mut full_video, false)] {
-        for i in 0..8 {
-            let now = i * 12_500;
-            chooser.tick(now, true);
-            chooser.note_offered(2);
-            chooser.count(25_000, false, now); // ~16 Mbit/s at 80 fps
-            chooser.estimated(32_000, !local, local); // ~20.5 Mbit/s > plain, but well under 80 Mbit/s
+/// A 4K window dragged on a 144 Hz screen: plain pictures manage 80 fps, `plain` bytes each, region
+/// updates all of them, at `region` bytes each at the best QP. Returns when region updates were
+/// tried, and the bytes of every picture after that against plain ones.
+fn dragged(c: &mut Chooser, plain: u64, region: u64, local: bool, until: u64) -> (Option<u64>, u64, u64) {
+    let (mut now, mut tried, mut sent, mut alone) = (0, None, 0, 0);
+    let mut qp = ATLAS_QP_MIN;
+    while now < until {
+        c.qp = qp;
+        c.tick(now, true);
+        if let Some(start) = c.start_qp.take() {
+            qp = start;
+            tried = tried.or(Some(now));
         }
-        chooser.tick(100_000, true);
+        let (bytes, step) = match c.mode {
+            Mode::Plain => {
+                c.note_offered(2);
+                c.estimated(region, !local, local);
+                (plain, 12_500)
+            }
+            Mode::Regions => {
+                c.note_offered(1);
+                ((region as f64 * at_qp(qp)) as u64, 6_944)
+            }
+        };
+        c.count(bytes, false, now);
+        if tried.is_some() {
+            sent += bytes;
+            alone += plain * step / 12_500;
+        }
+        now += step;
     }
-    assert_eq!(full_video.mode, Mode::Plain);
-    assert_eq!(c.mode, Mode::Regions);
+    (tried, sent, alone)
+}
 
-    // Region updates deliver 144 fps (~6.94 ms) at ~28 Mbit/s (> plain's 16 Mbit/s, <= 80 Mbit/s):
-    // kept because they close the FPS gap within the stream budget.
-    let mut now = 100_000;
-    for _ in 0..160 {
-        now += 7_000;
-        c.note_offered(1);
-        c.count(24_500, false, now);
+#[test]
+fn a_frame_rate_gap_tries_region_updates_at_a_qp_that_costs_no_more() {
+    let chooser = || Chooser { target_fps: 144, ..Chooser::new() };
+    // Dearer than plain pictures at the best QP: at a higher one all 144 cost no more than the 80.
+    let mut c = chooser();
+    let (tried, sent, alone) = dragged(&mut c, 25_000, 32_000, true, 6_000_000);
+    assert!(tried.unwrap() < 200_000, "{tried:?}");
+    assert_eq!(c.mode, Mode::Regions);
+    assert!(sent <= alone, "{sent} of {alone}");
+    // Not at any fair one.
+    let mut c = chooser();
+    assert_eq!(dragged(&mut c, 25_000, 120_000, true, 6_000_000).0, None);
+    // The whole screen changes: region updates wouldn't be any faster.
+    let mut c = chooser();
+    assert_eq!(dragged(&mut c, 25_000, 32_000, false, 6_000_000).0, None);
+}
+
+#[test]
+fn plain_pictures_found_cheaper_but_slower_raise_the_qp() {
+    // Plain pictures cost 90 KB each while they catch up with the screen (15 of them), 20 KB then, at
+    // 80 a second. Region updates: 144 a second, 20 KB each at the best QP.
+    let mut c = Chooser { target_fps: 144, ..Chooser::new() };
+    let (mut now, mut qp, mut behind, mut late) = (0, ATLAS_QP_MIN, 0, (0u64, 0u64));
+    while now < 30_000_000 {
+        let before = c.mode;
+        c.qp = qp;
         c.tick(now, true);
+        if c.mode == Mode::Regions {
+            qp = c.start_qp.take().unwrap_or(if before == Mode::Plain { c.left_qp } else { qp });
+        } else if before == Mode::Regions {
+            behind = 15;
+        }
+        let (bytes, step) = match c.mode {
+            Mode::Plain => {
+                c.note_offered(2);
+                c.estimated(20_000, false, true);
+                behind = i32::max(behind - 1, 0);
+                (if behind > 0 { 90_000 } else { 20_000 }, 12_500)
+            }
+            Mode::Regions => {
+                c.note_offered(1);
+                ((20_000.0 * at_qp(qp)) as u64, 6_944)
+            }
+        };
+        c.count(bytes, false, now);
+        now += step;
+        if now > 10_000_000 && c.mode == Mode::Regions {
+            late = (late.0 + bytes, late.1 + step);
+        }
+    }
+    let rate = late.0 * 8_000 / late.1;
+    assert!(late.1 > 18_000_000, "{} ms of 20 s", late.1 / 1000);
+    assert!(rate <= 12_800, "{rate} kbit/s against 12,800");
+}
+
+#[test]
+fn few_plain_pictures_are_measured_once_the_screen_is_sharp() {
+    // 8 small changes a second: 25 KB each with region updates, 12 KB as plain pictures once they
+    // have sharpened the whole screen, which takes the first 12.
+    let mut c = Chooser { target_fps: 120, ..Chooser::new() };
+    let mut regions = 0;
+    for i in 0..160 {
+        let now = i * 125_000;
+        c.sharpened(i >= 12);
+        c.tick(now, true);
+        c.note_offered(1);
+        let bytes = match c.mode {
+            Mode::Plain if i < 12 => 60_000,
+            Mode::Plain => 12_000,
+            Mode::Regions => 25_000,
+        };
+        if c.mode == Mode::Plain {
+            c.estimated(25_000, false, true);
+        }
+        c.count(bytes, false, now);
+        regions += (c.mode == Mode::Regions) as u32;
+    }
+    assert_eq!(regions, 0);
+    // A screen that never gets sharp is measured all the same.
+    let mut c = Chooser { target_fps: 120, sharp: false, ..Chooser::new() };
+    for i in 0..40 {
+        c.tick(i * 125_000, true);
+        c.note_offered(1);
+        if c.mode == Mode::Plain {
+            c.estimated(5_000, false, true);
+        }
+        c.count(if c.mode == Mode::Plain { 60_000 } else { 5_000 }, false, i * 125_000);
     }
     assert_eq!(c.mode, Mode::Regions);
+}
 
-    // Blowing past the stream's 80 Mbit/s budget (5.25 MB per 500 ms window) returns to plain
-    // video immediately, without banking unused link ceiling as burst credit.
-    for _ in 0..5 {
-        now += 7_000;
-        c.note_offered(1);
-        c.count(1_200_000, false, now);
-        c.tick(now, true);
+#[test]
+fn region_updates_are_held_to_what_plain_pictures_cost() {
+    let mut c = regions_coder();
+    let a = Image::new();
+    let job = encode(c.plan(None, a.view(), false, 80_000, 0, false));
+    c.finish(job, &[0; 10], true).unwrap();
+    c.commit(1);
+    c.chooser.plain = Some((28_000, 10_000));
+    let mut b = Image::new();
+    b.noise(0, 0, 300, 200, 1);
+    // 40 Mbit/s at the best QP, half for every 6 steps more, where plain pictures cost 28.
+    let (mut now, mut highest) = (0, 0);
+    for _ in 0..150 {
+        now += 20_000;
+        c.chooser.last_switch = Some(now);
+        let job = encode(c.plan(Some(a.view()), b.view(), false, 80_000, now, false));
+        let (key, size) = (job.key, (100_000.0 * at_qp(job.qp)) as usize);
+        c.finish(job, &au(size), key).unwrap();
+        highest = highest.max(c.qp());
     }
-    assert_eq!(c.mode, Mode::Plain);
+    assert_eq!(c.mode(), Mode::Regions);
+    assert!((26..=30).contains(&c.qp()) && highest <= 30, "QP {}, {highest} at most", c.qp());
+    assert!(c.chooser.held);
 }
 
 #[test]
@@ -1101,11 +1202,11 @@ fn intermittent_updates_try_regions_and_refinements_are_paid_for() {
         c.commit(1);
 
         // 10 fps intermittent drag (< 8 frames per 500 ms): window keeps accumulating past 500 ms and
-        // switches once 8 frames are observed.
+        // switches once 8 frames are observed, after two windows in which they may still sharpen the screen.
         let mut prev = first;
         let mut now = 0;
         let mut id = 1;
-        for t in 1..=8 {
+        for t in 1..=26 {
             now += 100_000;
             let cur = scene.drag(t);
             assert_eq!(c.mode(), Mode::Plain);
@@ -1117,7 +1218,7 @@ fn intermittent_updates_try_regions_and_refinements_are_paid_for() {
             prev = cur;
         }
         now += 100_000;
-        let cur = scene.drag(9);
+        let cur = scene.drag(27);
         let step = c.plan(Some(prev.view()), cur.view(), false, 80_000, now, false);
         assert_eq!(c.mode(), Mode::Regions);
         // Cold-start atlas IDR spike (180 KB) doesn't evict region mode.
@@ -1135,7 +1236,7 @@ fn intermittent_updates_try_regions_and_refinements_are_paid_for() {
             id += 1;
             c.commit(id);
         }
-        for t in 10..22 {
+        for t in 28..40 {
             now += 33_333;
             let cur = scene.drag(t);
             match c.plan(Some(prev.view()), cur.view(), false, 80_000, now, false) {
@@ -1186,8 +1287,8 @@ fn transient_spike_and_decayed_multiplier_recover_without_extra_backoff() {
     assert_eq!(c.mode, Mode::Plain);
 
     // Burst already ended before Plain's check window finishes: switches right back without
-    // convicting Regions into exponential backoff.
-    for i in 0..17 {
+    // convicting Regions into exponential backoff (the first 250 ms aren't measured).
+    for i in 0..25 {
         c.note_offered(1);
         c.count(93_750, false, now);
         if i > 0 {
