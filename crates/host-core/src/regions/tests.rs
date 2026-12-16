@@ -35,7 +35,7 @@ impl Image {
 fn regions_coder() -> RegionCoder {
     let mut c = RegionCoder::new(W as u16, H as u16, true);
     c.chooser.mode = Mode::Regions;
-    c.chooser.plain = Some((1 << 32, 0));
+    c.chooser.plain = Some(Plain { rate: 1 << 32, then: 0, cost: ATLAS_COST_START });
     c.chooser.next[Mode::Plain as usize] = u64::MAX;
     c
 }
@@ -1167,7 +1167,7 @@ fn region_updates_are_held_to_what_plain_pictures_cost() {
     let job = encode(c.plan(None, a.view(), false, 80_000, 0, false));
     c.finish(job, &[0; 10], true).unwrap();
     c.commit(1);
-    c.chooser.plain = Some((24_000, 40_000));
+    c.chooser.plain = Some(Plain { rate: 24_000, then: 40_000, cost: ATLAS_COST_START });
     let mut b = Image::new();
     b.noise(0, 0, 300, 200, 1);
     // 40 Mbit/s at the best QP, half for every 6 steps more, where plain pictures cost 24.
@@ -1570,4 +1570,54 @@ fn small_pictures_for_want_of_bits_are_no_quiet_screen() {
         c.commit(id);
         prev = cur;
     }
+}
+
+#[test]
+fn a_better_estimate_is_no_reason_to_blur() {
+    let mut c = regions_coder();
+    let a = Image::new();
+    let job = encode(c.plan(None, a.view(), false, 80_000, 0, false));
+    c.finish(job, &[0; 10], true).unwrap();
+    c.commit(1);
+    let mut b = Image::new();
+    b.noise(0, 0, 300, 200, 1);
+    // Plain pictures cost 20 Mbit/s, and region updates of the same were taken for 4 times what
+    // they turn out to cost: 8 Mbit/s at the best QP.
+    let size = 20_000;
+    let pixels = encode(c.plan(Some(a.view()), b.view(), false, 80_000, 10_000, false)).pixels;
+    let cost = size as u64 * 65_536 / pixels * 4;
+    c.chooser.plain = Some(Plain { rate: 20_000, then: 32_000, cost });
+    (c.chooser.atlas_cost, c.chooser.learned) = (cost, (cost as f64 * LEARN_START / 65_536.0, LEARN_START));
+    c.chooser.left = None;
+    // Started at a QP that suits the estimate.
+    c.qp = 33;
+    let (mut now, mut late) = (10_000, 0);
+    for i in 0..500 {
+        now += 20_000;
+        c.chooser.next[Mode::Plain as usize] = 0;
+        let job = encode(c.plan(Some(a.view()), b.view(), false, 80_000, now, false));
+        assert!(job.atlas.is_some(), "picture {i} whole");
+        late += (i >= 60 && job.qp > ATLAS_QP_MIN) as u32;
+        let (key, size) = (job.key, (size as f64 * at_qp(job.qp)) as usize);
+        c.finish(job, &au(size), key).unwrap();
+    }
+    assert_eq!((c.mode(), c.qp(), late), (Mode::Regions, ATLAS_QP_MIN, 0));
+}
+
+#[test]
+fn far_cheaper_region_updates_are_not_checked_again() {
+    // Plain pictures cost 16 Mbit/s; then a quarter as much changes, for 2.4 Mbit/s.
+    let run = |bytes: u64| {
+        let mut c = Chooser { mode: Mode::Regions, kbps: 16_000, ..Chooser::new() };
+        c.plain = Some(Plain { rate: 16_000, then: 16_000, cost: c.atlas_cost });
+        for i in 0..1_000 {
+            c.tick(i * 10_000, true);
+            c.expected(5_000, 5_000);
+            c.count(bytes, false, i * 10_000);
+        }
+        c.switches
+    };
+    assert_eq!(run(3_000), 0);
+    // As dear as plain pictures may be by now: that is worth a look.
+    assert!(run(6_000) > 0);
 }

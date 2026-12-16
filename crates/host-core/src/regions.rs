@@ -839,7 +839,8 @@ impl RegionCoder {
     }
 
     /// The atlas QP for the next window: up while the packets ran over the stream's rate, back
-    /// down (to `ATLAS_QP_MIN`) once they're well under it.
+    /// down (to `ATLAS_QP_MIN`) once they're well under it, as fast as there is room for: every
+    /// picture until then is blurred for nothing.
     fn steer(&mut self, kbps: u32, now_us: u64) {
         let Some((start, bytes)) = self.sent else {
             self.sent = Some((now_us, 0));
@@ -857,16 +858,18 @@ impl RegionCoder {
         // Region updates are held to what they may cost, once nothing they saved is left.
         let bar = self.chooser.bar.unwrap_or(u64::MAX);
         let kbps = kbps as u64;
+        // Half as much every 6 steps.
+        let steps = |from: u64, to: u64| 6.0 * (from.max(1) as f64 / to.max(1) as f64).log2();
+        // Well under both: room for a lower QP.
+        let room = (kbps * 6 / 10).min(bar / 4 * 3);
         if rate > kbps {
-            self.qp = (self.qp + 2).min(ATLAS_QP_MAX);
+            self.qp = (self.qp + (steps(rate, kbps).ceil() as u8).clamp(2, 6)).min(ATLAS_QP_MAX);
         } else if rate > bar {
             if self.chooser.credit <= 0 && self.qp < ATLAS_QP_FAIR {
-                // Half as much every 6 steps.
-                let steps = (6.0 * (rate as f64 / bar as f64).log2()).ceil().clamp(1.0, 6.0) as u8;
-                self.qp = (self.qp + steps).min(ATLAS_QP_FAIR);
+                self.qp = (self.qp + (steps(rate, bar).ceil() as u8).clamp(1, 6)).min(ATLAS_QP_FAIR);
             }
-        } else if rate < (kbps * 6 / 10).min(bar / 4 * 3) {
-            self.qp = self.qp.saturating_sub(1).max(ATLAS_QP_MIN);
+        } else if rate < room {
+            self.qp = self.qp.saturating_sub((steps(room, rate) as u8).clamp(1, 4)).max(ATLAS_QP_MIN);
         }
         self.sent = Some((now_us, 0));
     }
@@ -1358,6 +1361,24 @@ fn pixels(plan: &Plan) -> u64 {
     plan.copies.iter().map(|c| c.dst.w as u64 * c.dst.h as u64).sum()
 }
 
+/// What plain pictures cost (kbit/s) when that was measured last, and what was estimated for region
+/// updates of the same pictures at the best QP (nothing sent again sharp), each changed pixel at
+/// `cost`: as that changes, so does the plain rate.
+#[derive(Clone, Copy)]
+struct Plain {
+    rate: u64,
+    then: u64,
+    cost: u64,
+}
+
+impl Plain {
+    /// What would have been estimated with each changed pixel at `cost`: the estimate starts from a
+    /// guess and gets better as atlas pictures are encoded, with the same on the screen.
+    fn then(&self, cost: u64) -> u64 {
+        self.then * cost / self.cost.max(1)
+    }
+}
+
 /// Plain pictures or region updates. Region updates where they cost less, and for local changes (a
 /// window dragged, a video in a window) also where they cost about the same or a higher QP gets
 /// them there: each is with the viewer sooner than a whole picture, and they keep up with the frame
@@ -1390,9 +1411,8 @@ struct Chooser {
     left: Option<u64>,
     /// How long that was measured: bursts cost it that long.
     span: u64,
-    /// The plain rate measured last, and what was estimated for region updates of the same pictures
-    /// at the best QP (nothing sent again sharp): as that changes, so does the plain rate.
-    plain: Option<(u64, u64)>,
+    /// The plain rate measured last.
+    plain: Option<Plain>,
     /// Per mode: no switch to it before (unless it clearly wins), and how long the next wait is.
     next: [u64; 2],
     backoff: [u64; 2],
@@ -1559,10 +1579,21 @@ impl Chooser {
     /// last measurement, as much more or less as region updates would at the same QP, and
     /// [`ALLOWANCE`].
     fn allowed(&self, w: &Window, dt: u64) -> Option<u64> {
-        let (plain, then) = self.plain?;
+        let last = self.plain?;
         let now = w.sharp * 8_000 / dt.max(1);
+        // Cheaper only as less changes, not as it turns out to cost less than it was taken for.
+        let then = last.then.min(last.then(self.atlas_cost));
+        let plain = last.rate;
         let plain = if then > 0 && w.sharp >= 4096 { (plain * now / then).clamp(plain / 4, plain * 3 / 2) } else { plain };
         Some((plain.min(self.kbps) * ALLOWANCE / 1000).max(ACCOUNT_MIN_KBPS))
+    }
+
+    /// Plain pictures cost `rate`; region updates of the same would have cost `raw` at the best QP
+    /// (None: as last time).
+    fn measured(&mut self, rate: u64, raw: Option<u64>) {
+        let cost = self.atlas_cost;
+        let then = raw.unwrap_or_else(|| self.plain.map_or(0, |p| p.then(cost)));
+        self.plain = Some(Plain { rate, then, cost });
     }
 
     /// Whether the screen is sharp: plain pictures are measured from there.
@@ -1641,10 +1672,14 @@ impl Chooser {
                 // What plain pictures cost may be out of date: the content is another, or the QP
                 // needn't be this high.
                 let sharp = w.sharp * 8_000 / dt.max(1);
-                let stale = self.plain.is_none_or(|(_, then)| sharp * 2 < then || sharp > then * 2) || self.qp > ATLAS_QP_SOONER;
+                let other = |then: u64| sharp * 2 < then || sharp > then * 2;
+                let stale = self.plain.is_none_or(|p| other(p.then(self.atlas_cost))) || self.qp > ATLAS_QP_SOONER;
                 let matters = rate >= COMPARE_MIN_KBPS.max(self.kbps.min(1 << 32) / COMPARE_SHARE);
+                // Nor need it be known any better while they cost less than half of what they may: that
+                // would take a third of a second of whole pictures, each late.
+                let stale = stale && !(self.qp <= ATLAS_QP_SOONER && bar.is_some_and(|bar| rate * 2 <= bar));
                 // Far more than plain pictures were ever seen to cost here: that can't wait.
-                let dear = self.plain.is_some_and(|(plain, _)| rate * 2 > plain * 3);
+                let dear = self.plain.is_some_and(|p| rate * 2 > p.rate * 3);
                 if matters && settled && (dear || stale && now >= self.next[Mode::Plain as usize]) {
                     self.switch(Mode::Plain, Some(rate), now);
                 }
@@ -1687,13 +1722,12 @@ impl Chooser {
                 if let Some(regions) = self.left.take() {
                     // One window is a small sample: with the one before, if that isn't out of date.
                     let rate = match self.plain {
-                        Some((before, _)) if before < rate * 2 && rate < before * 2 => (before + rate) / 2,
+                        Some(p) if p.rate < rate * 2 && rate < p.rate * 2 => (p.rate + rate) / 2,
                         _ => rate,
                     };
                     // What region updates would have cost for the same pictures, not for what they
                     // sent before.
-                    let then = self.plain.map_or(0, |(_, then)| then);
-                    self.plain = Some((rate, raw.unwrap_or(then)));
+                    self.measured(rate, raw);
                     if let Some(qp) = raw.and_then(|raw| fit(raw, self.k, rate)) {
                         return self.start(rate, qp, now);
                     }
@@ -1705,10 +1739,10 @@ impl Chooser {
                     };
                 }
                 let Some(raw) = raw else {
-                    self.plain = Some((rate, self.plain.map_or(0, |(_, then)| then)));
+                    self.measured(rate, None);
                     return;
                 };
-                self.plain = Some((rate, raw));
+                self.measured(rate, Some(raw));
                 let regions = Mode::Regions as usize;
                 if self.k > 1000 && now >= self.next[regions] && fit(raw, self.k, rate).is_none() {
                     self.k = 1000 + (self.k - 1000) / 4;
@@ -1771,8 +1805,8 @@ impl Chooser {
             Mode::Plain => "plain",
         };
         let mut out = format!("mode {mode} ({} switches)", std::mem::take(&mut self.switches));
-        if let Some((p, _)) = self.plain {
-            out += &format!(" plain {:.1} Mbit/s", p as f64 / 1000.0);
+        if let Some(p) = self.plain {
+            out += &format!(" plain {:.1} Mbit/s", p.rate as f64 / 1000.0);
         }
         if let Some(r) = self.rate {
             out += &format!(" now {:.1} Mbit/s", r as f64 / 1000.0);
