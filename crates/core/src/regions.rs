@@ -73,6 +73,16 @@ const TIERS: [(u16, u16); 7] = [
 ];
 const MAX_RUNS: usize = 8192;
 
+/// The atlas sizes a `w`×`h` canvas is likely to need, smallest first: up to half its area (more
+/// than that changed seldom goes as an atlas picture).
+pub fn atlas_sizes(tiered: bool, w: u16, h: u16) -> Vec<(u16, u16)> {
+    if !tiered {
+        return vec![atlas_size(w, h)];
+    }
+    let area = |(w, h): (u16, u16)| w as u32 * h as u32;
+    TIERS.into_iter().enumerate().filter(|&(i, s)| i == 0 || area(s) * 2 <= area((w, h))).map(|(_, s)| s).collect()
+}
+
 /// Legacy UHR1 atlas and both versions' inline row stride.
 /// No upscaling for tiny streams. Very small canvases just use full HEVC.
 pub fn atlas_size(w: u16, h: u16) -> (u16, u16) {

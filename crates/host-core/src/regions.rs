@@ -122,7 +122,8 @@ pub struct Job {
     pub key: bool,
     /// An atlas picture's fixed QP (0: the encoder's rate control, at `kbps`).
     pub qp: u8,
-    /// Atlas encoders to close first.
+    /// Atlas sizes the viewer lets go of (it keeps a few decoders): their encoders may be closed, or
+    /// kept for later (the next picture of one is an IDR).
     pub close: Vec<(u16, u16)>,
     /// The stream's rate (the full-size encoder's).
     stream_kbps: u32,
@@ -209,6 +210,8 @@ pub struct RegionCoder {
     canvas: Canvas,
     /// The region packet sent last, its blocks' QP and when, until `canvas` knows ([`Self::sent`]).
     unmarked: Option<(Vec<u8>, u8, u64)>,
+    /// Atlas encoders can be had at once ([`Self::atlases_ready`]).
+    ready: bool,
 }
 
 /// What the viewer's canvas has, per 8 px block: how sharp, and since when.
@@ -280,6 +283,7 @@ impl RegionCoder {
             chooser: Chooser::new(),
             canvas: Canvas::new(w, h),
             unmarked: None,
+            ready: true,
         }
     }
 
@@ -293,6 +297,13 @@ impl RegionCoder {
     /// when full-size encoding falls short of it on localized changes.
     pub fn set_target_fps(&mut self, fps: u32) {
         self.chooser.target_fps = fps;
+    }
+
+    /// Whether atlas encoders can be had at once. Until then changes go as plain pictures (or
+    /// without an encoder): opening the first one takes a few hundred milliseconds. True unless
+    /// told otherwise.
+    pub fn atlases_ready(&mut self, ready: bool) {
+        self.ready = ready;
     }
 
     pub fn size(&self) -> (u16, u16) {
@@ -342,7 +353,7 @@ impl RegionCoder {
         }
         self.chooser.stream_kbps = kbps as u64;
         self.steer(kbps, now_us);
-        self.chooser.tick(now_us);
+        self.chooser.tick(now_us, self.ready);
         if self.base.is_none() || !has_prev || self.full_key {
             if offered > 0 {
                 self.chooser.note_offered(offered);
@@ -1161,8 +1172,9 @@ impl Chooser {
     }
 
     /// Before each picture: closes the window once it is long enough (or already over the bar, or
-    /// when a frame-rate gap demands switching sooner), and decides.
-    fn tick(&mut self, now: u64) {
+    /// when a frame-rate gap demands switching sooner), and decides. `ready`: region updates can be
+    /// tried (their encoders are there).
+    fn tick(&mut self, now: u64, ready: bool) {
         let Some(w) = self.win else {
             self.win = Some(Window::at(now));
             return;
@@ -1314,7 +1326,7 @@ impl Chooser {
                     && raw <= budget
                     && now >= self.fps_next
                     && self.last_switch.is_none_or(|t| now >= t + gap_settle);
-                if bitrate_win || fps_win {
+                if ready && (bitrate_win || fps_win) {
                     self.switch(Mode::Regions, Some(rate), Some(raw), fps_win && !bitrate_win, now);
                 }
             }

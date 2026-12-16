@@ -8,8 +8,8 @@ import VideoToolbox
 /// HEVC region updates (crates/core/src/regions.rs): the engine (uulan_hs_region_*) decides
 /// what each capture becomes (nothing, moved blocks, a few blocks inline, the changed blocks
 /// packed into a small atlas picture, or the whole capture) and when an encoder must start with an
-/// IDR. This keeps the capture sent last and the VideoToolbox encoders, the full-size one and up
-/// to three atlas sizes, and does as told, a capture at a time on its own thread.
+/// IDR. This keeps the capture sent last and the VideoToolbox encoders, the full-size one and one per
+/// atlas size (all opened ahead), and does as told, a capture at a time on its own thread.
 ///
 /// Two tickets at most, including full-size pictures, atlas pictures and ready packets. Compare
 /// with the newest submitted source. VT callbacks publish in FIFO order under the output lock,
@@ -48,6 +48,9 @@ final class RegionEncoder: FrameEncoder {
     /// When the last capture came and the time between them lately (0: they don't flow).
     private var lastArrivalUs: UInt64 = 0
     private var periodUs: UInt64 = 0
+    /// The atlas encoders, by size: opened ahead (`warm`), and kept while the engine uses others
+    /// (it asks for an IDR when it comes back to one).
+    private var atlases: [UInt32: Track] = [:]
     private var estimating = false
     private var nextFrameId: UInt32
     private let wake = DispatchSemaphore(value: 0)
@@ -117,15 +120,12 @@ final class RegionEncoder: FrameEncoder {
 
     // The encode thread's:
     private var full: Track?
-    private var atlases: [UInt32: Track] = [:]
     private var pools: [UInt32: CVPixelBufferPool] = [:]
     /// When each atlas encoder was last used (Clock µs).
     private var atlasUse: [UInt32: UInt64] = [:]
+    private var warmedUs: UInt64 = 0
     /// The next planned capture is likely a region update (else a plain picture).
     private var lastPlanRegion = false
-    /// Atlas encoders kept open: more than the engine's three, so a tier it closed and needs
-    /// again costs an IDR, not a VTCompressionSession created on this thread (10-30 ms).
-    private static let warmAtlases = 5
     private let closer = DispatchQueue(label: "uulan.regions.close", qos: .utility)
     private let estimateQueue = DispatchQueue(label: "uulan.regions.estimate", qos: .userInitiated)
     /// When to send blurred blocks again (Clock µs; 0: nothing blurred).
@@ -154,6 +154,7 @@ final class RegionEncoder: FrameEncoder {
         let t = Thread { [weak self] in self?.run() }
         t.name = "uulan.regions"
         t.qualityOfService = .userInteractive
+        warm(fps: fps)
         t.start()
     }
 
@@ -364,8 +365,11 @@ final class RegionEncoder: FrameEncoder {
     private func closeTracks() {
         full?.close()
         full = nil
-        for t in atlases.values { t.close() }
-        atlases.removeAll()
+        lock.lock()
+        let opened = atlases.values
+        atlases = [:]
+        lock.unlock()
+        for t in opened { t.close() }
         pools.removeAll()
         atlasUse.removeAll()
         closer.sync {}
@@ -509,8 +513,6 @@ final class RegionEncoder: FrameEncoder {
             return
         }
 
-        // Atlas encoders the engine let go (plan[4..<8]) stay open: when it needs that tier
-        // again it asks for an IDR, which restarts the reference chain (see `warmAtlases`).
         var key = plan[3] != 0
         var rate = Int(plan[2])
         var picture = pb
@@ -523,13 +525,13 @@ final class RegionEncoder: FrameEncoder {
             let otherSize = plan[10] << 16 | plan[11]
             // Prepare both inputs first. A failed allocation can still take the masked route
             // without advancing either compression session's reference pictures.
-            if let t = atlasTrack(atlasSize, fps: fps, kbps: rate, keep: otherSize),
+            if let t = atlasTrack(atlasSize, fps: fps, kbps: rate, pair: otherSize),
                let a = packAtlas(atlasSize, from: &cur, second: false) {
                 qp = Int(plan[8])
                 track = t
                 picture = a
                 if otherSize != 0,
-                   let t2 = atlasTrack(otherSize, fps: fps, kbps: Int(plan[12]), keep: atlasSize),
+                   let t2 = atlasTrack(otherSize, fps: fps, kbps: Int(plan[12]), pair: atlasSize),
                    let a2 = packAtlas(otherSize, from: &cur, second: true) {
                     extra = (t2, a2)
                 }
@@ -715,6 +717,7 @@ final class RegionEncoder: FrameEncoder {
         paceHoldUntilUs = 0
         paceReadyUs = 0
         forceKey = true
+        let fps = self.fps
         lock.unlock()
         flight.removeAll()
         waitForBase = false
@@ -724,6 +727,8 @@ final class RegionEncoder: FrameEncoder {
         pacer.resetPipeline()
         uulan_hs_region_failed(id)
         broken = false
+        // Failing again and again: no new set each time, they open as they are needed.
+        if Clock.nowUs() > warmedUs + 5_000_000 { warm(fps: fps) }
     }
 
     private func sent(_ pb: CVPixelBuffer, key: Bool, captureUs: UInt64, refine: Bool, encodeUs: UInt64?) {
@@ -751,37 +756,69 @@ final class RegionEncoder: FrameEncoder {
 
     // MARK: atlases
 
-    /// `keep`: the other atlas of the same picture, never evicted for this one.
-    private func atlasTrack(_ size: UInt32, fps: Int, kbps: Int, keep: UInt32 = 0) -> Track? {
-        atlasUse[size] = Clock.nowUs()
-        if let t = atlases[size] { return t }
-        // Past the cap, the least recently used goes. The engine's three open tiers are the most
-        // recently used ones, so it never asks for a P picture from an evicted encoder.
-        while atlases.count >= Self.warmAtlases,
-              let victim = atlases.keys.filter({ $0 != size && $0 != keep })
-                  .min(by: { (atlasUse[$0] ?? 0) < (atlasUse[$1] ?? 0) }) {
-            closeAtlas(victim)
+    /// Opens the atlas encoders on a thread of its own: the first low-latency session of a process
+    /// takes 300 ms (once seconds), the others a few, and the first picture of each several times
+    /// what the next ones do. The engine makes do with plain pictures until then. They stay open:
+    /// opening one when it is needed holds a capture up for 15 to 40 ms, while open ones slow a
+    /// whole 4K picture by about half a millisecond (M4), however many there are.
+    private func warm(fps: Int) {
+        warmedUs = Clock.nowUs()
+        uulan_hs_region_ready(id, false)
+        var out = [UInt32](repeating: 0, count: 16)
+        let n = Int(uulan_hs_region_atlases(id, UInt16(width), UInt16(height), &out))
+        let t = Thread { [weak self] in
+            for k in 0..<n {
+                guard let self, self.isRunning else { return }
+                let (w, h) = (Int(out[2 * k]), Int(out[2 * k + 1]))
+                guard let t = try? Track(width: w, height: h, fps: fps, kbps: 4_000, atlas: true) else { continue }
+                t.prime(width: w, height: h)
+                self.keep(t, out[2 * k] << 16 | out[2 * k + 1])
+            }
+            guard let self, self.isRunning else { return }
+            uulan_hs_region_ready(self.id, true)
         }
+        t.name = "uulan.regions.open"
+        t.qualityOfService = .userInitiated
+        t.start()
+    }
+
+    private var isRunning: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return running
+    }
+
+    /// `t`, just opened, for `size`: or the one open already.
+    @discardableResult
+    private func keep(_ t: Track, _ size: UInt32) -> Track {
+        lock.lock()
+        let kept = running ? atlases[size] ?? t : t
+        if running { atlases[size] = kept }
+        lock.unlock()
+        if kept !== t { t.close() }
+        return kept
+    }
+
+    /// `pair`: the other atlas of the same picture, never closed for this one.
+    private func atlasTrack(_ size: UInt32, fps: Int, kbps: Int, pair: UInt32 = 0) -> Track? {
+        atlasUse[size] = Clock.nowUs()
+        lock.lock()
+        let open = atlases[size]
+        lock.unlock()
+        if let open { return open }
         let (w, h) = (Int(size >> 16), Int(size & 0xFFFF))
         do {
-            let t = try Track(width: w, height: h, fps: fps, kbps: kbps, atlas: true)
-            atlases[size] = t
-            return t
+            return keep(try Track(width: w, height: h, fps: fps, kbps: kbps, atlas: true), size)
         } catch {
-            // If macOS hit a concurrent VT session cap, release spare cached tiers and retry once.
-            var evicted = false
-            while atlases.count > 2,
-                  let victim = atlases.keys.filter({ $0 != size && $0 != keep })
-                      .min(by: { (atlasUse[$0] ?? 0) < (atlasUse[$1] ?? 0) }) {
-                closeAtlas(victim)
-                evicted = true
-            }
-            if evicted {
+            // macOS may allow no more sessions: close all but the engine's three (the ones used
+            // last, it never asks them for a P picture after this) and try once more.
+            lock.lock()
+            let spare = atlases.keys.filter { $0 != size && $0 != pair }
+                .sorted { (atlasUse[$0] ?? 0) > (atlasUse[$1] ?? 0) }.dropFirst(2)
+            lock.unlock()
+            if !spare.isEmpty {
+                for k in spare { closeAtlas(k) }
                 closer.sync {}
-                if let t = try? Track(width: w, height: h, fps: fps, kbps: kbps, atlas: true) {
-                    atlases[size] = t
-                    return t
-                }
+                if let t = try? Track(width: w, height: h, fps: fps, kbps: kbps, atlas: true) { return keep(t, size) }
             }
             log("HEVC regions: atlas \(w)x\(h) encoder unavailable (\(error)), whole captures for now")
             return nil
@@ -790,24 +827,28 @@ final class RegionEncoder: FrameEncoder {
 
     /// Off this thread: closing drains the session's pictures (their callbacks publish as usual).
     private func closeAtlas(_ size: UInt32) {
-        if let t = atlases.removeValue(forKey: size) {
-            closer.async { t.close() }
-        }
+        lock.lock()
+        let t = atlases.removeValue(forKey: size)
+        lock.unlock()
+        if let t { closer.async { t.close() } }
         pools[size] = nil
         atlasUse[size] = nil
+    }
+
+    fileprivate static func attributes(_ w: Int, _ h: Int) -> CFDictionary {
+        [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferWidthKey as String: w,
+            kCVPixelBufferHeightKey as String: h,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+        ] as CFDictionary
     }
 
     /// An atlas picture with the changed blocks of `cur`.
     private func packAtlas(_ size: UInt32, from cur: inout UulanNv12, second: Bool) -> CVPixelBuffer? {
         if pools[size] == nil {
-            let attrs: [String: Any] = [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                kCVPixelBufferWidthKey as String: Int(size >> 16),
-                kCVPixelBufferHeightKey as String: Int(size & 0xFFFF),
-                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
-            ]
             var pool: CVPixelBufferPool?
-            guard CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &pool) == kCVReturnSuccess else { return nil }
+            guard CVPixelBufferPoolCreate(nil, nil, Self.attributes(Int(size >> 16), Int(size & 0xFFFF)), &pool) == kCVReturnSuccess else { return nil }
             pools[size] = pool
         }
         var buffer: CVPixelBuffer?
@@ -855,6 +896,18 @@ final class RegionEncoder: FrameEncoder {
             }
             self.fps = fps
             self.kbps = kbps
+        }
+
+        /// A first picture through the encoder, sent nowhere (the next is an IDR).
+        func prime(width: Int, height: Int) {
+            var buffer: CVPixelBuffer?
+            guard CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                      RegionEncoder.attributes(width, height), &buffer) == kCVReturnSuccess, let pb = buffer else { return }
+            // Earlier than any capture still to come.
+            let pts = CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), CMTime(value: 1, timescale: 1))
+            let out = DispatchSemaphore(value: 0)
+            submit(pb, pts: pts, key: true, fps: fps, kbps: kbps, qp: 24) { _ in out.signal() }
+            _ = out.wait(timeout: .now() + 5)
         }
 
         func submit(_ pb: CVPixelBuffer, pts: CMTime, key: Bool, fps: Int, kbps: Int, qp: Int,

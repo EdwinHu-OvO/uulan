@@ -1018,7 +1018,7 @@ fn no_priority_switch_when_plain_already_reaches_target_fps() {
     full_rate.stream_kbps = 80_000;
     for i in 0..60 {
         let now = i * 10_000;
-        full_rate.tick(now);
+        full_rate.tick(now, true);
         full_rate.note_offered(1);
         full_rate.count(20_000, false, now);
         full_rate.estimated(40_000, false, true);
@@ -1030,7 +1030,7 @@ fn no_priority_switch_when_plain_already_reaches_target_fps() {
     slow_content.stream_kbps = 80_000;
     for i in 0..20 {
         let now = i * 40_000;
-        slow_content.tick(now);
+        slow_content.tick(now, true);
         slow_content.note_offered(1);
         slow_content.count(20_000, false, now);
         slow_content.estimated(40_000, false, true);
@@ -1053,12 +1053,12 @@ fn fps_gap_on_local_updates_triggers_regions_and_stays_within_stream_budget() {
     for (chooser, local) in [(&mut c, true), (&mut full_video, false)] {
         for i in 0..8 {
             let now = i * 12_500;
-            chooser.tick(now);
+            chooser.tick(now, true);
             chooser.note_offered(2);
             chooser.count(25_000, false, now); // ~16 Mbit/s at 80 fps
             chooser.estimated(32_000, !local, local); // ~20.5 Mbit/s > plain, but well under 80 Mbit/s
         }
-        chooser.tick(100_000);
+        chooser.tick(100_000, true);
     }
     assert_eq!(full_video.mode, Mode::Plain);
     assert_eq!(c.mode, Mode::Regions);
@@ -1070,7 +1070,7 @@ fn fps_gap_on_local_updates_triggers_regions_and_stays_within_stream_budget() {
         now += 7_000;
         c.note_offered(1);
         c.count(24_500, false, now);
-        c.tick(now);
+        c.tick(now, true);
     }
     assert_eq!(c.mode, Mode::Regions);
 
@@ -1080,7 +1080,7 @@ fn fps_gap_on_local_updates_triggers_regions_and_stays_within_stream_budget() {
         now += 7_000;
         c.note_offered(1);
         c.count(1_200_000, false, now);
-        c.tick(now);
+        c.tick(now, true);
     }
     assert_eq!(c.mode, Mode::Plain);
 }
@@ -1153,13 +1153,13 @@ fn transient_spike_and_decayed_multiplier_recover_without_extra_backoff() {
     let mut now = 0;
     // Plain at ~24 Mbit/s, shadow estimate ~6 Mbit/s -> switches to Regions.
     for _ in 0..16 {
-        c.tick(now);
+        c.tick(now, true);
         c.note_offered(1);
         c.count(93_750, false, now);
         c.estimated(23_000, false, true);
         now += 33_333;
     }
-    c.tick(now);
+    c.tick(now, true);
     assert_eq!(c.mode, Mode::Regions);
 
     // Regions wins its trial window (~6 Mbit/s), then hits a short 64 Mbit/s burst and leaves.
@@ -1167,14 +1167,14 @@ fn transient_spike_and_decayed_multiplier_recover_without_extra_backoff() {
         c.note_offered(1);
         c.count(24_000, false, now);
         now += 33_333;
-        c.tick(now);
+        c.tick(now, true);
     }
     assert_eq!(c.mode, Mode::Regions);
     for _ in 0..8 {
         c.note_offered(1);
         c.count(500_000, false, now);
         now += 33_333;
-        c.tick(now);
+        c.tick(now, true);
     }
     assert_eq!(c.mode, Mode::Plain);
 
@@ -1187,7 +1187,7 @@ fn transient_spike_and_decayed_multiplier_recover_without_extra_backoff() {
             c.estimated(20_000, false, true);
         }
         now += 33_333;
-        c.tick(now);
+        c.tick(now, true);
     }
     assert_eq!(c.mode, Mode::Regions);
     assert_eq!(c.backoff[Mode::Regions as usize], BACKOFF_MIN_US);
@@ -1198,12 +1198,35 @@ fn transient_spike_and_decayed_multiplier_recover_without_extra_backoff() {
     d.next[Mode::Regions as usize] = 4_000_000;
     let mut t = 4_000_000;
     for _ in 0..16 {
-        d.tick(t);
+        d.tick(t, true);
         d.note_offered(1);
         d.count(100_000, false, t); // ~24 Mbit/s
         d.estimated(60_000, false, true); // raw ~14.4 Mbit/s; ×3.0 loses, decayed ×1.5 (21.6) wins
         t += 33_333;
     }
-    d.tick(t);
+    d.tick(t, true);
     assert_eq!(d.mode, Mode::Regions);
+}
+
+/// Typing on `Scene`'s first picture: a glyph (20×28) a picture, along a line.
+fn typed(t: usize) -> Image {
+    let mut image = Image::new();
+    for k in 0..t % 60 {
+        image.noise(200 + 24 * k, 300 + 40 * (t / 60 % 10), 20, 28, (t / 60 * 60 + k) as u32 + 1);
+    }
+    image
+}
+
+#[test]
+fn no_atlas_before_their_encoders_are_ready() {
+    let mut sim = Sim::new();
+    sim.c.atlases_ready(false);
+    sim.run(12, typed, 300, 3_000);
+    // Noise 300 pixels wide: no inline block, an atlas picture, cheaper than plain ones.
+    let wide = |t: usize| { let mut i = Image::new(); i.noise(400, 200, 300, 120, t as u32); i };
+    sim.run(90, wide, 100, 60_000);
+    assert_eq!((sim.regions, sim.c.mode()), (0, Mode::Plain));
+    sim.c.atlases_ready(true);
+    sim.run(60, wide, 100, 60_000);
+    assert!(sim.regions > 30 && sim.plain < 30, "{} regions, {} plain", sim.regions, sim.plain);
 }

@@ -85,6 +85,8 @@ struct Regions {
     coder: Option<RegionCoder>,
     /// At most two. The tail may be a ready move/inline packet waiting on its base.
     jobs: VecDeque<Job>,
+    /// The atlas encoders are open (uulan_hs_region_ready).
+    ready: bool,
     logged_us: u64,
 }
 
@@ -238,7 +240,7 @@ impl HostSession for MacSession {
         if spec.regions != 0 {
             let tiered = spec.regions & uulan_core::regions::CAP_TIERS != 0;
             let dual = spec.regions & uulan_core::regions::CAP_DUAL_ATLAS != 0;
-            *c.regions.lock().unwrap() = Some(Regions { tiered, dual, coder: None, jobs: VecDeque::new(), logged_us: 0 });
+            *c.regions.lock().unwrap() = Some(Regions { tiered, dual, coder: None, jobs: VecDeque::new(), ready: false, logged_us: 0 });
         }
         let v = json_of(unsafe {
             ls_hs_video_start(self.id, spec.hevc, spec.chroma_444, spec.cursor_in_video, spec.audio, spec.regions)
@@ -671,7 +673,9 @@ pub unsafe extern "C" fn uulan_hs_region_plan(
     let mut g = c.regions.lock().unwrap();
     let Some(r) = g.as_mut() else { return 0 };
     if r.coder.as_ref().is_none_or(|c| c.size() != (w, h)) {
-        r.coder = Some(RegionCoder::new(w, h, r.tiered).with_dual_atlas(r.dual));
+        let mut coder = RegionCoder::new(w, h, r.tiered).with_dual_atlas(r.dual);
+        coder.atlases_ready(r.ready);
+        r.coder = Some(coder);
         r.jobs.clear();
     }
     let now = uulan_core::net::now_us();
@@ -738,6 +742,33 @@ unsafe fn region_step(
             let step = if job.ready() { 5 } else { 2 };
             r.jobs.push_back(job);
             step
+        }
+    }
+}
+
+/// The atlas sizes to open encoders of ahead (smallest first) into `out` (width, height; room for 8
+/// sizes): how many.
+#[no_mangle]
+pub unsafe extern "C" fn uulan_hs_region_atlases(id: u64, w: u16, h: u16, out: *mut u32) -> u32 {
+    let Some(c) = ctx(id) else { return 0 };
+    let Some(tiered) = c.regions.lock().unwrap().as_ref().map(|r| r.tiered) else { return 0 };
+    let sizes = uulan_core::regions::atlas_sizes(tiered, w, h);
+    let o = std::slice::from_raw_parts_mut(out, 16);
+    for (o, &(w, h)) in o.chunks_exact_mut(2).zip(&sizes) {
+        o.copy_from_slice(&[w as u32, h as u32]);
+    }
+    sizes.len().min(8) as u32
+}
+
+/// The atlas encoders are being opened (false), or open: until then changes go as plain pictures.
+#[no_mangle]
+pub extern "C" fn uulan_hs_region_ready(id: u64, ready: bool) {
+    let Some(c) = ctx(id) else { return };
+    let mut g = c.regions.lock().unwrap();
+    if let Some(r) = g.as_mut() {
+        r.ready = ready;
+        if let Some(coder) = &mut r.coder {
+            coder.atlases_ready(ready);
         }
     }
 }

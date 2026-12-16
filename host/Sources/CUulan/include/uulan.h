@@ -171,7 +171,8 @@ typedef struct {
 /// Compare cur with the newest submitted source (prev, NULL if none). One thread plans.
 /// Output callbacks may run during comparison. Finish at most two jobs in submission order.
 /// 0: nothing to send; 1: a packet went out as frame_id; 2: encode, out[14] = atlas w, h
-/// (0: full-size encoder), kbps, IDR, two atlas sizes to close (w, h; 0 none), atlas QP
+/// (0: full-size encoder), kbps, IDR, two atlas sizes the viewer lets go of (w, h; 0 none;
+/// their encoders may stay open: the next picture of one is an IDR), atlas QP
 /// (0: rate control), call uulan_hs_region_estimate, second atlas w, h, kbps, IDR (w = 0 if absent);
 /// 3: wait for the oldest job and retry;
 /// 4: lock the pictures and retry with planes; 5: a queued move/inline packet, finish with
@@ -179,6 +180,11 @@ typedef struct {
 uint8_t uulan_hs_region_plan(uint64_t id, const UulanNv12 *prev, const UulanNv12 *cur, uint16_t w, uint16_t h,
                              bool force_key, uint32_t kbps, uint32_t fps, uint32_t offered,
                              uint64_t capture_us, uint32_t frame_id, uint32_t *out);
+/// The atlas sizes to open encoders of ahead, smallest first: out[16] = w, h each; returns how many.
+uint32_t uulan_hs_region_atlases(uint64_t id, uint16_t w, uint16_t h, uint32_t *out);
+/// The atlas encoders are being opened (false, as at first), or open: until then changes go as
+/// plain pictures.
+void uulan_hs_region_ready(uint64_t id, bool ready);
 /// Blocks the viewer got blurred (atlas pictures at a high QP, masked pictures) that have stopped
 /// changing, sent again sharp from `cur` (the capture sent last): returns and does as
 /// uulan_hs_region_plan (its packet or picture carries no capture: now is its capture time).
