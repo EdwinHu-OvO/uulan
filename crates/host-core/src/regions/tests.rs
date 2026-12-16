@@ -936,49 +936,64 @@ fn c_refine(c: &mut RegionCoder, cur: &Image, now: u64) -> Step {
 #[test]
 fn refinement_waits_its_share_of_the_rate() {
     // A big blurred area on a slow stream: a picture at a time, as far apart as a quarter of the
-    // rate needs to carry them.
-    let a = Image::new();
-    let mut b = Image::new();
-    b.noise(0, 0, 1200, 800, 5);
-    let mut c = regions_coder();
-    let mut canvas = Image { y: vec![0; W * H], uv: vec![0; W * H / 2] };
-    let mut id = 0;
-    let kbps = 8_000;
-    let step = c.plan(None, a.view(), false, kbps, 0, false);
-    lossy(&mut c, step, &mut canvas, &a, &mut id, 3);
-    c.sent();
-    c.canvas.clear(); // only the change to refine here
-    let step = c.plan(Some(a.view()), b.view(), false, kbps, 10_000, false);
-    assert_eq!(lossy(&mut c, step, &mut canvas, &b, &mut id, 3), Some((Route::Atlas as u8, false)));
-    // Not before it has been still for a while.
-    assert_eq!(c.refine(b.view(), kbps, 100_000, false), Step::Still);
-    assert_eq!(c.refine_due(100_000), Some(110_000));
-    let mut now = 210_000;
-    let mut sent = Vec::new();
-    while let Some(due) = c.refine_due(now) {
-        now += due;
-        let step = c.refine(b.view(), kbps, now, false);
-        let Step::Encode(job) = step else { panic!("an atlas picture, got {step:?}") };
-        let blocks = job.pixels / 64;
-        assert_eq!(job.qp, REFINE_QP);
-        // Each picture's bytes: 0.6 per pixel.
-        let mut au = vec![1u8; (job.pixels * 6 / 10) as usize];
-        au[..4].copy_from_slice(&[0, 0, 0, 1]);
-        let key = job.key;
-        let p = c.finish(job, &au, key).unwrap();
-        id += 1;
-        c.commit(id);
-        sent.push((now, blocks, p.data.len()));
-        assert!(sent.len() < 100);
+    // rate needs to carry them while something large moves; soon, and three quarters of the rate,
+    // once the screen stands still.
+    for (still, first_at, share) in [(false, 210_000, 25), (true, 160_000, 75)] {
+        let a = Image::new();
+        let mut b = Image::new();
+        b.noise(0, 0, 1200, 800, 5);
+        let mut c = regions_coder();
+        let mut canvas = Image { y: vec![0; W * H], uv: vec![0; W * H / 2] };
+        let mut id = 0;
+        let kbps = 8_000;
+        let step = c.plan(None, a.view(), false, kbps, 0, false);
+        lossy(&mut c, step, &mut canvas, &a, &mut id, 3);
+        c.sent();
+        c.canvas.clear(); // only the change to refine here
+        let step = c.plan(Some(a.view()), b.view(), false, kbps, 10_000, false);
+        assert_eq!(lossy(&mut c, step, &mut canvas, &b, &mut id, 3), Some((Route::Atlas as u8, false)));
+        // Not before it has been still for a while.
+        assert_eq!(c.refine(b.view(), kbps, 150_000, false), Step::Still);
+        assert_eq!(c.refine_due(150_000), Some(10_000));
+        let mut now = 150_000;
+        let mut sent = Vec::new();
+        while let Some(due) = c.refine_due(now) {
+            now += due;
+            if !still {
+                c.canvas.moved = now;
+            }
+            let Step::Encode(job) = c.refine(b.view(), kbps, now, false) else {
+                assert!(sent.is_empty() && !still, "nothing at {now}");
+                continue;
+            };
+            let blocks = job.pixels / 64;
+            assert_eq!(job.qp, REFINE_QP);
+            // Each picture's bytes: 0.6 per pixel.
+            let mut au = vec![1u8; (job.pixels * 6 / 10) as usize];
+            au[..4].copy_from_slice(&[0, 0, 0, 1]);
+            let key = job.key;
+            c.chooser.win = Some(Window::at(now));
+            let p = c.finish(job, &au, key).unwrap();
+            // Once the screen stands still it is no reason for whole pictures.
+            let cost = if still { 0 } else { p.data.len() as u64 };
+            assert_eq!(c.chooser.win.as_ref().unwrap().bytes, cost);
+            id += 1;
+            c.commit(id);
+            sent.push((now, blocks, p.data.len()));
+            assert!(sent.len() < 100);
+        }
+        assert!(sent.len() >= 5 && sent[0].0 == first_at, "{sent:?}");
+        // No picture takes more than the next capture can wait for.
+        assert!(sent.iter().all(|s| s.2 < kbps as usize * 1000 / 8 / 50), "{sent:?}");
+        // Over the whole refinement: about that share of the rate.
+        let (first, last) = (sent[0], sent[sent.len() - 1]);
+        let bytes: usize = sent[..sent.len() - 1].iter().map(|s| s.2).sum();
+        let kbit_s = bytes as u64 * 8_000 / (last.0 - first.0);
+        let part = kbit_s * 100 / kbps as u64;
+        assert!((share * 8 / 10..=share * 12 / 10).contains(&part), "{kbit_s} kbit/s: {sent:?}");
+        c.sent();
+        assert_eq!(c.canvas.blurred, 0);
     }
-    assert!(sent.len() >= 5, "{sent:?}");
-    // Over the whole refinement: about a quarter of the rate.
-    let (first, last) = (sent[0], sent[sent.len() - 1]);
-    let bytes: usize = sent[..sent.len() - 1].iter().map(|s| s.2).sum();
-    let kbit_s = bytes as u64 * 8_000 / (last.0 - first.0);
-    assert!((kbps as u64 * 20 / 100..=kbps as u64 * 30 / 100).contains(&kbit_s), "{kbit_s} kbit/s: {sent:?}");
-    c.sent();
-    assert_eq!(c.canvas.blurred, 0);
 }
 
 #[test]

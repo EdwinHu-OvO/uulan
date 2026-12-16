@@ -35,7 +35,8 @@
 //! sharpens what stays the same with every picture after; here nothing sends it again, and icons
 //! or text stay blurred. So the coder keeps what the viewer's canvas has (per 8 px block, the QP
 //! it was sent at) and, once a blurred block has stopped changing, sends it again sharp:
-//! [`RegionCoder::refine`], on the platform's timer ([`RegionCoder::refine_due`]).
+//! [`RegionCoder::refine`], on the platform's timer ([`RegionCoder::refine_due`]). A little at a
+//! time while the screen changes elsewhere; all of it at once when a scroll or a drag stops.
 
 use uulan_core::regions::{self, Nv12, Plan, Rect, Route};
 
@@ -112,6 +113,15 @@ const REFINE_MAX_BLOCKS: usize = 4096;
 /// Small refinements go no more often than this: while the screen changes, some block stops
 /// changing with nearly every capture, and each picture is in the next capture's way.
 const REFINE_EVERY_US: u64 = 100_000;
+/// A large part of the screen left blurred (more than this part of it: something was scrolled or
+/// dragged) is sent again this soon after the last large change, one picture after the other at up
+/// to this share of the rate (percent): the eye is on it now that it stands still, and what each
+/// step of the motion left shows as faint lines. Not between two notches of a wheel, though: the
+/// next would blur it again. The pictures are no larger than usual: in the encoder the motion's go
+/// through, the next of those would find nothing like it to predict from.
+const REFINE_LARGE: usize = 64;
+const REFINE_SOON_US: u64 = 150_000;
+const REFINE_SOON_SHARE: u64 = 75;
 /// Refinement's bytes per pixel (× 65536) before any was measured.
 const REFINE_COST_START: u64 = 40_000;
 
@@ -340,6 +350,10 @@ struct Canvas {
     due: u64,
     /// Refinement's bytes per pixel (× 65536).
     cost: u64,
+    /// The last change of a large part of it (µs), and whether the last refinement was of what that
+    /// left blurred ([`REFINE_LARGE`]).
+    moved: u64,
+    soon: bool,
 }
 
 /// Packets and bytes per route (`Route as usize`) since the last `take_stats`.
@@ -542,7 +556,6 @@ impl RegionCoder {
 
     /// The change a plain picture carries.
     fn seen(&mut self, plan: Option<&Plan>) {
-        let moved = |p: &Plan| p.moves.iter().map(|m| m.dst.w as u64 * m.dst.h as u64).sum::<u64>();
         let large = plan.is_none_or(|p| {
             p.route == Route::Full || (moved(p) + pixels(p)) * QUIET_AREA > self.w as u64 * self.h as u64
         });
@@ -578,6 +591,9 @@ impl RegionCoder {
             Route::Moves => Some(plan.header(base, self.w, self.h)),
             _ => regions::inline(&plan, cur, base),
         };
+        if plan.route == Route::Full || (moved(&plan) + pixels(&plan)) * REFINE_LARGE as u64 > self.w as u64 * self.h as u64 {
+            self.canvas.moved = now_us;
+        }
         if video && !self.worth(&plan, packet.as_ref().map(Vec::len), kbps, now_us) {
             self.guess(Some(&plan), cur, base);
             self.seen(Some(&plan));
@@ -758,6 +774,7 @@ impl RegionCoder {
             self.canvas.next = now_us + REFINE_AFTER_US;
             return Step::Still;
         }
+        self.canvas.look(now_us);
         let most = (refine_budget(kbps) * 1024 / self.canvas.cost.max(1)).clamp(64, REFINE_MAX_BLOCKS as u64) as usize;
         let blocks = self.canvas.settled(most, self.w, self.h, now_us);
         if blocks.is_empty() {
@@ -885,8 +902,14 @@ impl RegionCoder {
         }
     }
 
-    /// Blocks sent again sharp: region updates' cost too, but no capture.
+    /// Blocks sent again sharp: region updates' cost too, but no capture. Not what goes soon after
+    /// a large motion: the screen stands still, so it is in no capture's way, its own share of the
+    /// rate limits it, and it is no reason for whole pictures or for a higher QP once the screen
+    /// moves again (scrolling with short stops would go back and forth between the two).
     fn count_refined(&mut self, bytes: usize) {
+        if self.canvas.soon {
+            return;
+        }
         self.rate(bytes);
         if let Some(w) = &mut self.chooser.win {
             w.bytes += bytes as u64;
@@ -1213,6 +1236,8 @@ impl Canvas {
             next: 0,
             due: u64::MAX,
             cost: REFINE_COST_START,
+            moved: 0,
+            soon: false,
         }
     }
 
@@ -1228,16 +1253,20 @@ impl Canvas {
         self.qp.fill(RATE_CONTROLLED);
         self.changed.fill((now_us / 1000) as u32);
         self.blurred = self.qp.len();
-        self.due = self.due.min(now_us + REFINE_AFTER_US);
+        self.due = self.due.min(now_us + REFINE_SOON_US);
+        self.moved = now_us;
     }
 
     fn set(&mut self, i: usize, qp: u8, now_us: u64) {
         match (self.qp[i] > REFINE_QP, qp > REFINE_QP) {
             (false, true) => {
                 self.blurred += 1;
-                self.due = self.due.min(now_us + REFINE_AFTER_US);
+                self.due = self.due.min(now_us + REFINE_SOON_US);
             }
-            (true, false) => self.blurred -= 1,
+            (true, false) => {
+                self.blurred -= 1;
+                self.soon &= self.blurred > 0;
+            }
             _ => {}
         }
         self.qp[i] = qp;
@@ -1275,11 +1304,23 @@ impl Canvas {
         }
     }
 
-    /// Up to `most` blurred blocks unchanged for [`REFINE_AFTER_US`], in raster order (on a
-    /// `w`×`h` canvas); and when to look again.
+    /// Whether a large part is blurred and stands still by now; from then on until all of it is sharp,
+    /// or a large part changes again.
+    fn look(&mut self, now_us: u64) {
+        self.soon = (self.soon || self.large()) && now_us >= self.moved + REFINE_SOON_US;
+    }
+
+    /// Whether a large part is blurred.
+    fn large(&self) -> bool {
+        self.blurred * REFINE_LARGE > self.qp.len()
+    }
+
+    /// Up to `most` blurred blocks unchanged for [`REFINE_AFTER_US`] (or [`REFINE_SOON_US`]), in
+    /// raster order (on a `w`×`h` canvas); and when to look again.
     fn settled(&mut self, most: usize, w: u16, h: u16, now_us: u64) -> Vec<Rect> {
         let now = (now_us / 1000) as u32;
-        let after = (REFINE_AFTER_US / 1000) as u32;
+        let wait = if self.soon { REFINE_SOON_US } else { REFINE_AFTER_US };
+        let after = (wait / 1000) as u32;
         let mut out = Vec::new();
         let mut soonest = u32::MAX; // ms
         for (i, (&qp, &changed)) in self.qp.iter().zip(&self.changed).enumerate() {
@@ -1299,17 +1340,21 @@ impl Canvas {
         // The ones taken are due again if their picture doesn't make it.
         self.due = match soonest {
             u32::MAX if out.is_empty() => u64::MAX,
-            u32::MAX => now_us + REFINE_AFTER_US,
+            u32::MAX => now_us + wait,
             ms => now_us + ms as u64 * 1000,
         };
+        if !self.soon && self.large() {
+            self.due = self.due.min(self.moved + REFINE_SOON_US);
+        }
         out
     }
 
     /// A refinement of `bytes` went out: the next waits as long as the share of `kbps` needs to
     /// carry it.
     fn spent(&mut self, bytes: u64, kbps: u32, now_us: u64) {
-        let share = bytes * 800_000 / (kbps.max(1) as u64 * REFINE_SHARE);
-        self.next = now_us + if bytes * 2 < refine_budget(kbps) { share.max(REFINE_EVERY_US) } else { share };
+        let percent = if self.soon { REFINE_SOON_SHARE } else { REFINE_SHARE };
+        let share = bytes * 800_000 / (kbps.max(1) as u64 * percent);
+        self.next = now_us + if bytes * 2 < refine_budget(kbps) && !self.soon { share.max(REFINE_EVERY_US) } else { share };
     }
 
     fn learn(&mut self, bytes: u64, pixels: u64) {
@@ -1354,6 +1399,11 @@ fn refine_budget(kbps: u32) -> u64 {
 /// The changes from `prev` to `cur` (`tiered`: as [`RegionCoder::new`]'s).
 pub fn analyze(tiered: bool, prev: Nv12, cur: Nv12) -> Option<Plan> {
     if tiered { regions::analyze_tiered(prev, cur) } else { regions::analyze(prev, cur) }
+}
+
+/// The pixels a plan moves.
+fn moved(plan: &Plan) -> u64 {
+    plan.moves.iter().map(|m| m.dst.w as u64 * m.dst.h as u64).sum()
 }
 
 /// The pixels an atlas picture carries (its copies).
