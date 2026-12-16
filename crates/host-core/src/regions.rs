@@ -18,14 +18,15 @@
 //! failure. A plain picture may reset all atlas references, so wait for it before planning a
 //! dependent update. Refinement always reads the committed canvas.
 //!
-//! Region updates must never cost more than plain video would. Some content defeats them (scrolling
-//! text the block search can't follow, video, gradients: every changed block is sent as new, where
-//! plain HEVC predicts it from the previous picture), so the coder measures what it sends and
-//! switches to plain pictures ([`Mode::Plain`]) when they are cheaper; see [`Chooser`].
+//! Region updates should cost about what plain video would, or less. Some content defeats them
+//! (scrolling text the block search can't follow, video, gradients: every changed block is sent as
+//! new, where plain HEVC predicts it from the previous picture), so the coder measures what it
+//! sends, raises the QP of what moves, and switches to plain pictures ([`Mode::Plain`]) when that
+//! isn't enough; see [`Chooser`].
 //!
 //! A whole 4K picture takes the encoder over 10 ms however little of it changed, a region update a
 //! few. So among plain pictures too, a change on a quiet screen (a key typed, a button under the
-//! mouse, a menu) goes as a region update when that costs no more than the whole picture: see
+//! mouse, a menu) goes as a region update when that costs about the same as the whole picture: see
 //! [`Quick`].
 //!
 //! A block is sent once, when it changes: in an atlas picture at a QP of 24 or more (and up to 40
@@ -50,8 +51,13 @@ const ATLAS_MIN_KBPS: u32 = 4_000;
 /// while the packets run over the stream's rate.
 pub const ATLAS_QP_MIN: u8 = 24;
 pub const ATLAS_QP_MAX: u8 = 40;
-/// The most it is raised to so that region updates cost no more than plain pictures would.
+/// The most it is raised to so that region updates stay within what plain pictures cost and
+/// [`ALLOWANCE`], and the most if all they are better at is that each picture is there sooner.
 pub const ATLAS_QP_FAIR: u8 = 36;
+const ATLAS_QP_SOONER: u8 = 30;
+/// What region updates may cost against plain pictures (‰): they bring every picture several ms
+/// sooner and keep up with the frame rate.
+const ALLOWANCE: u64 = 1_250;
 /// How often the atlas QP is reconsidered.
 const QP_WINDOW_US: u64 = 250_000;
 /// The rate of a mode is measured over this long (from the first picture counted).
@@ -61,10 +67,14 @@ const WINDOW_MIN_FRAMES: u32 = 8;
 /// Region updates below this rate (kbit/s) aren't checked against plain video: the most they could
 /// lose is less than a check costs (its first plain picture refers to an old one).
 const COMPARE_MIN_KBPS: u64 = 1_000;
-/// A mode that just lost isn't tried again for this long, doubled each time it loses again (up to
-/// the most); a measured plain rate is believed as long.
-const BACKOFF_MIN_US: u64 = 4_000_000;
-const BACKOFF_MAX_US: u64 = 64_000_000;
+/// Plain pictures are measured again only where they matter: while region updates take this part of
+/// the session's rate.
+const COMPARE_SHARE: u64 = 8;
+/// A mode that just lost isn't tried again for this long (region updates, plain pictures), doubled
+/// each time it loses again up to so many times that; a measured plain rate is believed as long.
+/// Plain pictures wait longer: trying them takes half a second, in which every picture is late.
+const BACKOFF_US: [u64; 2] = [4_000_000, 16_000_000];
+const BACKOFF_MOST: u64 = 16;
 /// Plain pictures aren't measured for this long after an IDR or region updates: they make up for
 /// what those left blurred or behind, all over the screen.
 const CATCH_UP_US: u64 = 250_000;
@@ -76,12 +86,11 @@ const SHARPEN_WINDOWS: u8 = 2;
 const TURNED_DOWN_KBPS: u64 = 8_000;
 /// No switch sooner than this after another (unless the switch lost: back at once).
 const SETTLE_US: u64 = 2_000_000;
-/// Region updates have an account at the plain rate. What they saved counts for this long at most: a
-/// burst (a window that opens) is paid from it. Overdrawn by the window the plain rate was measured
-/// over ([`WINDOW_US`] at least) they are left for plain pictures.
+/// Region updates have an account at the rate they may cost. What they saved counts for this long at
+/// most: a burst (a window that opens) is paid from it. Overdrawn by the window the plain rate was
+/// measured over ([`WINDOW_US`] at least) they are left for plain pictures.
 const CREDIT_US: u64 = 1_000_000;
-/// The account's limits are those of this plain rate (kbit/s) at least: after typing, the first
-/// moving window needn't overdraw it at once.
+/// That rate (kbit/s) at least: after typing, the first moving window needn't overdraw it at once.
 const ACCOUNT_MIN_KBPS: u64 = 2_000;
 /// Atlas bytes per changed pixel (× 65536) at [`ATLAS_QP_MIN`] before any atlas was measured.
 const ATLAS_COST_START: u64 = 13_000;
@@ -124,8 +133,11 @@ const QUICK_LEARN_PIXELS: u64 = 1 << 18;
 /// encoder and are compared meanwhile, until one would have cost no more.
 const QUICK_MISSES: u32 = 2;
 /// After so many captures in a row no further apart than this, something moves: that is for
-/// [`Chooser`], the full-size encoder spends less on each picture then.
+/// [`Chooser`], the full-size encoder spends less on each picture then. Unless the region updates
+/// take less than [`LIGHT_KBPS`]: too little to wait for whole pictures, however fast it moves (a
+/// spinner, a blinking cursor).
 const QUICK_MOVING: u32 = 6;
+const LIGHT_KBPS: u64 = ACCOUNT_MIN_KBPS;
 const QUICK_APART_US: u64 = 25_000;
 /// What quick updates saved and may spend again is kept up to this much of the stream (µs).
 const QUICK_CREDIT_US: u64 = 25_000;
@@ -274,6 +286,7 @@ pub struct RegionCoder {
 /// plain picture after all) and goes as a region update if that (and sending it again sharp) costs
 /// no more than a plain picture would, by what the last ones cost; what is saved may make up for a
 /// later one. Where that keeps failing ([`QUICK_MISSES`]) the comparison gets out of the way again.
+/// Region updates that take less than [`LIGHT_KBPS`] go whatever a plain picture costs.
 struct Quick {
     quiet: bool,
     /// The change looked at last was large ([`QUIET_AREA`]).
@@ -306,6 +319,9 @@ struct Quick {
     again: u64,
     /// Bytes saved (less than 0: an atlas picture cost more than it was taken for).
     credit: i64,
+    /// Bytes left of [`LIGHT_KBPS`] now, and whether the change looked at last took no more.
+    free: u64,
+    light: bool,
 }
 
 /// What the viewer's canvas has, per 8 px block: how sharp, and since when.
@@ -503,7 +519,9 @@ impl RegionCoder {
                 Route::Moves => Some(plan.header(base, self.w, self.h).len()),
                 _ => regions::inline(&plan, cur, base).map(|b| b.len()),
             };
-            let fits = self.fits(&plan, packet, now_us).is_some();
+            let cost = self.cost(&plan, packet, now_us);
+            let fits = cost.is_some_and(|c| self.quick.spend(c) | self.fits(&plan, packet, c).is_some());
+            self.quick.light &= cost.is_some();
             self.quick.misses = if fits { 0 } else { self.quick.misses.saturating_add(1) };
             if self.quick.alone {
                 self.quick.seen = pixels(&plan);
@@ -594,7 +612,7 @@ impl RegionCoder {
     /// A moves or inline packet goes out.
     fn packet(&mut self, data: &[u8], now_us: u64) {
         self.stats.add(data[16], data.len());
-        self.count_update(data.len(), data.len(), now_us);
+        self.count_update(data.len(), data.len(), data.len(), now_us);
         self.unmarked = Some((data.to_vec(), 0, now_us));
     }
 
@@ -615,10 +633,10 @@ impl RegionCoder {
     }
 
     /// What `plan` costs as a region update (`packet` bytes without an encoder, or else an atlas
-    /// picture) and what a plain picture of it would: None if that is less, or it can't be one.
-    fn fits(&self, plan: &Plan, packet: Option<usize>, now_us: u64) -> Option<(u64, u64)> {
+    /// picture). None: it can't be one.
+    fn cost(&self, plan: &Plan, packet: Option<usize>, now_us: u64) -> Option<u64> {
         let (q, changed) = (&self.quick, pixels(plan));
-        let cost = match packet {
+        Some(match packet {
             Some(bytes) => bytes as u64,
             None => {
                 let size = plan.dimensions(self.w, self.h).filter(|_| plan.route == Route::Atlas && self.ready)?;
@@ -630,25 +648,41 @@ impl RegionCoder {
                 let again = self.canvas.cost * (q.again + QUICK_LEARN_PIXELS).min(all) / all;
                 header + changed * (self.chooser.atlas_cost + again) / 65536
             }
-        };
-        let plain = q.whole + q.per_pixel.unwrap_or(0) * changed / 65536;
+        })
+    }
+
+    /// What a plain picture of `plan` would cost. None: less than `cost`, that of a region update.
+    fn fits(&self, plan: &Plan, packet: Option<usize>, cost: u64) -> Option<u64> {
+        let q = &self.quick;
+        let plain = q.whole + q.per_pixel.unwrap_or(0) * pixels(plan) / 65536;
         // What is owed is paid back by packets that cost less: those of a known size always may.
         // An atlas picture's is a guess: the next ones wait until the last ones' are made up for.
         let spare = if packet.is_some() { q.credit.max(0) } else { q.credit };
-        (cost as i64 <= plain as i64 + spare).then_some((cost, plain))
+        (cost as i64 <= plain as i64 + spare).then_some(plain)
     }
 
     /// Among plain pictures: whether `plan` goes as a region update, for no more than a plain
-    /// picture costs ([`fits`](Self::fits)). If so, it is taken to be sent.
+    /// picture costs ([`fits`](Self::fits)) or so little that it doesn't matter. If so, it is taken
+    /// to be sent.
     fn worth(&mut self, plan: &Plan, packet: Option<usize>, kbps: u32, now_us: u64) -> bool {
-        let Some((cost, plain)) = self.fits(plan, packet, now_us) else { return false };
+        let cost = self.cost(plan, packet, now_us);
+        let light = cost.is_some_and(|c| self.quick.spend(c));
+        self.quick.light = light;
+        let Some(cost) = cost else { return false };
+        let plain = self.fits(plan, packet, cost);
+        if !light && plain.is_none() {
+            return false;
+        }
         let q = &mut self.quick;
         q.misses = 0;
-        // Saved for sure: what a plain picture costs whatever changed. The rest only pays what is
-        // owed.
-        let most = (kbps as u64 * QUICK_CREDIT_US / 8_000) as i64;
-        let (sure, likely) = (q.whole.saturating_sub(cost) as i64, plain.saturating_sub(cost) as i64);
-        q.credit = (q.credit + sure).max((q.credit + likely).min(0)).min(most) - cost.saturating_sub(plain) as i64;
+        if let Some(plain) = plain {
+            // Saved for sure: what a plain picture costs whatever changed. The rest only pays what is
+            // owed.
+            let most = (kbps as u64 * QUICK_CREDIT_US / 8_000) as i64;
+            let (sure, likely) = (q.whole.saturating_sub(cost) as i64, plain.saturating_sub(cost) as i64);
+            let over = if light { 0 } else { cost.saturating_sub(plain) as i64 };
+            q.credit = (q.credit + sure).max((q.credit + likely).min(0)).min(most) - over;
+        }
         if packet.is_none() {
             q.pixels += pixels(plan);
             if q.pixels > 16 * QUICK_LEARN_PIXELS {
@@ -820,8 +854,8 @@ impl RegionCoder {
             self.sent = Some((now_us, 0));
             return;
         }
-        // Region updates are held to what plain pictures cost, once nothing they saved is left.
-        let bar = self.chooser.plain_bar().map_or(u64::MAX, |b| b.max(COMPARE_MIN_KBPS));
+        // Region updates are held to what they may cost, once nothing they saved is left.
+        let bar = self.chooser.bar.unwrap_or(u64::MAX);
         let kbps = kbps as u64;
         if rate > kbps {
             self.qp = (self.qp + 2).min(ATLAS_QP_MAX);
@@ -834,18 +868,17 @@ impl RegionCoder {
         } else if rate < (kbps * 6 / 10).min(bar / 4 * 3) {
             self.qp = self.qp.saturating_sub(1).max(ATLAS_QP_MIN);
         }
-        self.chooser.held = bar < kbps && self.qp > ATLAS_QP_MIN;
         self.sent = Some((now_us, 0));
     }
 
-    /// A region update of `bytes` went out, estimated at `expected`. One among plain pictures counts
-    /// for either mode: region updates would have sent it too.
-    fn count_update(&mut self, bytes: usize, expected: usize, now_us: u64) {
+    /// A region update of `bytes` went out, estimated at `expected` (`sharp` at the best QP). One
+    /// among plain pictures counts for either mode: region updates would have sent it too.
+    fn count_update(&mut self, bytes: usize, expected: usize, sharp: usize, now_us: u64) {
         self.rate(bytes);
         self.chooser.count(bytes as u64, false, now_us);
         match self.chooser.mode {
             Mode::Plain => self.chooser.estimated(bytes as u64, false, true),
-            Mode::Regions => self.chooser.expected(expected as u64),
+            Mode::Regions => self.chooser.expected(expected as u64, sharp as u64),
         }
     }
 
@@ -1000,11 +1033,14 @@ impl RegionCoder {
         } else if job.plan.is_none() || key && job.atlas.is_none() {
             self.count(total, key, job.planned_us);
         } else {
-            let expected = match job.atlas {
-                Some(_) => header_len + ((job.pixels * self.chooser.atlas_cost) as f64 / 65536.0 * at_qp(job.qp)) as usize,
-                None => total,
+            let (expected, sharp) = match job.atlas {
+                Some(_) => {
+                    let sharp = (job.pixels * self.chooser.atlas_cost / 65536) as f64;
+                    (header_len + (sharp * at_qp(job.qp)) as usize, header_len + sharp as usize)
+                }
+                None => (total, total),
             };
-            self.count_update(total, expected, job.planned_us);
+            self.count_update(total, expected, sharp, job.planned_us);
         }
         match &job.plan {
             None => {
@@ -1111,13 +1147,23 @@ impl RegionCoder {
 impl Quick {
     /// A capture came.
     fn captured(&mut self, now: u64) {
-        let soon = now.saturating_sub(std::mem::replace(&mut self.capture, now)) <= QUICK_APART_US;
-        self.moving = if soon { self.moving.saturating_add(1) } else { 0 };
+        let apart = now.saturating_sub(std::mem::replace(&mut self.capture, now));
+        self.moving = if apart <= QUICK_APART_US { self.moving.saturating_add(1) } else { 0 };
+        let most = QUICK_APART_US * LIGHT_KBPS / 8_000;
+        self.free = (self.free + apart.min(QUICK_APART_US) * LIGHT_KBPS / 8_000).min(most);
+    }
+
+    /// The change looked at would take `cost` bytes as a region update: whether that is too little to
+    /// matter.
+    fn spend(&mut self, cost: u64) -> bool {
+        self.light = cost <= self.free;
+        self.free = self.free.saturating_sub(cost);
+        self.light
     }
 
     /// Whether the next capture is compared first.
     fn ready(&self) -> bool {
-        self.quiet && self.misses < QUICK_MISSES && self.moving < QUICK_MOVING
+        self.quiet && self.misses < QUICK_MISSES && (self.light || self.moving < QUICK_MOVING)
     }
 
     fn new() -> Self {
@@ -1139,6 +1185,8 @@ impl Quick {
             pixels: 0,
             again: 0,
             credit: 0,
+            free: 0,
+            light: false,
         }
     }
 
@@ -1310,10 +1358,10 @@ fn pixels(plan: &Plan) -> u64 {
     plan.copies.iter().map(|c| c.dst.w as u64 * c.dst.h as u64).sum()
 }
 
-/// Plain pictures or region updates, whichever costs less. Where plain pictures fall short of the
-/// session's frame rate on local changes (a window dragged at 4K 120 Hz, a video in a window),
-/// region updates are tried sooner, and at a higher QP if they would cost more otherwise: they
-/// never get more than plain pictures cost.
+/// Plain pictures or region updates. Region updates where they cost less, and for local changes (a
+/// window dragged, a video in a window) also where they cost about the same or a higher QP gets
+/// them there: each is with the viewer sooner than a whole picture, and they keep up with the frame
+/// rate where whole pictures don't (tried sooner then, and at an even higher QP).
 struct Chooser {
     mode: Mode,
     win: Option<Window>,
@@ -1330,8 +1378,8 @@ struct Chooser {
     start_qp: Option<u8>,
     /// The atlas QP when region updates were last left for plain pictures.
     left_qp: u8,
-    /// The atlas QP is raised to cost no more than plain pictures did when they were measured.
-    held: bool,
+    /// What region updates may cost (kbit/s) as of the last window.
+    bar: Option<u64>,
     /// Plain pictures sharpen no more than what changes ([`Quick`]).
     sharp: bool,
     /// Windows of few plain pictures skipped until then.
@@ -1342,8 +1390,8 @@ struct Chooser {
     left: Option<u64>,
     /// How long that was measured: bursts cost it that long.
     span: u64,
-    /// The plain rate measured last, and the region updates' rate (or estimate) it was measured
-    /// against.
+    /// The plain rate measured last, and what was estimated for region updates of the same pictures
+    /// at the best QP (nothing sent again sharp): as that changes, so does the plain rate.
     plain: Option<(u64, u64)>,
     /// Per mode: no switch to it before (unless it clearly wins), and how long the next wait is.
     next: [u64; 2],
@@ -1376,11 +1424,13 @@ struct Window {
     shadow: u64,
     whole: u32,
     local: u32,
+    /// Region updates sent, estimated at the best QP (`shadow`: at the one they had).
+    sharp: u64,
 }
 
 impl Window {
     fn at(start: u64) -> Self {
-        Window { start, last_us: start, bytes: 0, frames: 0, offered: 0, still: 0, estimated: 0, shadow: 0, whole: 0, local: 0 }
+        Window { start, last_us: start, bytes: 0, frames: 0, offered: 0, still: 0, estimated: 0, shadow: 0, whole: 0, local: 0, sharp: 0 }
     }
 
     /// What region updates would have sent (bytes) for the pictures counted.
@@ -1427,7 +1477,7 @@ impl Chooser {
             qp: ATLAS_QP_MIN,
             start_qp: None,
             left_qp: ATLAS_QP_MIN,
-            held: false,
+            bar: None,
             sharp: true,
             skipped: 0,
             rate: None,
@@ -1435,7 +1485,7 @@ impl Chooser {
             span: WINDOW_US,
             plain: None,
             next: [0; 2],
-            backoff: [BACKOFF_MIN_US; 2],
+            backoff: BACKOFF_US,
             last_switch: None,
             credit: 0,
             k: 1000,
@@ -1475,10 +1525,11 @@ impl Chooser {
         }
     }
 
-    /// A region update was estimated at `bytes`.
-    fn expected(&mut self, bytes: u64) {
+    /// A region update was estimated at `bytes`, or `sharp` at the best QP.
+    fn expected(&mut self, bytes: u64, sharp: u64) {
         if let Some(w) = &mut self.win {
             w.shadow += bytes;
+            w.sharp += sharp;
         }
     }
 
@@ -1504,13 +1555,14 @@ impl Chooser {
         }
     }
 
-    /// The rate (kbit/s) the mode in use is held to now: the other one's.
-    fn plain_bar(&self) -> Option<u64> {
-        match (self.mode, self.left) {
-            (_, Some(left)) => Some(left),
-            (Mode::Regions, None) => self.plain.map(|(p, _)| p),
-            (Mode::Plain, None) => None,
-        }
+    /// What region updates may cost (kbit/s) in this window of them: what plain pictures would by the
+    /// last measurement, as much more or less as region updates would at the same QP, and
+    /// [`ALLOWANCE`].
+    fn allowed(&self, w: &Window, dt: u64) -> Option<u64> {
+        let (plain, then) = self.plain?;
+        let now = w.sharp * 8_000 / dt.max(1);
+        let plain = if then > 0 && w.sharp >= 4096 { (plain * now / then).clamp(plain / 4, plain * 3 / 2) } else { plain };
+        Some((plain.min(self.kbps) * ALLOWANCE / 1000).max(ACCOUNT_MIN_KBPS))
     }
 
     /// Whether the screen is sharp: plain pictures are measured from there.
@@ -1533,15 +1585,12 @@ impl Chooser {
         let sharpening = self.mode == Mode::Plain && !self.sharp && w.frames as u64 * SPARSE_US < dt;
         // What is left in region updates' account, and whether it is overdrawn.
         let mut credit = 0;
-        let over = match (self.mode, self.plain_bar()) {
-            (Mode::Regions, Some(plain)) => {
-                let saved = (plain * dt) as i64 - (w.bytes * 8_000) as i64;
-                let plain = plain.max(ACCOUNT_MIN_KBPS);
-                credit = (self.credit + saved).min((plain * CREDIT_US) as i64);
-                w.frames >= WINDOW_MIN_FRAMES / 2 && credit < -((plain * self.span) as i64)
-            }
-            _ => false,
-        };
+        let bar = if self.mode == Mode::Regions { self.allowed(&w, dt) } else { None };
+        let over = bar.is_some_and(|bar| {
+            let saved = (bar * dt) as i64 - (w.bytes * 8_000) as i64;
+            credit = (self.credit + saved).min((bar * CREDIT_US) as i64);
+            w.frames >= WINDOW_MIN_FRAMES / 2 && credit < -((bar * self.span) as i64)
+        });
 
         let gap = if self.mode == Mode::Plain { w.fps_gap_permil(dt, self.target_fps) } else { 0 };
         let local_updates = w.estimated >= 4 && w.local * 4 >= w.estimated * 3;
@@ -1550,7 +1599,12 @@ impl Chooser {
         // After region updates, as long as ever: they were measured long enough to be sure of.
         let gap_ready = fps_need > 0 && self.left.is_none() && dt >= gap_window && w.offered >= WINDOW_MIN_FRAMES && w.frames >= 4;
 
-        if dt < WINDOW_US && !over && !gap_ready {
+        // After region updates many pictures say enough: while they are measured, each is late.
+        let enough = match self.mode == Mode::Plain && self.left.is_some() && w.frames >= 2 * WINDOW_MIN_FRAMES {
+            true => WINDOW_US / 2,
+            false => WINDOW_US,
+        };
+        if dt < enough && !over && !gap_ready {
             return;
         }
         if w.frames < WINDOW_MIN_FRAMES && !over && !gap_ready {
@@ -1568,7 +1622,7 @@ impl Chooser {
         let settled = self.last_switch.is_none_or(|t| now >= t + SETTLE_US);
         match self.mode {
             Mode::Regions => {
-                self.credit = credit;
+                (self.credit, self.bar) = (credit, bar);
                 if w.shadow >= 4096 {
                     let k = (w.bytes * 1000 / w.shadow).clamp(1000, 8000);
                     self.k = if self.left.is_some() { k } else { (self.k * 3 + k) / 4 };
@@ -1578,23 +1632,20 @@ impl Chooser {
                     return self.switch(Mode::Plain, Some(rate), now);
                 }
                 if let Some(plain) = self.left {
-                    if rate <= plain || credit >= 0 {
+                    if bar.is_some_and(|bar| rate <= bar) || credit >= 0 {
                         self.left = None;
-                        self.plain = Some((plain, rate));
                         self.judge(Mode::Regions, Mode::Plain, close(rate, plain), now);
                     }
                     return;
                 }
-                let waited = settled && now >= self.next[Mode::Plain as usize];
-                let go = rate >= COMPARE_MIN_KBPS
-                    && waited
-                    && match self.plain {
-                        // What plain pictures cost may be out of date: less, or more and the QP needn't
-                        // be this high.
-                        Some((plain, then)) => rate * 20 > plain * 21 || rate * 2 < then || rate > then * 2 || self.held,
-                        None => true,
-                    };
-                if go {
+                // What plain pictures cost may be out of date: the content is another, or the QP
+                // needn't be this high.
+                let sharp = w.sharp * 8_000 / dt.max(1);
+                let stale = self.plain.is_none_or(|(_, then)| sharp * 2 < then || sharp > then * 2) || self.qp > ATLAS_QP_SOONER;
+                let matters = rate >= COMPARE_MIN_KBPS.max(self.kbps.min(1 << 32) / COMPARE_SHARE);
+                // Far more than plain pictures were ever seen to cost here: that can't wait.
+                let dear = self.plain.is_some_and(|(plain, _)| rate * 2 > plain * 3);
+                if matters && settled && (dear || stale && now >= self.next[Mode::Plain as usize]) {
                     self.switch(Mode::Plain, Some(rate), now);
                 }
             }
@@ -1617,57 +1668,61 @@ impl Chooser {
                 let managed = (self.kbps.min(u32::MAX as u64) * manages * manages / 1_000_000).max(TURNED_DOWN_KBPS);
                 let rate = rate.min(self.kbps).min(managed);
                 // What region updates would cost with every capture sent, and the QP to start them at
-                // so that it is no more than now.
+                // so that it is about what plain pictures cost now. None: plain pictures do better.
                 let every = w.demanded(dt, self.target_fps) * 1000 / (w.frames + w.still).max(1) as u64;
-                let fit = |raw: u64, k: u64| fair_qp(raw * k / 1000 * every / 1000, rate);
+                let fit = |raw: u64, k: u64, rate: u64| {
+                    let guess = raw * k / 1000;
+                    // What region updates may cost at least.
+                    let fair = rate.max(ACCOUNT_MIN_KBPS * 1000 / ALLOWANCE);
+                    let most = match (local_updates, fps_need > 0) {
+                        (true, true) => ATLAS_QP_FAIR,
+                        (true, false) => ATLAS_QP_SOONER,
+                        // Mostly the whole screen: no faster, only cheaper.
+                        _ if guess * 20 < rate * 19 => ATLAS_QP_MIN,
+                        _ => return None,
+                    };
+                    fair_qp(guess * every / 1000, fair).filter(|&qp| qp <= most).or((guess * 20 < rate * 19).then_some(most))
+                };
+                let raw = w.guess().map(|bytes| bytes * 8_000 / dt.max(1));
                 if let Some(regions) = self.left.take() {
-                    // What region updates would have cost for the same pictures, not for what they
-                    // sent before.
-                    let raw = w.guess().map(|bytes| bytes * 8_000 / dt.max(1));
-                    let regions = raw.map_or(regions, |raw| raw * self.k / 1000);
                     // One window is a small sample: with the one before, if that isn't out of date.
                     let rate = match self.plain {
                         Some((before, _)) if before < rate * 2 && rate < before * 2 => (before + rate) / 2,
                         _ => rate,
                     };
-                    self.plain = Some((rate, regions));
-                    if let Some(raw) = raw {
-                        let qp = fit(raw, self.k);
-                        if regions * 20 < rate * 19 || fps_need > 0 && qp.is_some() {
-                            return self.start(rate, qp, now);
-                        }
+                    // What region updates would have cost for the same pictures, not for what they
+                    // sent before.
+                    let then = self.plain.map_or(0, |(_, then)| then);
+                    self.plain = Some((rate, raw.unwrap_or(then)));
+                    if let Some(qp) = raw.and_then(|raw| fit(raw, self.k, rate)) {
+                        return self.start(rate, qp, now);
                     }
+                    let regions = raw.map_or(regions, |raw| raw * self.k / 1000);
                     let close = close(rate, regions);
-                    return match rate >= regions {
+                    return match raw.is_none() && rate >= regions {
                         true => self.judge(Mode::Regions, Mode::Plain, close, now),
                         false => self.judge(Mode::Plain, Mode::Regions, close, now),
                     };
                 }
-                let Some(shadow) = w.guess() else {
-                    self.plain = Some((rate, self.plain.map_or(rate, |(_, then)| then)));
+                let Some(raw) = raw else {
+                    self.plain = Some((rate, self.plain.map_or(0, |(_, then)| then)));
                     return;
                 };
-                let raw = shadow * 8_000 / dt.max(1);
+                self.plain = Some((rate, raw));
                 let regions = Mode::Regions as usize;
-                let worse = |k: u64| raw * k / 1000 * 20 >= rate * 19 && (fps_need == 0 || fit(raw, k).is_none());
-                if self.k > 1000 && now >= self.next[regions] && worse(self.k) {
+                if self.k > 1000 && now >= self.next[regions] && fit(raw, self.k, rate).is_none() {
                     self.k = 1000 + (self.k - 1000) / 4;
-                    if worse(self.k) {
-                        self.next[regions] = now + BACKOFF_MIN_US;
+                    if fit(raw, self.k, rate).is_none() {
+                        self.next[regions] = now + BACKOFF_US[regions];
                     }
                 }
-                let guess = raw * self.k / 1000;
-                self.plain = Some((rate, guess));
-                let clear = guess * 2 < rate;
-                let bitrate_win = rate >= COMPARE_MIN_KBPS && guess * 20 < rate * 19 && settled && (clear || now >= self.next[regions]);
-                let gap_settle = SETTLE_US * 100 / (100 + fps_need * 3);
-                let qp = fit(raw, self.k);
-                let fps_win = fps_need > 0
-                    && rate >= COMPARE_MIN_KBPS
-                    && qp.is_some()
-                    && now >= self.next[regions]
-                    && self.last_switch.is_none_or(|t| now >= t + gap_settle);
-                if ready && (bitrate_win || fps_win) {
+                let Some(qp) = fit(raw, self.k, rate) else { return };
+                let settle = SETTLE_US * 100 / (100 + fps_need * 3);
+                let settled = self.last_switch.is_none_or(|t| now >= t + settle);
+                let clear = raw * self.k / 1000 * 2 < rate;
+                // However little plain pictures cost, each of something that keeps moving is late.
+                let matters = rate >= COMPARE_MIN_KBPS || local_updates && w.frames as u64 * SPARSE_US >= dt;
+                if ready && matters && settled && (clear || now >= self.next[regions]) {
                     self.start(rate, qp, now);
                 }
             }
@@ -1680,17 +1735,17 @@ impl Chooser {
     fn judge(&mut self, winner: Mode, loser: Mode, close: bool, now: u64) {
         let l = loser as usize;
         self.next[l] = now + self.backoff[l];
-        self.backoff[l] = (self.backoff[l] * if close { 4 } else { 2 }).min(BACKOFF_MAX_US);
-        self.backoff[winner as usize] = BACKOFF_MIN_US;
+        self.backoff[l] = (self.backoff[l] * if close { 4 } else { 2 }).min(BACKOFF_US[l] * BACKOFF_MOST);
+        self.backoff[winner as usize] = BACKOFF_US[winner as usize];
         if self.mode != winner {
             self.switch(winner, None, now);
         }
     }
 
-    /// Region updates are tried against plain pictures of `rate`, at the QP `qp` (the fair most if
-    /// none fits).
-    fn start(&mut self, rate: u64, qp: Option<u8>, now: u64) {
-        self.start_qp = Some(qp.unwrap_or(ATLAS_QP_FAIR));
+    /// Region updates are tried against plain pictures of `rate`, at the QP `qp`.
+    fn start(&mut self, rate: u64, qp: u8, now: u64) {
+        self.start_qp = Some(qp);
+        self.bar = Some((rate * ALLOWANCE / 1000).max(ACCOUNT_MIN_KBPS));
         self.switch(Mode::Regions, Some(rate), now);
     }
 
@@ -1731,10 +1786,10 @@ fn at_qp(qp: u8) -> f64 {
     2f64.powf((ATLAS_QP_MIN as f64 - qp as f64) / 6.0)
 }
 
-/// The lowest atlas QP at which region updates that cost `guess` at the best one stay below plain
-/// pictures of `rate`, with some room. None: not even at [`ATLAS_QP_FAIR`].
+/// The lowest atlas QP at which region updates that cost `guess` at the best one stay within what
+/// they may where plain pictures cost `rate`, with some room. None: not even at [`ATLAS_QP_FAIR`].
 fn fair_qp(guess: u64, rate: u64) -> Option<u8> {
-    (ATLAS_QP_MIN..=ATLAS_QP_FAIR).find(|&qp| guess as f64 * at_qp(qp) <= rate as f64 * 0.85)
+    (ATLAS_QP_MIN..=ATLAS_QP_FAIR).find(|&qp| guess as f64 * at_qp(qp) <= (rate * ALLOWANCE / 1000) as f64 * 0.85)
 }
 
 /// Two rates within 10% of each other.
