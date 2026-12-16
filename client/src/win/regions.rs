@@ -122,6 +122,7 @@ impl Canvas {
         &mut self,
         plan: &regions::Plan,
         patch: Option<&Decoded>,
+        second: Option<(usize, &Decoded)>,
         id: u32,
     ) -> Result<Decoded> {
         let s = self.surface.as_ref().context("missing region canvas")?;
@@ -130,18 +131,21 @@ impl Canvas {
         }
         let (front, back) = (s.front.clone(), s.back.clone());
         let size = s.size;
-        let patch = match patch {
-            Some(d) => {
-                let extent = plan.copies.iter().fold((0, 0), |(w, h), m| {
-                    (
-                        w.max(m.src_x as u32 + m.dst.w as u32),
-                        h.max(m.src_y as u32 + m.dst.h as u32),
-                    )
-                });
-                Some((d, unsafe { subresource(d, extent)? }))
-            }
-            None => None,
+        // Check both decoded surfaces before issuing even the first canvas write.
+        let (a, b) = plan
+            .copies
+            .split_at(second.map_or(plan.copies.len(), |p| p.0));
+        let source = |d: &Decoded, copies: &[Move]| {
+            let extent = copies.iter().fold((0, 0), |(w, h), m| {
+                (
+                    w.max(m.src_x as u32 + m.dst.w as u32),
+                    h.max(m.src_y as u32 + m.dst.h as u32),
+                )
+            });
+            unsafe { subresource(d, extent) }
         };
+        let sub_a = patch.map(|d| source(d, a)).transpose()?;
+        let sub_b = second.map(|(_, d)| source(d, b)).transpose()?;
         // Only moves require a snapshot. When applying new pixels alone we can
         // update the visible surface in place, ordered after the last present.
         unsafe {
@@ -166,8 +170,13 @@ impl Canvas {
                 let shifter = self.shifter.as_mut().unwrap();
                 shifter.shift(&self.device, &self.ctx, target, &front, size, &odd)?;
             }
-            if let Some((d, sub)) = patch {
-                for m in &plan.copies {
+            if let Some((d, sub)) = patch.zip(sub_a) {
+                for m in a {
+                    copy(&self.ctx, target, m, &d.texture, sub);
+                }
+            }
+            if let Some(((_, d), sub)) = second.zip(sub_b) {
+                for m in b {
                     copy(&self.ctx, target, m, &d.texture, sub);
                 }
             }
@@ -477,6 +486,22 @@ impl Regions {
         Ok(self.tracks.last_mut().unwrap())
     }
 
+    fn decode_atlas(
+        &mut self,
+        size: (u16, u16),
+        intra: bool,
+        data: &[u8],
+        id: u32,
+    ) -> Result<Decoded> {
+        let track = self.atlas((size.0 as u32, size.1 as u32), intra)?;
+        let picture = track
+            .decoder
+            .decode(data, id)?
+            .context("missing HEVC atlas picture")?;
+        track.ready = true;
+        Ok(picture)
+    }
+
     fn upload_inline(&mut self, data: &[u8]) -> Result<Decoded> {
         let (w, h) = (self.size.0 as u16, self.size.1 as u16);
         let row = regions::unpack_inline(data, w, h).context("invalid inline NV12 block")?;
@@ -535,13 +560,7 @@ impl Regions {
                     .plan
                     .dimensions(self.size.0 as u16, self.size.1 as u16)
                     .context("invalid atlas size")?;
-                let track = self.atlas((w as u32, h as u32), update.intra)?;
-                let d = track
-                    .decoder
-                    .decode(update.data, id)?
-                    .context("missing HEVC atlas picture")?;
-                track.ready = true;
-                Some(d)
+                Some(self.decode_atlas((w, h), update.intra, update.data, id)?)
             }
             Route::Masked => Some(
                 full.decode(update.data, id)?
@@ -549,7 +568,18 @@ impl Regions {
             ),
             _ => bail!("invalid HEVC region route"),
         };
-        canvas.compose_regions(&update.plan, patch.as_ref(), id)
+        let second = if let Some(extra) = update.second {
+            let picture = self.decode_atlas(extra.size, extra.intra, extra.data, id)?;
+            Some((extra.first_copies, picture))
+        } else {
+            None
+        };
+        canvas.compose_regions(
+            &update.plan,
+            patch.as_ref(),
+            second.as_ref().map(|(n, d)| (*n, d)),
+            id,
+        )
     }
 }
 
@@ -947,13 +977,42 @@ mod tests {
             let result = read_pixels(&canvas)?;
             assert!(v(&result, 168) > 200 && luma(&result, 168) < 120);
             assert!(luma(&result, 224) > 230 && v(&result, 264) > 200);
+            // Both pictures must decode before the canvas changes. Moves read the old canvas.
+            let white = generate("white", "512x384")?;
+            let white = access_units(&white);
+            let primary = regions::Plan {
+                tier: Some(2),
+                moves: vec![square(168, 480)],
+                ..atlas(168)
+            };
+            let other = tier(368);
+            let dual = |base, key, second: &[u8]| {
+                let mut header = primary.paired_header(&other, base, 1280, 720);
+                header[17] |= 1;
+                header[20] |= key as u8;
+                header[22..26].copy_from_slice(&(white[0].len() as u32).to_le_bytes());
+                header.extend_from_slice(white[0]);
+                header.extend_from_slice(second);
+                header
+            };
+            regions.invalidate();
+            assert!(regions
+                .apply(&mut canvas, &mut full, &dual(12, false, tiny[1]), 13)
+                .is_err());
+            assert_eq!(canvas.id, Some(12));
+            assert_eq!(read_pixels(&canvas)?, result);
+            regions.invalidate();
+            regions.apply(&mut canvas, &mut full, &dual(12, true, tiny[0]), 13)?;
+            let joined = read_pixels(&canvas)?;
+            assert!(luma(&joined, 168) > 230 && v(&joined, 368) > 200 && v(&joined, 480) > 200);
+            assert_eq!(canvas.id, Some(13));
             regions.invalidate();
             assert!(regions
                 .apply(
                     &mut canvas,
                     &mut full,
-                    &send(12, tier(304), false, tiny[1]),
-                    13
+                    &send(13, tier(304), false, tiny[1]),
+                    14
                 )
                 .is_err());
         }

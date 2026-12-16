@@ -40,7 +40,7 @@ const RETRY_US: u64 = 5_000_000;
 /// The least an atlas encoder gets (kbit/s): a few glyphs at a time still need a sharp picture.
 const ATLAS_MIN_KBPS: u32 = 4_000;
 /// Atlas pictures are encoded at a fixed QP, not by the encoder's rate control: their blocks are
-/// sent once and never refined, so they must come out sharp however few of them change (a rate
+/// sent only once until refinement, so they must come out sharp however few of them change (a rate
 /// spread over 120 small pictures a second leaves each too few bits). This QP at best, raised
 /// while the packets run over the stream's rate.
 pub const ATLAS_QP_MIN: u8 = 24;
@@ -102,7 +102,16 @@ pub enum Step {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub struct ExtraAtlas {
+    pub size: (u16, u16),
+    pub kbps: u32,
+    pub key: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct Job {
+    /// A second independent track in this same frame. Both results commit together.
+    pub second: Option<ExtraAtlas>,
     /// The atlas size, or None for the full-size encoder (the whole capture).
     pub atlas: Option<(u16, u16)>,
     pub kbps: u32,
@@ -131,6 +140,7 @@ impl Job {
     fn new(kbps: u32, key: bool, planned_us: u64, header: Option<Vec<u8>>) -> Self {
         Self {
             atlas: None,
+            second: None,
             kbps,
             key,
             qp: 0,
@@ -181,6 +191,7 @@ pub struct RegionCoder {
     w: u16,
     h: u16,
     tiered: bool,
+    dual: bool,
     /// The frame id the viewer's canvas is at (None: send a full IDR).
     base: Option<u32>,
     full_key: bool,
@@ -253,6 +264,7 @@ impl RegionCoder {
             w,
             h,
             tiered,
+            dual: false,
             base: None,
             full_key: true,
             tracks: Vec::new(),
@@ -263,6 +275,12 @@ impl RegionCoder {
             chooser: Chooser::new(),
             canvas: Canvas::new(w, h),
         }
+    }
+
+    /// Enabled only when both peers negotiated UHR3.
+    pub fn with_dual_atlas(mut self, enabled: bool) -> Self {
+        self.dual = self.tiered && enabled;
+        self
     }
 
     pub fn size(&self) -> (u16, u16) {
@@ -349,8 +367,11 @@ impl RegionCoder {
         let mut step = self.job(plan, base, kbps, now_us, false);
         if let (Some(p), Step::Encode(j)) = (prior, &mut step) {
             // The preceding IDR starts this stream. A failed IDR also discards this P picture.
-            if p.key && p.atlas.is_some() && p.atlas == j.atlas {
-                j.key = false;
+            let started = |size| !j.close.contains(&size)
+                && ((p.atlas == Some(size) && p.key) || p.second.as_ref().is_some_and(|a| a.size == size && a.key));
+            if j.atlas.is_some_and(started) { j.key = false; }
+            if let Some(extra) = &mut j.second {
+                if started(extra.size) { extra.key = false; }
             }
         }
         step
@@ -362,10 +383,48 @@ impl RegionCoder {
         self.canvas.mark(data, self.w, self.h, 0, now_us);
     }
 
+    /// Advance LRU in the same order as the viewer, independent of callback order.
+    fn touch(&mut self, size: (u16, u16), tier: u8, close: &mut Vec<(u16, u16)>) -> bool {
+        if let Some(i) = self.tracks.iter().position(|t| t.size == size) {
+            let t = self.tracks.remove(i);
+            let key = t.key;
+            self.tracks.push(t);
+            key
+        } else {
+            if self.tracks.len() >= MAX_ATLAS {
+                close.push(self.tracks.remove(0).size);
+            }
+            self.tracks.push(Track { size, tier, key: true });
+            true
+        }
+    }
+
     /// An atlas picture for `plan` (or, if that size can't be opened now, a masked one; none for
     /// a refinement).
     fn job(&mut self, mut plan: Plan, base: u32, kbps: u32, now_us: u64, refine: bool) -> Step {
         self.retry.retain(|&(_, until)| until > now_us);
+        if self.dual && !refine {
+            if let Some([a, b]) = regions::paired_atlases(&plan, self.w, self.h) {
+                let first = a.dimensions(self.w, self.h).unwrap();
+                let second = b.dimensions(self.w, self.h).unwrap();
+                if !self.retry.iter().any(|&(s, _)| s == first || s == second) {
+                    let header = a.paired_header(&b, base, self.w, self.h);
+                    let mut job = Job::new(kbps, false, now_us, Some(header));
+                    let canvas = (self.w, self.h);
+                    job.atlas = Some(first);
+                    job.kbps = atlas_kbps(kbps, first, canvas);
+                    job.qp = self.qp;
+                    job.pixels = pixels(&plan);
+                    job.key = self.touch(first, a.tier.unwrap(), &mut job.close);
+                    job.second = Some(ExtraAtlas {
+                        size: second,
+                        kbps: atlas_kbps(kbps, second, canvas),
+                        key: self.touch(second, b.tier.unwrap(), &mut job.close),
+                    });
+                    return Step::Encode(job);
+                }
+            }
+        }
         if plan.route == Route::Atlas {
             self.reuse(&mut plan);
         }
@@ -379,21 +438,7 @@ impl RegionCoder {
                 job.kbps = atlas_kbps(kbps, size, (self.w, self.h));
                 job.qp = if refine { REFINE_QP } else { self.qp };
                 job.pixels = pixels(&plan);
-                job.key = match self.tracks.iter().position(|t| t.size == size) {
-                    Some(i) => {
-                        let t = self.tracks.remove(i);
-                        let key = t.key;
-                        self.tracks.push(t);
-                        key
-                    }
-                    None => {
-                        while self.tracks.len() >= MAX_ATLAS {
-                            job.close.push(self.tracks.remove(0).size);
-                        }
-                        self.tracks.push(Track { size, tier: plan.tier.unwrap_or(0), key: true });
-                        true
-                    }
-                };
+                job.key = self.touch(size, plan.tier.unwrap_or(0), &mut job.close);
             }
             _ if refine => return Step::Still,
             _ => masked(&mut job),
@@ -526,14 +571,14 @@ impl RegionCoder {
 
     /// Copies the changed blocks of `cur` into the atlas planes (`Job::atlas` sized).
     pub fn pack(&self, job: &Job, cur: Nv12, y: &mut [u8], ys: usize, uv: &mut [u8], uvs: usize) -> bool {
-        let (Some(plan), Some(_)) = (&job.plan, job.atlas) else { return false };
-        let Some(plan) = self.atlas_plan(&plan.header) else { return false };
-        regions::pack(&plan, cur, y, ys, uv, uvs).is_some()
+        self.pack_part(job, false, cur, y, ys, uv, uvs)
     }
 
-    fn atlas_plan(&self, header: &[u8]) -> Option<Plan> {
-        let base = u32::from_le_bytes(header.get(4..8)?.try_into().ok()?);
-        regions::Update::atlas_header(header, self.w, self.h, base)
+    pub fn pack_part(&self, job: &Job, second: bool, cur: Nv12, y: &mut [u8], ys: usize, uv: &mut [u8], uvs: usize) -> bool {
+        let (Some(plan), Some(_)) = (&job.plan, job.atlas) else { return false };
+        let base = u32::from_le_bytes(plan.header[4..8].try_into().unwrap());
+        let Some(plan) = regions::Update::atlas_part(&plan.header, self.w, self.h, base, second) else { return false };
+        regions::pack(&plan, cur, y, ys, uv, uvs).is_some()
     }
 
     /// The atlas encoder for `job` couldn't be opened (or packed): the picture goes to the
@@ -542,6 +587,13 @@ impl RegionCoder {
         let Some(size) = job.atlas.take() else { return };
         self.tracks.retain(|t| t.size != size);
         self.retry.push((size, now_us + RETRY_US));
+        if let Some(extra) = job.second.take() {
+            self.tracks.retain(|t| t.size != extra.size);
+            self.retry.push((extra.size, now_us + RETRY_US));
+            let h = &mut job.plan.as_mut().unwrap().header;
+            h[..4].copy_from_slice(b"UHR2");
+            h.drain(18..26);
+        }
         masked(job);
         job.key = std::mem::take(&mut self.full_key);
         job.kbps = job.stream_kbps;
@@ -550,6 +602,9 @@ impl RegionCoder {
 
     /// The encoder failed on `job`: it starts over with an IDR (the platform reopens it).
     pub fn failed(&mut self, job: &Job) {
+        if let Some(extra) = &job.second {
+            self.tracks.retain(|t| t.size != extra.size);
+        }
         match job.atlas {
             Some(size) => self.tracks.retain(|t| t.size != size),
             None => self.full_key = true,
@@ -559,6 +614,18 @@ impl RegionCoder {
     /// Complete a job in order. Ready packets take an empty access unit. None on a
     /// missing IDR or a stale provisional base: abort dependent jobs and reset the stream.
     pub fn finish(&mut self, job: Job, au: &[u8], key: bool) -> Option<Packet> {
+        self.finish_parts(job, au, key, None)
+    }
+
+    /// No state advances until all requested access units and both random access flags are valid.
+    pub fn finish_parts(&mut self, job: Job, au: &[u8], key: bool, second: Option<(&[u8], bool)>) -> Option<Packet> {
+        let second_bytes = match (&job.second, second) {
+            (None, None) => &[][..],
+            (Some(extra), Some((bytes, intra))) if (!extra.key || intra) && regions::has_nal_header(bytes)
+                && regions::has_nal_header(au) && au.len() <= u32::MAX as usize => bytes,
+            _ => { self.failed(&job); return None; }
+        };
+        let payload = au.len() + second_bytes.len();
         // A dependent result must never be published before its base or after a reset.
         if let Some(p) = &job.plan {
             let base = u32::from_le_bytes(p.header[4..8].try_into().unwrap());
@@ -578,14 +645,14 @@ impl RegionCoder {
         }
         match job.atlas {
             Some(size) => {
-                if let Some(t) = self.tracks.iter_mut().find(|t| t.size == size) {
-                    t.key = false;
+                for t in &mut self.tracks {
+                    if t.size == size || job.second.as_ref().is_some_and(|a| t.size == a.size) { t.key = false; }
                 }
                 if job.refine {
                     self.canvas.learn(au.len() as u64, job.pixels);
                     self.canvas.spent(au.len() as u64, job.stream_kbps, job.planned_us);
                 } else {
-                    self.chooser.learn(au.len() as u64, job.pixels);
+                    self.chooser.learn(payload as u64, job.pixels);
                 }
             }
             None if key => {
@@ -599,7 +666,7 @@ impl RegionCoder {
             }
             None => {}
         }
-        self.count(au.len() + job.plan.as_ref().map_or(0, |p| p.header.len()), key && job.atlas.is_none());
+        self.count(payload + job.plan.as_ref().map_or(0, |p| p.header.len()), key && job.atlas.is_none());
         match job.plan {
             None => {
                 self.stats.add(Route::Full as u8, au.len());
@@ -616,7 +683,13 @@ impl RegionCoder {
                 if key {
                     header[17] |= 1;
                 }
+                if let Some((_, intra)) = second {
+                    header[20] |= intra as u8;
+                    header[22..26].copy_from_slice(&(au.len() as u32).to_le_bytes());
+                }
+                header.reserve(payload);
                 header.extend_from_slice(au);
+                header.extend_from_slice(second_bytes);
                 self.stats.add(header[16], header.len());
                 if job.refine {
                     self.stats.refined.0 += 1;

@@ -46,12 +46,15 @@ final class RegionEncoder: FrameEncoder {
         let captureUs: UInt64
         let submitUs: UInt64
         let atlas: Bool
+        let dual: Bool
         let readyPacket: Bool
         let refine: Bool
         // Callback writes once, under outputLock. nil AU means failure, nil result means pending.
         var result: (au: AccessUnit?, doneUs: UInt64)?
+        var secondResult: (au: AccessUnit?, doneUs: UInt64)?
 
-        init(_ pb: CVPixelBuffer, captureUs: UInt64, submitUs: UInt64, atlas: Bool, readyPacket: Bool, refine: Bool) {
+        init(_ pb: CVPixelBuffer, captureUs: UInt64, submitUs: UInt64, atlas: Bool, readyPacket: Bool, refine: Bool, dual: Bool = false) {
+            self.dual = dual
             source = pb
             self.captureUs = captureUs
             self.submitUs = submitUs
@@ -80,6 +83,7 @@ final class RegionEncoder: FrameEncoder {
     private var statOverlap = 0
     private var statPlanningOverlap = 0
     private var statAtlas = 0
+    private var statDual = 0
     private var encQueueSampler = StageSampler(capacity: 512)
     private var encodeSampler = StageSampler(capacity: 512)
     private var pipelineSampler = StageSampler(capacity: 512)
@@ -149,14 +153,14 @@ final class RegionEncoder: FrameEncoder {
 
     func takeIntervalStats() -> VideoEncoder.IntervalStats {
         lock.lock()
-        let captures = statEncoded - statRefined
+        let captures = statEncoded - statRefined, dual = statDual
         let (refined, atlas, overlap, second) = (statRefined, statAtlas, statPlanningOverlap, statOverlap)
         defer {
-            statRefined = 0; statOverlap = 0; statPlanningOverlap = 0; statAtlas = 0
+            statRefined = 0; statOverlap = 0; statPlanningOverlap = 0; statAtlas = 0; statDual = 0
             statEncoded = 0; statDropped = 0; statSuperseded = 0; statKeyframes = 0
             lock.unlock()
             if atlas > 0 || refined > 0 {
-                log("regions pipeline: captures=\(captures) refinements=\(refined) atlas=\(atlas) overlapPlan=\(overlap) secondAtlas=\(second)")
+                log("regions pipeline: captures=\(captures) refinements=\(refined) atlas=\(atlas) overlapPlan=\(overlap) secondAtlas=\(second) dual=\(dual)")
             }
         }
         return VideoEncoder.IntervalStats(
@@ -307,7 +311,7 @@ final class RegionEncoder: FrameEncoder {
         defer { unlock() }
         if refine && !lockPictures() { return }
 
-        var plan = [UInt32](repeating: 0, count: 10)
+        var plan = [UInt32](repeating: 0, count: 14)
         func ask() -> UInt8 {
             if refine {
                 return withUnsafePointer(to: &cur) { c in
@@ -377,15 +381,28 @@ final class RegionEncoder: FrameEncoder {
         var qp = 0
         var track: Track?
         var atlasSize: UInt32 = 0
+        var extra: (Track, CVPixelBuffer)?
         if plan[0] != 0 {
             atlasSize = plan[0] << 16 | plan[1]
-            if let t = atlasTrack(atlasSize, fps: fps, kbps: rate), let a = packAtlas(atlasSize, from: &cur) {
+            let otherSize = plan[10] << 16 | plan[11]
+            // Prepare both inputs first. A failed allocation can still take the masked route
+            // without advancing either compression session's reference pictures.
+            if let t = atlasTrack(atlasSize, fps: fps, kbps: rate), let a = packAtlas(atlasSize, from: &cur, second: false) {
                 qp = Int(plan[8])
                 track = t
                 picture = a
-            } else {
-                // The whole capture with the full-size encoder; the viewer pastes only the blocks.
+                if otherSize != 0,
+                   let t2 = atlasTrack(otherSize, fps: fps, kbps: Int(plan[12])),
+                   let a2 = packAtlas(otherSize, from: &cur, second: true) {
+                    extra = (t2, a2)
+                }
+            }
+            if track == nil || (otherSize != 0 && extra == nil) {
                 closeAtlas(atlasSize)
+                if otherSize != 0 { closeAtlas(otherSize) }
+                track = nil
+                picture = pb
+                qp = 0
                 atlasSize = 0
                 var o = [UInt32](repeating: 0, count: 2)
                 guard uulan_hs_region_unavailable(id, &o) else { recover(); return }
@@ -401,7 +418,7 @@ final class RegionEncoder: FrameEncoder {
             }
             track = full
         }
-        let ticket = Ticket(pb, captureUs: captureUs, submitUs: Clock.nowUs(), atlas: atlasSize != 0, readyPacket: false, refine: refine)
+        let ticket = Ticket(pb, captureUs: captureUs, submitUs: Clock.nowUs(), atlas: atlasSize != 0, readyPacket: false, refine: refine, dual: extra != nil)
         outputLock.lock()
         if broken {
             // Keep the most recent capture for recovery, never submit it against a lost base.
@@ -412,6 +429,7 @@ final class RegionEncoder: FrameEncoder {
         if ticket.atlas {
             lock.lock()
             statAtlas += 1
+            if ticket.dual { statDual += 1 }
             if flight.first?.atlas == true { statOverlap += 1 }
             lock.unlock()
         }
@@ -420,6 +438,11 @@ final class RegionEncoder: FrameEncoder {
         guard let track else { completed(ticket, nil); return }
         track.submit(picture, pts: pts, key: key, fps: fps, kbps: rate, qp: qp) { [weak self] au in
             self?.completed(ticket, au)
+        }
+        if let (t2, a2) = extra {
+            t2.submit(a2, pts: pts, key: plan[13] != 0, fps: fps, kbps: Int(plan[12]), qp: qp) { [weak self] au in
+                self?.completed(ticket, au, second: true)
+            }
         }
         if plan[9] != 0, let prev { estimate(prev, pb) }
     }
@@ -442,11 +465,16 @@ final class RegionEncoder: FrameEncoder {
         lock.unlock()
     }
 
-    private func completed(_ ticket: Ticket, _ au: AccessUnit?) {
+    private func completed(_ ticket: Ticket, _ au: AccessUnit?, second: Bool = false) {
         let now = Clock.nowUs()
         outputLock.lock()
-        guard !broken, ticket.result == nil else { outputLock.unlock(); return }
-        ticket.result = (au, now)
+        guard !broken, (second ? ticket.secondResult : ticket.result) == nil else { outputLock.unlock(); return }
+        if second { ticket.secondResult = (au, now) } else { ticket.result = (au, now) }
+        // An early callback for one half must not advance the canvas or wake the scheduler.
+        if ticket.dual && (ticket.result == nil || ticket.secondResult == nil) {
+            outputLock.unlock()
+            return
+        }
         publishReady()
         outputLock.unlock()
         lock.lock()
@@ -459,10 +487,15 @@ final class RegionEncoder: FrameEncoder {
     /// Under outputLock. Only the head can publish, even if a smaller atlas finishes first.
     private func publishReady() {
         while let first = flight.first, let result = first.result {
-            guard let au = result.au else { broken = true; return }
-            let doneUs = result.doneUs
+            if first.dual && first.secondResult == nil { return }
+            guard let au = result.au, !first.dual || first.secondResult?.au != nil else { broken = true; return }
+            let extra: AccessUnit = first.secondResult?.au ?? ([], false)
+            let doneUs = max(result.doneUs, first.secondResult?.doneUs ?? 0)
             let ok = au.bytes.withUnsafeBufferPointer { b in
-                uulan_hs_region_finish(id, b.baseAddress, b.count, au.key, engineUs(first.captureUs), engineUs(doneUs), nextId)
+                extra.bytes.withUnsafeBufferPointer { other in
+                    uulan_hs_region_finish(id, b.baseAddress, b.count, au.key, other.baseAddress, other.count, extra.key,
+                                           engineUs(first.captureUs), engineUs(doneUs), nextId)
+                }
             }
             guard ok else { broken = true; return }
             flight.removeFirst()
@@ -551,7 +584,7 @@ final class RegionEncoder: FrameEncoder {
     }
 
     /// An atlas picture with the changed blocks of `cur`.
-    private func packAtlas(_ size: UInt32, from cur: inout UulanNv12) -> CVPixelBuffer? {
+    private func packAtlas(_ size: UInt32, from cur: inout UulanNv12, second: Bool) -> CVPixelBuffer? {
         if pools[size] == nil {
             let attrs: [String: Any] = [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
@@ -569,7 +602,7 @@ final class RegionEncoder: FrameEncoder {
         defer { CVPixelBufferUnlockBaseAddress(atlas, []) }
         var a = Self.planes(atlas)
         let ok = withUnsafePointer(to: &cur) { c in
-            withUnsafePointer(to: &a) { uulan_hs_region_pack(id, c, UInt16(width), UInt16(height), $0) }
+            withUnsafePointer(to: &a) { uulan_hs_region_pack(id, c, UInt16(width), UInt16(height), $0, second) }
         }
         return ok ? atlas : nil
     }

@@ -619,6 +619,7 @@ pub struct Stream {
     pub hevc: bool,
     /// HEVC region updates: the pictures are composed on a canvas (regions.rs).
     pub regions: bool,
+    pub dual_atlas: bool,
     pub fps: u32,
     pub stats: Arc<Stats>,
     pub input: Arc<InputSender>,
@@ -1076,7 +1077,11 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                 if let Some((canvas, r)) = &mut c.canvas {
                     // A region packet: composed on the canvas, nothing comes out of the decoder later.
                     let result = if f.region {
-                        r.apply(canvas, &mut c.decoder, &f.data, f.id)
+                        if !c.s.dual_atlas && f.data.starts_with(b"UHR3") {
+                            Err(anyhow::anyhow!("unnegotiated dual atlas update"))
+                        } else {
+                            r.apply(canvas, &mut c.decoder, &f.data, f.id)
+                        }
                     } else {
                         if f.key {
                             r.invalidate();

@@ -215,6 +215,63 @@ fn two_atlases_one_idr_and_only_committed_bases() {
 }
 
 #[test]
+fn two_tracks_commit_as_one_and_share_the_provisional_base() {
+    let a = Image::new();
+    let mut b = Image::new();
+    let mut d = Image::new();
+    b.noise(64, 64, 1280, 800, 17);
+    d.noise(64, 64, 1280, 800, 18);
+    let single = next_region(&mut started(&a), &a, &b, 10_000, None);
+    assert_eq!(single.atlas, Some((1536, 1024)));
+    assert!(single.second.is_none());
+    let mut c = started(&a).with_dual_atlas(true);
+    let first = next_region(&mut c, &a, &b, 10_000, None);
+    let second = next_region(&mut c, &b, &d, 20_000, Some(&first));
+    assert_eq!(first.atlas, Some((1024, 768)));
+    let other = first.second.as_ref().unwrap();
+    assert_eq!(other.size, (768, 512));
+    assert!(first.key && other.key);
+    assert!(!second.key && !second.second.as_ref().unwrap().key);
+    assert_eq!(c.base, Some(1));
+    for (i, job) in [first, second].into_iter().enumerate() {
+        let id = i as u32 + 2;
+        let key = i == 0;
+        let au = [0, 0, 1, 38, 1];
+        let extra = [0, 0, 0, 1, 38, 1];
+        let p = c.finish_parts(job, &au, key, Some((&extra, key))).unwrap();
+        let update = regions::Update::decode(&p.data, (W as u32, H as u32), id).unwrap();
+        let tail = update.second.unwrap();
+        assert_eq!((update.intra, tail.intra), (key, key));
+        assert_eq!((update.data, tail.data), (au.as_slice(), extra.as_slice()));
+        assert_eq!(c.canvas.changed[8 * c.canvas.cols + 8], (i as u32 + 1) * 10);
+        assert_eq!(c.canvas.changed[107 * c.canvas.cols + 167], (i as u32 + 1) * 10);
+        c.commit(id);
+    }
+}
+
+#[test]
+fn paired_track_failure_never_commits_half_a_picture() {
+    let a = Image::new();
+    let mut b = Image::new();
+    b.noise(64, 64, 1280, 800, 17);
+    let mut c = started(&a).with_dual_atlas(true);
+    let first = next_region(&mut c, &a, &b, 10_000, None);
+    let au = [0, 0, 1, 38, 1];
+    assert!(c.finish_parts(first, &au, true, Some((&au, false))).is_none());
+    assert!(c.tracks.is_empty());
+    assert_eq!(c.base, Some(1));
+    let mut retry = next_region(&mut c, &a, &b, 20_000, None);
+    assert!(retry.key && retry.second.as_ref().unwrap().key);
+    c.unavailable(&mut retry, 20_000);
+    assert!(retry.second.is_none() && retry.atlas.is_none());
+    let p = c.finish(retry, &au, false).unwrap();
+    let update = regions::Update::decode(&p.data, (W as u32, H as u32), 2).unwrap();
+    assert_eq!(update.plan.route, Route::Masked);
+    assert!(update.plan.copies.iter().all(|m| (m.src_x, m.src_y) == (m.dst.x, m.dst.y)));
+    assert_eq!(pixels(&update.plan), 1280 * 800);
+}
+
+#[test]
 fn ready_packet_waits_for_its_base_even_across_id_wrap() {
     let a = Image::new();
     let mut b = Image::new();

@@ -79,6 +79,7 @@ pub struct SessionInfo {
     pub caps: u32,
     /// The host sends HEVC region updates (asked for with `Params::regions`, granted).
     pub regions: bool,
+    pub dual_atlas: bool,
 }
 
 impl SessionInfo {
@@ -959,7 +960,7 @@ fn hello(p: &Params) -> Vec<u8> {
     }
     // The stream trailer: the HelloAck then ends with what was granted.
     if p.regions {
-        w.u32(crate::regions::CAP_REGIONS | crate::regions::CAP_TIERS);
+        w.u32(crate::regions::CAP_REGIONS | crate::regions::CAP_TIERS | crate::regions::CAP_DUAL_ATLAS);
     }
     w.0
 }
@@ -1008,6 +1009,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             host_os: OS_MAC,
             caps: 0,
             regions: false,
+            dual_atlas: false,
         })
         .and_then(|mut info| {
             let granted = r.u8()?;
@@ -1026,6 +1028,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             info.caps = r.u32().unwrap_or_else(|| legacy_caps(info.host_os));
             let stream = if p.regions { r.u32().unwrap_or(0) } else { 0 };
             info.regions = stream & crate::regions::CAP_TIERS != 0 && info.hevc && !info.chroma_444;
+            info.dual_atlas = info.regions && stream & crate::regions::CAP_DUAL_ATLAS != 0;
             Some(info)
         })
     };
@@ -2399,6 +2402,9 @@ mod tests {
         assert_eq!(tail(&p), [0, 0, 3840, 2160, 150]);
         p.screen = Some((0, 0, 100));
         assert!(tail(&p).is_empty());
+        p.screen = None;
+        p.regions = true;
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32, 0]);
     }
 
     fn hello_ack_payload() -> Vec<u8> {

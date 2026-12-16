@@ -81,6 +81,7 @@ struct Ctx {
 /// encoder thread, finished in submission order from VT callbacks or the planner).
 struct Regions {
     tiered: bool,
+    dual: bool,
     coder: Option<RegionCoder>,
     /// At most two. The tail may be a ready move/inline packet waiting on its base.
     jobs: VecDeque<Job>,
@@ -236,7 +237,8 @@ impl HostSession for MacSession {
         *c.plan.lock().unwrap() = Some(Plan { req: spec.req, viewport: spec.viewport, hevc: spec.hevc, rates: spec.rates });
         if spec.regions != 0 {
             let tiered = spec.regions & uulan_core::regions::CAP_TIERS != 0;
-            *c.regions.lock().unwrap() = Some(Regions { tiered, coder: None, jobs: VecDeque::new(), logged_us: 0 });
+            let dual = spec.regions & uulan_core::regions::CAP_DUAL_ATLAS != 0;
+            *c.regions.lock().unwrap() = Some(Regions { tiered, dual, coder: None, jobs: VecDeque::new(), logged_us: 0 });
         }
         let v = json_of(unsafe {
             ls_hs_video_start(self.id, spec.hevc, spec.chroma_444, spec.cursor_in_video, spec.audio, spec.regions)
@@ -667,7 +669,7 @@ pub unsafe extern "C" fn uulan_hs_region_plan(
     let mut g = c.regions.lock().unwrap();
     let Some(r) = g.as_mut() else { return 0 };
     if r.coder.as_ref().is_none_or(|c| c.size() != (w, h)) {
-        r.coder = Some(RegionCoder::new(w, h, r.tiered));
+        r.coder = Some(RegionCoder::new(w, h, r.tiered).with_dual_atlas(r.dual));
         r.jobs.clear();
     }
     let now = uulan_core::net::now_us();
@@ -717,7 +719,7 @@ unsafe fn region_step(
             1
         }
         Step::Encode(job) => {
-            let o = std::slice::from_raw_parts_mut(out, 10);
+            let o = std::slice::from_raw_parts_mut(out, 14);
             o.fill(0);
             let (aw, ah) = job.atlas.unwrap_or((0, 0));
             o[..4].copy_from_slice(&[aw as u32, ah as u32, job.kbps, job.key as u32]);
@@ -727,6 +729,9 @@ unsafe fn region_step(
             }
             o[8] = job.qp as u32;
             o[9] = job.estimate as u32;
+            if let Some(extra) = &job.second {
+                o[10..14].copy_from_slice(&[extra.size.0 as u32, extra.size.1 as u32, extra.kbps, extra.key as u32]);
+            }
             let step = if job.ready() { 5 } else { 2 };
             r.jobs.push_back(job);
             step
@@ -774,14 +779,15 @@ pub unsafe extern "C" fn uulan_hs_region_estimate(id: u64, prev: *const UulanNv1
 
 /// Copies the changed blocks of `cur` into `atlas` (the planned atlas size).
 #[no_mangle]
-pub unsafe extern "C" fn uulan_hs_region_pack(id: u64, cur: *const UulanNv12, w: u16, h: u16, atlas: *const UulanNv12) -> bool {
+pub unsafe extern "C" fn uulan_hs_region_pack(id: u64, cur: *const UulanNv12, w: u16, h: u16, atlas: *const UulanNv12, second: bool) -> bool {
     let Some(c) = ctx(id) else { return false };
     let g = c.regions.lock().unwrap();
     let Some(Regions { coder: Some(coder), jobs, .. }) = g.as_ref() else { return false };
-    let Some((aw, ah)) = jobs.back().and_then(|j| j.atlas) else { return false };
-    let job = jobs.back().unwrap();
+    let Some(job) = jobs.back() else { return false };
+    let size = if second { job.second.as_ref().map(|p| p.size) } else { job.atlas };
+    let Some((aw, ah)) = size else { return false };
     let (Some(cur), Some((y, ys, uv, uvs))) = (UulanNv12::view(cur, w, h), UulanNv12::planes(atlas, aw, ah)) else { return false };
-    coder.pack(job, cur, y, ys, uv, uvs)
+    coder.pack_part(job, second, cur, y, ys, uv, uvs)
 }
 
 /// The atlas encoder couldn't be opened (or packed): the picture goes to the full-size encoder
@@ -817,6 +823,9 @@ pub unsafe extern "C" fn uulan_hs_region_finish(
     au: *const u8,
     len: usize,
     key: bool,
+    au2: *const u8,
+    len2: usize,
+    key2: bool,
     capture_us: u64,
     encode_done_us: u64,
     frame_id: u32,
@@ -825,7 +834,8 @@ pub unsafe extern "C" fn uulan_hs_region_finish(
     let mut g = c.regions.lock().unwrap();
     let Some(Regions { coder: Some(coder), jobs, .. }) = g.as_mut() else { return false };
     let Some(job) = jobs.pop_front() else { return false };
-    let Some(p) = coder.finish(job, bytes_arg(au, len), key) else {
+    let second = (len2 != 0).then(|| (bytes_arg(au2, len2), key2));
+    let Some(p) = coder.finish_parts(job, bytes_arg(au, len), key, second) else {
         // No inline/move packet may escape if the planner is still comparing the next source.
         coder.reset();
         return false;

@@ -528,3 +528,56 @@ fn uhd_region_benchmark() {
         );
     }
 }
+
+#[test]
+fn paired_atlases_round_trip_edges_and_validate_both_sources() {
+    let (w, h) = (1922, 1082);
+    let mut prev = Image::new(w, h, 24);
+    let mut cur = Image::new(w, h, 16);
+    cur.window(64, 64, 1280, 800, 17);
+    cur.uv[(h / 2 - 1) * cur.stride + w - 1] = 17;
+    let single = analyze_tiered(prev.view(), cur.view()).unwrap();
+    let size = (w as u32, h as u32);
+    let (w, h) = (w as u16, h as u16);
+    let [a, b] = paired_atlases(&single, w, h).unwrap();
+    let mut wire = a.paired_header(&b, 41, w, h);
+    assert!(Update::decode(&wire, size, 42).is_none());
+    for (second, expected) in [(false, &a), (true, &b)] {
+        let plan = Update::atlas_part(&wire, w, h, 41, second).unwrap();
+        assert_eq!(plan.copies, expected.copies);
+        let (aw, ah) = plan.dimensions(w, h).unwrap();
+        let mut atlas = Image::new(aw as usize, ah as usize, 32);
+        pack(&plan, cur.view(), &mut atlas.y, atlas.stride, &mut atlas.uv, atlas.stride).unwrap();
+        for m in &plan.copies {
+            for (from, to, scale) in [(&atlas.y, &mut prev.y, 1), (&atlas.uv, &mut prev.uv, 2)] {
+                for row in 0..m.dst.h as usize / scale {
+                    let src = (m.src_y as usize / scale + row) * atlas.stride + m.src_x as usize;
+                    let dst = (m.dst.y as usize / scale + row) * prev.stride + m.dst.x as usize;
+                    let n = m.dst.w as usize;
+                    to[dst..dst + n].copy_from_slice(&from[src..src + n]);
+                }
+            }
+        }
+    }
+    assert_eq!(analyze_tiered(prev.view(), cur.view()).unwrap().route, Route::Still);
+    let au = [0, 0, 0, 1, 38, 1];
+    wire[22..26].copy_from_slice(&(au.len() as u32).to_le_bytes());
+    wire.extend_from_slice(&au);
+    wire.extend_from_slice(&au);
+    let update = Update::decode(&wire, size, 42).unwrap();
+    assert_eq!(update.data, au);
+    assert_eq!(update.second.unwrap().data, au);
+    let second = 26 + 12 * (a.moves.len() + a.copies.len());
+    for (i, value) in [(16, 4), (19, 255), (20, wire[17]), (20, 254), (21, 1),
+                       (22, 0), (25, 255), (27, 255), (second + 1, 255)] {
+        let mut bad = wire.clone();
+        bad[i] = value;
+        assert!(Update::decode(&bad, size, 42).is_none(), "offset {i}");
+    }
+    let mut overlap = wire.clone();
+    overlap.copy_within(30..38, second + 4);
+    assert!(Update::decode(&overlap, size, 42).is_none());
+    for end in 0..wire.len() {
+        assert!(Update::decode(&wire[..end], size, 42).is_none());
+    }
+}

@@ -13,6 +13,9 @@
 //! flags u8 (bit 0: the atlas picture is an IDR, bits 1-3: atlas tier 1..=7), then
 //! moves + copies × (src x u16, src y u16, dst x, y, w, h u16), then the payload: one HEVC access
 //! unit (atlas, masked) or the LZ4 block (inline). The frame id is always base + 1.
+//! UHR3 adds a second, smaller atlas to a single atomic update. After the flags: number of
+//! copies from the first atlas (u16), second flags (u8), zero (u8), first AU length (u32).
+//! All moves and both copy lists precede the two AUs. No additional frame id is consumed.
 //! (UHR1, one atlas size and a 16 px grid, is the contributor's first version: still parsed.)
 use crate::proto::{Reader, Writer};
 use std::collections::HashMap;
@@ -23,6 +26,8 @@ use std::sync::Mutex;
 /// Hello stream-capability bits (see `net::hello`): region updates, and in seven atlas sizes.
 pub const CAP_REGIONS: u32 = 8;
 pub const CAP_TIERS: u32 = 16;
+/// Two independent HEVC atlas streams in a single frame. Requires both bits above.
+pub const CAP_DUAL_ATLAS: u32 = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
@@ -121,8 +126,21 @@ impl Plan {
     /// The packet's header. The encoder's side sets bit 0 of byte 17 for an IDR atlas picture
     /// and appends exactly one Annex B access unit. An atlas IDR doesn't reset the canvas.
     pub fn header(&self, base: u32, w: u16, h: u16) -> Vec<u8> {
-        let mut out = Writer::with_capacity(18 + (self.moves.len() + self.copies.len()) * 12);
-        out.bytes(if self.tier.is_some() {
+        self.write_header(base, w, h, None)
+    }
+
+    /// Both copy lists share one move list and one base. Fill in IDR bits and AU size on completion.
+    pub fn paired_header(&self, other: &Plan, base: u32, w: u16, h: u16) -> Vec<u8> {
+        self.write_header(base, w, h, Some(other))
+    }
+
+    fn write_header(&self, base: u32, w: u16, h: u16, other: Option<&Plan>) -> Vec<u8> {
+        let extra = other.map_or(&[][..], |p| p.copies.as_slice());
+        let nc = self.copies.len() + extra.len();
+        let mut out = Writer::with_capacity(26 + (self.moves.len() + nc) * 12);
+        out.bytes(if other.is_some() {
+            b"UHR3"
+        } else if self.tier.is_some() {
             b"UHR2"
         } else {
             b"UHR1"
@@ -131,10 +149,16 @@ impl Plan {
         .u16(w)
         .u16(h)
         .u16(self.moves.len() as u16)
-        .u16(self.copies.len() as u16)
+        .u16(nc as u16)
         .u8(self.route as u8)
         .u8(self.tier.unwrap_or(0) << 1);
-        for m in self.moves.iter().chain(&self.copies) {
+        if let Some(p) = other {
+            out.u16(self.copies.len() as u16)
+                .u8(p.tier.unwrap_or(0) << 1)
+                .u8(0)
+                .u32(0);
+        }
+        for m in self.moves.iter().chain(&self.copies).chain(extra) {
             out.u16(m.src_x).u16(m.src_y);
             m.dst.write(&mut out);
         }
@@ -142,11 +166,28 @@ impl Plan {
     }
 }
 
+/// Each side of a paired update must start with an Annex B NAL and its two-byte HEVC header.
+pub fn has_nal_header(au: &[u8]) -> bool {
+    au.strip_prefix(&[0, 0, 0, 1])
+        .or_else(|| au.strip_prefix(&[0, 0, 1]))
+        .is_some_and(|nal| nal.len() >= 2)
+}
+
+pub struct SecondAtlas<'a> {
+    /// Boundary between the two lists in plan.copies.
+    pub first_copies: usize,
+    pub tier: u8,
+    pub size: (u16, u16),
+    pub intra: bool,
+    pub data: &'a [u8],
+}
+
 pub struct Update<'a> {
     pub plan: Plan,
     pub base: u32,
     pub intra: bool,
     pub data: &'a [u8],
+    pub second: Option<SecondAtlas<'a>>,
 }
 
 impl<'a> Update<'a> {
@@ -156,15 +197,28 @@ impl<'a> Update<'a> {
 
     /// Local planning/packing boundary. A wire packet must always use decode().
     pub fn atlas_header(bytes: &'a [u8], w: u16, h: u16, base: u32) -> Option<Plan> {
-        let update = Self::parse(bytes, (w as u32, h as u32), base.wrapping_add(1), true)?;
+        Self::atlas_part(bytes, w, h, base, false)
+    }
+
+    pub fn atlas_part(bytes: &'a [u8], w: u16, h: u16, base: u32, second: bool) -> Option<Plan> {
+        let mut update = Self::parse(bytes, (w as u32, h as u32), base.wrapping_add(1), true)?;
+        if second {
+            let extra = update.second?;
+            update.plan.tier = Some(extra.tier);
+            update.plan.copies.drain(..extra.first_copies);
+            update.plan.moves.clear();
+        } else if let Some(extra) = update.second {
+            update.plan.copies.truncate(extra.first_copies);
+        }
         Some(update.plan)
     }
 
     fn parse(bytes: &'a [u8], size: (u32, u32), id: u32, header_only: bool) -> Option<Self> {
         let mut r = Reader::new(bytes);
-        let tiered = match r.bytes(4)? {
-            b"UHR1" => false,
-            b"UHR2" => true,
+        let (tiered, dual) = match r.bytes(4)? {
+            b"UHR1" => (false, false),
+            b"UHR2" => (true, false),
+            b"UHR3" => (true, true),
             _ => return None,
         };
         let base = r.u32()?;
@@ -202,6 +256,35 @@ impl<'a> Update<'a> {
         } else {
             atlas_size(w, h)
         };
+        let mut first_len = 0;
+        let mut second = if dual {
+            let first_copies = r.u16()? as usize;
+            let flags = r.u8()?;
+            let t = flags >> 1;
+            if route != Route::Atlas
+                || first_copies == 0
+                || first_copies >= nc
+                || t == 0
+                || t >= tier
+                || r.u8()? != 0
+            {
+                return None;
+            }
+            let size = TIERS[t as usize - 1];
+            if aw as u32 * ah as u32 + size.0 as u32 * size.1 as u32 >= w as u32 * h as u32 {
+                return None;
+            }
+            first_len = r.u32()? as usize;
+            Some(SecondAtlas {
+                first_copies,
+                tier: t,
+                size,
+                intra: flags & 1 != 0,
+                data: &[],
+            })
+        } else {
+            None
+        };
         let grid = if tiered { 8 } else { 16 };
         let cols = w.div_ceil(grid) as usize;
         let mut used = vec![false; cols * h.div_ceil(grid) as usize];
@@ -210,7 +293,10 @@ impl<'a> Update<'a> {
             let dst = Rect::read(&mut r)?;
             let src = Rect { x, y, ..dst };
             let atlas = i >= nm && matches!(route, Route::Atlas | Route::Inline);
-            let (sw, sh) = if atlas {
+            let (sw, sh) = if let Some(extra) = second.as_ref().filter(|s| i >= nm + s.first_copies)
+            {
+                extra.size
+            } else if atlas {
                 (aw, if route == Route::Inline { 32 } else { ah })
             } else {
                 (w, h)
@@ -244,9 +330,19 @@ impl<'a> Update<'a> {
                 plan.copies.push(m)
             }
         }
-        let data = r.rest();
+        let mut data = r.rest();
         if header_only {
-            if !data.is_empty() || route != Route::Atlas || intra {
+            if !data.is_empty()
+                || route != Route::Atlas
+                || intra
+                || first_len != 0
+                || second.as_ref().is_some_and(|s| s.intra)
+            {
+                return None;
+            }
+        } else if let Some(extra) = &mut second {
+            (data, extra.data) = data.split_at_checked(first_len)?;
+            if !has_nal_header(data) || !has_nal_header(extra.data) {
                 return None;
             }
         } else if (nc == 0) != data.is_empty()
@@ -261,6 +357,7 @@ impl<'a> Update<'a> {
             base,
             intra,
             data,
+            second,
         })
     }
 }
@@ -988,6 +1085,103 @@ fn layout(dirty: &[Rect], block: usize, w: usize, h: usize, mut plan: Plan) -> P
     }
     vertical(&mut plan.copies);
     plan
+}
+
+/// Try two independent tiers when a single picture wastes at least 1/8 of its area.
+/// Reuse the final dirty rectangles so neither motion estimation nor the pixel scan runs twice.
+pub fn paired_atlases(plan: &Plan, w: u16, h: u16) -> Option<[Plan; 2]> {
+    if plan.tier.is_none() || !matches!(plan.route, Route::Atlas | Route::Masked) {
+        return None;
+    }
+    let area = |(w, h): (u16, u16)| w as usize * h as usize;
+    let single = area(plan.dimensions(w, h).unwrap_or((w, h)));
+    // On small updates the cost of an extra encoder and decoder dominates the padding.
+    if single < area(TIERS[3]) {
+        return None;
+    }
+    let needed: usize = plan
+        .copies
+        .iter()
+        .map(|m| m.dst.w.div_ceil(8) as usize * m.dst.h.div_ceil(8) as usize * 64)
+        .sum();
+    let mut best = None;
+    for (i, &large) in TIERS.iter().enumerate() {
+        if area(large) >= needed {
+            break;
+        }
+        for (j, &small) in TIERS[..i].iter().enumerate() {
+            let total = area(large) + area(small);
+            if total >= needed
+                && total * 8 <= single * 7
+                && best.is_none_or(|(cost, _, _)| total < cost)
+            {
+                best = Some((total, i, j));
+            }
+        }
+    }
+    let (_, i, j) = best?;
+    let atlas = |tier: usize| Plan {
+        route: Route::Atlas,
+        tier: Some(tier as u8 + 1),
+        moves: vec![],
+        copies: vec![],
+    };
+    let mut pair = [atlas(i), atlas(j)];
+    let mut part = 0;
+    let (mut aw, mut ah) = TIERS[i];
+    let (mut x, mut y) = (0, 0);
+    // Scan strips, not individual pixels. Use the widest common grid for contiguous copies.
+    let grid = [32u16, 16, 8].into_iter().find(|&b| {
+        plan.copies
+            .iter()
+            .all(|m| m.dst.w.next_multiple_of(8) % b == 0 && m.dst.h.next_multiple_of(8) % b == 0)
+    })?;
+    for m in &plan.copies {
+        let r = m.dst;
+        for row in (0..r.h).step_by(grid as usize) {
+            let mut col = 0;
+            while col < r.w {
+                if y == ah {
+                    if part == 1 {
+                        return None;
+                    }
+                    part = 1;
+                    (aw, ah) = TIERS[j];
+                    y = 0;
+                }
+                let width = (r.w - col).min(aw - x);
+                let dst = Rect {
+                    x: r.x + col,
+                    y: r.y + row,
+                    w: width,
+                    h: grid.min(r.h - row),
+                };
+                merge(
+                    &mut pair[part].copies,
+                    Move {
+                        src_x: x,
+                        src_y: y,
+                        dst,
+                    },
+                );
+                col += width;
+                x += width.next_multiple_of(8);
+                if x == aw {
+                    x = 0;
+                    y += grid;
+                }
+            }
+        }
+    }
+    for p in &mut pair {
+        vertical(&mut p.copies);
+    }
+    let count = pair[0].copies.len() + pair[1].copies.len();
+    if pair[1].copies.is_empty() || count > 768 || count + plan.moves.len() > MAX_RUNS {
+        return None;
+    }
+    pair[0].moves.clone_from(&plan.moves);
+    Some(pair)
 }
 
 /// Scatter the changed input blocks into a single tightly budgeted HEVC picture.
