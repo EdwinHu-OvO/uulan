@@ -7,10 +7,9 @@
 //! desktop, so on an iGPU it is both faster and leaves the desktop alone. Older GPUs without it
 //! (H.264 before Kaby Lake, HEVC before Ice Lake) are retried without, like Sunshine's fallback.
 //!
-//! Frames stay on the GPU: the capture's NV12 texture is copied into one of the encoder's input
-//! surfaces (textures from our D3D11 allocator, which the runtime needs for D3D11), and each
-//! picture is encoded on a thread of its own with one frame in flight, like the NVENC path
-//! (worker.rs).
+//! Frames stay on the GPU: compatible capture textures are registered with the D3D11 allocator
+//! directly; unaligned textures use an aligned input surface. Pictures are encoded on a worker
+//! thread with one frame in flight, like the NVENC path (worker.rs).
 //! Anything that fails here falls back to the MFT (`Encoder::new`, and mid-session in the video
 //! loop).
 
@@ -808,12 +807,15 @@ fn is_idr(t: u8, hevc: bool) -> bool {
 
 struct State {
     session: Session,
-    _alloc: Box<Allocator>,
+    alloc: Box<Allocator>,
     _frame_alloc: Box<mfxFrameAllocator>,
     params: Box<Params>,
     config: Config,
     surfaces: Vec<Box<mfxFrameSurface1>>,
     textures: Vec<ID3D11Texture2D>,
+    /// Capture's small NV12 ring, registered without another GPU copy. These references keep
+    /// the textures alive until the session closes; incompatible inputs use `textures` above.
+    imported: Vec<(ID3D11Texture2D, Box<mfxFrameSurface1>)>,
     ctx: ID3D11DeviceContext,
     buf: Vec<u8>,
     bs: Box<mfxBitstream>,
@@ -835,6 +837,49 @@ pub struct QsvEncoder {
     next_id: Arc<AtomicU32>,
     out: Output,
     stats: Arc<EncStats>,
+}
+
+impl State {
+    unsafe fn input_surface(&mut self, tex: &ID3D11Texture2D) -> Result<*mut mfxFrameSurface1> {
+        let info = self.params.vp.__bindgen_anon_1.mfx.FrameInfo;
+        let size = info.__bindgen_anon_1.__bindgen_anon_1;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        tex.GetDesc(&mut desc);
+        let compatible = desc.Format == DXGI_FORMAT_NV12
+            && desc.Width == size.Width as u32
+            && desc.Height == size.Height as u32
+            && desc.ArraySize == 1
+            && desc.MipLevels == 1
+            && desc.SampleDesc.Count == 1;
+        if compatible {
+            let index = self.imported.iter().position(|(t, _)| t.as_raw() == tex.as_raw());
+            let index = index.or_else(|| {
+                // Capture has six surfaces. Bound retained textures even if another caller
+                // supplies a different texture every frame; the copy path always remains valid.
+                if self.imported.len() >= 8 {
+                    return None;
+                }
+                let mut surface: Box<mfxFrameSurface1> = Box::new(std::mem::zeroed());
+                surface.Info = info;
+                surface.Data.MemId = self.alloc.add(Res::Tex(tex.clone(), None));
+                self.imported.push((tex.clone(), surface));
+                Some(self.imported.len() - 1)
+            });
+            if let Some(i) = index {
+                if self.imported[i].1.Data.Locked == 0 {
+                    return Ok(&mut *self.imported[i].1);
+                }
+            }
+        }
+        let i = self
+            .surfaces
+            .iter()
+            .position(|s| s.Data.Locked == 0)
+            .ok_or_else(|| anyhow!("qsv: 没有空闲的输入帧"))?;
+        let b = D3D11_BOX { left: 0, top: 0, front: 0, right: self.config.w, bottom: self.config.h, back: 1 };
+        self.ctx.CopySubresourceRegion(&self.textures[i], 0, 0, 0, 0, tex, 0, Some(&b));
+        Ok(&mut *self.surfaces[i])
+    }
 }
 
 // The raw pointers in State point into its own boxes; the session is only used under the mutex
@@ -992,12 +1037,13 @@ impl QsvEncoder {
                     ctrl.FrameType = (MFX_FRAMETYPE_I | MFX_FRAMETYPE_REF | MFX_FRAMETYPE_IDR) as u16;
                     return Ok(State {
                         session,
-                        _alloc: alloc,
+                        alloc,
                         _frame_alloc: fa,
                         params,
                         config,
                         surfaces,
                         textures,
+                        imported: Vec::new(),
                         ctx: ctx.clone(),
                         buf,
                         bs,
@@ -1091,13 +1137,7 @@ impl QsvEncoder {
             if self.rate_changed.swap(false, Relaxed) {
                 Self::apply_rate(st, self.kbps.load(Relaxed));
             }
-            let Some(i) = st.surfaces.iter().position(|s| s.Data.Locked == 0) else {
-                bail!("qsv: 没有空闲的输入帧");
-            };
-            let dst = &st.textures[i];
-            let b = D3D11_BOX { left: 0, top: 0, front: 0, right: st.config.w, bottom: st.config.h, back: 1 };
-            st.ctx.CopySubresourceRegion(dst, 0, 0, 0, 0, tex, 0, Some(&b));
-            let surf: *mut mfxFrameSurface1 = &mut *st.surfaces[i];
+            let surf = st.input_surface(tex)?;
             (*surf).Data.TimeStamp = capture_us * 9 / 100; // 90 kHz
             st.bs.DataOffset = 0;
             st.bs.DataLength = 0;
