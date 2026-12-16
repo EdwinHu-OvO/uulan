@@ -666,6 +666,9 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             more.push(Entry::cmd("显示统计", Cmd::Stats, s.show_stats).with_hotkey(v));
             more.push(Entry::cmd("全屏时显示悬浮按钮", Cmd::Toolbar, s.show_toolbar).with_hotkey(v));
             more.push(chroma_444_entry(st));
+            if v == Viewer::Windows {
+                more.push(regions_entry(st));
+            }
             more.push(Entry::cmd("光标画进视频", Cmd::CursorInVideo, s.cursor_in_video));
             if st.swap_applies() {
                 more.push(Entry::cmd(st.swap_label(), Cmd::SwapCtrlCmd, s.swap_ctrl_cmd));
@@ -1044,6 +1047,22 @@ mod tests {
         let bare = Stream { caps: 0, ..win.clone() };
         assert!(!has(&bare, Cmd::Privacy) && !has(&bare, Cmd::DisplayOff) && !has(&bare, Cmd::SuperScreen(0)));
         assert!(!has(&bare, Cmd::PullFiles) && !has(&bare, Cmd::PickPrivacyImage));
+    }
+
+    /// In fullscreen there's only the full menu: what changes the picture is in there, too.
+    #[test]
+    fn full_menu_has_all_of_the_quality_menu() {
+        let s = Settings::default();
+        for host in [OS_MAC, OS_WINDOWS] {
+            let st = stream(host, 2);
+            for v in [Viewer::Mac, Viewer::Windows] {
+                let (mut quality, mut full) = (Vec::new(), Vec::new());
+                ids(&menu(MenuKind::Quality, &state(v, &s, Some(&st))), &mut quality);
+                ids(&menu(MenuKind::Full, &state(v, &s, Some(&st))), &mut full);
+                let missing: Vec<_> = quality.iter().filter(|id| !full.contains(id)).map(|&id| Cmd::from_id(id)).collect();
+                assert!(missing.is_empty(), "{v:?}: {missing:?}");
+            }
+        }
     }
 
     #[test]
