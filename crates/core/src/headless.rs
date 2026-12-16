@@ -229,6 +229,7 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                 if ps != 0 && f.key && (f.id.wrapping_sub(ps as u32) as i32) >= 0 {
                     eprintln!("stream now {}x{} from keyframe {}", ps >> 48, (ps >> 32) & 0xFFFF, f.id);
                     client.stats.pending_size.store(0, Relaxed);
+                    regions.size = ((ps >> 48) as u32, (ps >> 32) as u32 & 0xFFFF);
                 }
                 total_frames += 1;
                 keyframes += f.key as u64;
