@@ -12,8 +12,6 @@ mod cursor;
 pub(crate) mod d3d11va;
 mod decode_test;
 mod decoder;
-#[cfg(test)]
-pub(crate) use decoder::Decoder;
 mod hevc;
 mod regions;
 pub(crate) mod instance;

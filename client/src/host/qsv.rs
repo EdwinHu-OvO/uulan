@@ -9,8 +9,7 @@
 //!
 //! Frames stay on the GPU: compatible capture textures are registered with the D3D11 allocator
 //! directly; unaligned textures use an aligned input surface. Pictures are encoded on a worker
-//! thread with one frame in flight, like the NVENC path
-//! (worker.rs).
+//! thread with one frame in flight, like the NVENC path (worker.rs).
 //! Anything that fails here falls back to the MFT (`Encoder::new`, and mid-session in the video
 //! loop).
 
@@ -817,7 +816,6 @@ struct State {
     /// Capture's small NV12 ring, registered without another GPU copy. These references keep
     /// the textures alive until the session closes; incompatible inputs use `textures` above.
     imported: Vec<(ID3D11Texture2D, Box<mfxFrameSurface1>)>,
-    copy_input: bool,
     ctx: ID3D11DeviceContext,
     buf: Vec<u8>,
     bs: Box<mfxBitstream>,
@@ -853,7 +851,7 @@ impl State {
             && desc.ArraySize == 1
             && desc.MipLevels == 1
             && desc.SampleDesc.Count == 1;
-        if compatible && !self.copy_input {
+        if compatible {
             let index = self.imported.iter().position(|(t, _)| t.as_raw() == tex.as_raw());
             let index = index.or_else(|| {
                 // Capture has six surfaces. Bound retained textures even if another caller
@@ -873,7 +871,9 @@ impl State {
                 }
             }
         }
-        let i = self.surfaces.iter()
+        let i = self
+            .surfaces
+            .iter()
             .position(|s| s.Data.Locked == 0)
             .ok_or_else(|| anyhow!("qsv: 没有空闲的输入帧"))?;
         let b = D3D11_BOX { left: 0, top: 0, front: 0, right: self.config.w, bottom: self.config.h, back: 1 };
@@ -1044,7 +1044,6 @@ impl QsvEncoder {
                         surfaces,
                         textures,
                         imported: Vec::new(),
-                        copy_input: matches!(std::env::var("UULAN_QSV_COPY").as_deref(), Ok("1")),
                         ctx: ctx.clone(),
                         buf,
                         bs,
