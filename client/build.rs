@@ -50,9 +50,11 @@ fn main() {
     for f in [
         "AppKit",
         "AVFoundation",
+        "CoreAudio",
         "CoreMedia",
         "CoreVideo",
         "IOKit",
+        "IOSurface",
         "ScreenCaptureKit",
         "ServiceManagement",
         "SystemConfiguration",

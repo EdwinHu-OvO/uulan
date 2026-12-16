@@ -40,11 +40,13 @@ let package = Package(
             path: "Sources/UulanMac",
             linkerSettings: [
                 .linkedFramework("ScreenCaptureKit"),
+                .linkedFramework("CoreAudio"),
                 .linkedFramework("VideoToolbox"),
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("IOKit"),
+                .linkedFramework("IOSurface"),
                 .linkedFramework("SystemConfiguration"),
             ]
         ),

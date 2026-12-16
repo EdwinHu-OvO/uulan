@@ -5,9 +5,9 @@ import Foundation
 import ScreenCaptureKit
 import UulanAppleCore
 
-/// ScreenCaptureKit capture that asks WindowServer for scaled 4:2:0 YUV directly,
-/// so scaling and color conversion run on the GPU and the buffer can go straight
-/// to VideoToolbox (zero copy).
+/// Both capture paths deliver IOSurface-backed pixel buffers directly to VideoToolbox.
+/// Source changes run on configQueue. The capture and audio queues only accept callbacks
+/// from the current pair, including during privacy changes and display reconnects.
 final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     typealias FrameHandler = (_ buffer: CVPixelBuffer, _ pts: CMTime, _ captureUs: UInt64) -> Void
     /// Interleaved s16 chunks of at most `P.audioChunkFrames` frames.
@@ -15,7 +15,13 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     var onAudio: AudioHandler?
     private let audioQueue = DispatchQueue(label: "uulan.audio", qos: .userInteractive)
 
+    // With a display stream, SCStream carries only audio (or is nil). streamConfig
+    // always describes the full video, including for resize and fallback.
+    private var displayStream: DisplayStream?
     private var stream: SCStream?
+    private var stopAudioTap: (() -> Void)?
+    private var preferDisplayStream = false
+    private var filterRevision: UInt64 = 0
     private var streamConfig: SCStreamConfiguration?
     private let queue = DispatchQueue(label: "uulan.capture", qos: .userInteractive)
     private let configQueue = DispatchQueue(label: "uulan.capture.cfg", qos: .userInitiated)
@@ -28,7 +34,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastSubmittedPts: CMTime = .invalid
     private var displayHz: Int = 60
     private var activeFps: Int = 60
-    /// When > 0, frames are paced here to this interval (SCK at the display's rate) to avoid the
+    /// When > 0, frames are paced here to this interval (source at the display's rate) to avoid the
     /// 144 Hz -> 72 fps cadence collapse (targetFps strictly between displayHz/2 and displayHz),
     /// or as fallback.
     private var pacingIntervalUs: UInt64 = 0
@@ -44,7 +50,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     /// The display being captured, to start again on after the stream stops (a display that
     /// sleeps or is switched off drops out of ScreenCaptureKit).
     private var displayID: CGDirectDisplayID = 0
-    /// Windows left out of the picture (the privacy screen); kept for restarts. Under `lock`.
+    /// Windows left out of the picture (the privacy screen). On configQueue.
     private var excludedIDs: [CGWindowID] = []
     /// Active pixel format of the stream (420v, 444v, or 32BGRA fallback).
     private(set) var pixelFormat: OSType = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
@@ -91,170 +97,252 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             throw HostError.capture("SCShareableContent timed out")
         }
         guard let result else {
-            throw HostError.capture("SCShareableContent failed: \(failure?.localizedDescription ?? "?")")
+            throw HostError.capture("SCShareableContent failed: \(failure?.localizedDescription ?? "?") (grant uulan Screen Recording permission)")
         }
         return result
     }
 
-    /// `display` minus the excluded windows (those that ScreenCaptureKit lists yet: a window that
-    /// was just ordered in can take a moment). Returns the filter and how many were found.
-    private func makeFilter(display: SCDisplay, content: SCShareableContent?) -> (SCContentFilter, Int) {
-        lock.lock()
-        let ids = excludedIDs
-        lock.unlock()
-        guard !ids.isEmpty, let content else { return (SCContentFilter(display: display, excludingWindows: []), 0) }
-        let wins = content.windows.filter { ids.contains($0.windowID) }
-        return (SCContentFilter(display: display, excludingWindows: wins), wins.count)
+    /// The cover stays transparent until every window is excluded. A whole-display
+    /// stream cannot exclude windows, so switch sources before acknowledging the cover.
+    func setExcludedWindows(_ ids: [CGWindowID], done: @escaping (Bool) -> Void) {
+        configQueue.async {
+            self.filterRevision &+= 1
+            self.setFilter(ids, revision: self.filterRevision, attempt: 1, done: done)
+        }
     }
 
-    /// Leaves the windows `ids` out of the capture from now on (empty: none). `done` (on the
-    /// config queue) gets true once the running stream has the new filter with all of them out.
-    func setExcludedWindows(_ ids: [CGWindowID], done: @escaping (Bool) -> Void) {
-        lock.lock()
-        excludedIDs = ids
-        let id = displayID
-        lock.unlock()
-        func attempt(_ n: Int) {
-            lock.lock()
-            let s = stream
-            lock.unlock()
-            // No stream right now (display asleep): restart() applies the filter.
-            guard let s else { done(true); return }
-            guard let content = try? Self.shareableContent(),
-                  let display = content.displays.first(where: { $0.displayID == id }) else {
-                done(false); return
-            }
-            let (filter, found) = makeFilter(display: display, content: content)
-            if found < ids.count && n < 20 {
-                configQueue.asyncAfter(deadline: .now() + 0.1) { attempt(n + 1) }
-                return
-            }
-            s.updateContentFilter(filter) { err in
-                if let err { log("capture: filter update failed: \(err.localizedDescription)") }
-                done(err == nil && found == ids.count)
-            }
+    private func setFilter(_ ids: [CGWindowID], revision: UInt64, attempt: Int, done: @escaping (Bool) -> Void) {
+        guard revision == filterRevision, let cfg = streamConfig else { done(false); return }
+        if ids == excludedIDs { done(true); return }
+        guard let content = try? Self.shareableContent(),
+              let display = content.displays.first(where: { $0.displayID == displayID }) else {
+            if ids.isEmpty { excludedIDs = [] }
+            done(false)
+            return
         }
-        configQueue.async { attempt(1) }
+        let windows = content.windows.filter { ids.contains($0.windowID) }
+        guard windows.count == ids.count else {
+            // A window just ordered in may take a moment to appear in shareable content.
+            guard attempt < 20 else { done(false); return }
+            configQueue.asyncAfter(deadline: .now() + 0.1) {
+                self.setFilter(ids, revision: revision, attempt: attempt + 1, done: done)
+            }
+            return
+        }
+        let old = excludedIDs
+        excludedIDs = ids
+        do {
+            stopSources()
+            try startSources(display: display, windows: windows, cfg: cfg)
+            onResumed?()
+            done(true)
+        } catch {
+            log("capture: filter change failed: \(error)")
+            excludedIDs = ids.isEmpty ? [] : old
+            scheduleRestart()
+            done(false)
+        }
     }
 
     static func shareableDisplays() throws -> [SCDisplay] {
-        let sem = DispatchSemaphore(value: 0)
-        var result: [SCDisplay] = []
-        var failure: Error?
-        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, error in
-            if let content = content { result = content.displays } else { failure = error }
-            sem.signal()
-        }
-        if sem.wait(timeout: .now() + 10) == .timedOut {
-            throw HostError.capture("SCShareableContent timed out")
-        }
-        if let failure = failure {
-            throw HostError.capture("SCShareableContent failed: \(failure.localizedDescription) " +
-                "(grant uulan Screen Recording permission)")
-        }
-        return result
+        try shareableContent().displays
     }
 
     func start(display: SCDisplay, width: Int, height: Int, fps: Int, showCursor: Bool, audio: Bool = false, chroma444: Bool = false) throws {
-        let hz = displayRefreshRate(display.displayID)
-        let clampedFps = max(10, fps)
-        let useFractional = Self.needsFractionalPacing(targetFps: clampedFps, displayHz: hz)
-
-        lock.lock()
-        let excluding = !excludedIDs.isEmpty
-        lock.unlock()
-        let content: SCShareableContent? = excluding ? (try? Self.shareableContent()) : nil
-        let (filter, _) = makeFilter(display: display, content: content)
-
-        func makeConfig(pixelFormat: OSType) -> SCStreamConfiguration {
-            let cfg = SCStreamConfiguration()
-            cfg.width = width
-            cfg.height = height
-            cfg.minimumFrameInterval = Self.frameInterval(targetFps: clampedFps, displayHz: hz)
-            cfg.pixelFormat = pixelFormat
-            if pixelFormat != kCVPixelFormatType_32BGRA {
-                cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
-            }
-            cfg.colorSpaceName = CGColorSpace.sRGB
-            cfg.showsCursor = showCursor
-            cfg.queueDepth = 7   // keep >= 6 for 144Hz headroom + 1 retained surface for static-screen IDR + 1 skipped
-            cfg.capturesAudio = audio
-            if audio {
-                cfg.sampleRate = P.audioRate
-                cfg.channelCount = 2
-                cfg.excludesCurrentProcessAudio = true
-            }
-            return cfg
-        }
-
-        func attemptStart(_ fmt: OSType) throws -> (SCStream, SCStreamConfiguration) {
-            let cfg = makeConfig(pixelFormat: fmt)
-            // Reset frame state BEFORE startCapture so early SCK callbacks cannot race startup cleanup.
-            lock.lock()
-            sessionEpoch &+= 1
+        try configQueue.sync {
             displayID = display.displayID
-            displayHz = hz
-            activeFps = clampedFps
-            pixelFormat = fmt
-            pacingIntervalUs = useFractional ? (1_000_000 / UInt64(clampedFps)) : 0
-            paceLastUs = 0
-            lastPixelBuffer = nil
-            skipped = nil
-            lastFrameArrivalUs = 0
-            lastSubmittedPts = .invalid
-            reemitScheduled = false
-            lock.unlock()
-
-            let s = SCStream(filter: filter, configuration: cfg, delegate: self)
-            try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-            if audio {
-                try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+            activeFps = max(10, fps)
+            let hz = displayRefreshRate(displayID)
+            preferDisplayStream = !chroma444 && hz > 60 && activeFps > 60 &&
+                ProcessInfo.processInfo.environment["UULAN_CAPTURE"] != "sck"
+            func configuration(_ format: OSType) -> SCStreamConfiguration {
+                let cfg = SCStreamConfiguration()
+                cfg.width = width
+                cfg.height = height
+                cfg.pixelFormat = format
+                if format != kCVPixelFormatType_32BGRA {
+                    cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+                }
+                cfg.colorSpaceName = CGColorSpace.sRGB
+                cfg.showsCursor = showCursor
+                cfg.queueDepth = 7
+                if audio { Self.configureAudio(cfg) }
+                return cfg
             }
-            let sem = DispatchSemaphore(value: 0)
-            var startError: Error?
-            s.startCapture { err in
-                startError = err
-                sem.signal()
-            }
-            if sem.wait(timeout: .now() + 10) == .timedOut {
-                throw HostError.capture("startCapture timed out")
-            }
-            if let e = startError {
-                throw HostError.capture("startCapture failed: \(e.localizedDescription) " +
-                    "(grant uulan Screen Recording permission)")
-            }
-            return (s, cfg)
-        }
-
-        let s: SCStream
-        let cfg: SCStreamConfiguration
-        if chroma444 {
+            var cfg = configuration(chroma444 ? kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+                                              : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
             do {
-                (s, cfg) = try attemptStart(kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange)
-            } catch {
+                try startSources(display: display, windows: [], cfg: cfg)
+            } catch where chroma444 {
                 log("capture: 444v failed (\(error)), falling back to 32BGRA")
-                (s, cfg) = try attemptStart(kCVPixelFormatType_32BGRA)
+                cfg = configuration(kCVPixelFormatType_32BGRA)
+                try startSources(display: display, windows: [], cfg: cfg)
             }
-        } else {
-            (s, cfg) = try attemptStart(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+            pixelFormat = cfg.pixelFormat
+            streamConfig = cfg
         }
-
-        lock.lock()
-        stream = s
-        lock.unlock()
-        configQueue.sync {
-            self.streamConfig = cfg
-        }
-        let fmtLabel = cfg.pixelFormat == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
-            ? "444v"
-            : (cfg.pixelFormat == kCVPixelFormatType_32BGRA ? "BGRA" : "420v")
-        log("capture: display \(display.displayID) (\(hz)Hz) -> \(width)x\(height) @\(clampedFps)fps \(fmtLabel) " +
-            "pacing=\(useFractional ? "fractional" : "sck"), cursor in video=\(showCursor), audio=\(audio)")
     }
 
-    /// Dynamically updates capture FPS via SCStream.updateConfiguration on a serial queue,
-    /// using phase-preserving fractional pacing when targetFps falls between displayHz/2 and displayHz
-    /// (or as fallback if updateConfiguration fails).
+    private static func configureAudio(_ cfg: SCStreamConfiguration) {
+        cfg.capturesAudio = true
+        cfg.sampleRate = P.audioRate
+        cfg.channelCount = 2
+        cfg.excludesCurrentProcessAudio = true
+    }
+
+    /// An audio output alone still makes WindowServer render the configured display.
+    /// Keep that work to one 2x2 frame a second, independent of the video rate.
+    private static func audioOnlyConfig() -> SCStreamConfiguration {
+        let cfg = SCStreamConfiguration()
+        configureAudio(cfg)
+        cfg.width = 2
+        cfg.height = 2
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+        cfg.queueDepth = 3
+        cfg.showsCursor = false
+        return cfg
+    }
+
+    /// Called with no active sources, on configQueue.
+    private func startSources(display: SCDisplay, windows: [SCWindow], cfg: SCStreamConfiguration) throws {
+        let hz = displayRefreshRate(displayID)
+        cfg.minimumFrameInterval = Self.frameInterval(targetFps: activeFps, displayHz: hz)
+        let filter = SCContentFilter(display: display, excludingWindows: windows)
+        if preferDisplayStream && excludedIDs.isEmpty {
+            do {
+                let epoch = sessionEpoch
+                guard let source = DisplayStream(display: displayID, width: cfg.width, height: cfg.height,
+                                                 cursor: cfg.showsCursor, queue: queue, frame: { [weak self] pb, time in
+                    self?.displayFrame(pb, time: time, epoch: epoch)
+                }, interrupted: { [weak self] stopped in
+                    self?.configQueue.async { [weak self] in self?.displayInterrupted(epoch: epoch, stopped: stopped) }
+                }) else { throw HostError.capture("CGDisplayStream unavailable") }
+                try activate(source, filter: filter, cfg: cfg, hz: hz)
+                configQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
+                    self?.checkFirstFrame(epoch: epoch)
+                }
+                return
+            } catch {
+                log("capture: \(error), falling back to ScreenCaptureKit")
+                preferDisplayStream = false
+            }
+        }
+        try activate(nil, filter: filter, cfg: cfg, hz: hz)
+    }
+
+    /// AudioDeviceCreateIOProcIDWithBlock can wait for the first system audio permission
+    /// prompt indefinitely. Neither the viewer handshake nor disconnect can wait for it.
+    private static let tapSetup = DispatchQueue(label: "uulan.audio.setup", qos: .userInitiated)
+
+    private func isCurrent(_ epoch: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return sessionEpoch == epoch
+    }
+
+    private func startSound(filter: SCContentFilter) {
+        let epoch = sessionEpoch
+        guard #available(macOS 14.2, *), let onAudio,
+              ProcessInfo.processInfo.environment["UULAN_AUDIO"] != "sck" else {
+            startSoundFallback(filter: filter)
+            return
+        }
+        let current = { [weak self] in self?.isCurrent(epoch) == true }
+        Self.tapSetup.async { [weak self, audioQueue, configQueue] in
+            guard current() else { return }
+            let tap = SystemAudioTap()
+            do {
+                try tap.start(queue: audioQueue, current: current) { pcm, channels, rate, time in
+                    if current() { onAudio(pcm, channels, rate, time) }
+                }
+                configQueue.async { [weak self] in
+                    guard let self, current() else { return } // released tap tears itself down
+                    self.stopAudioTap = { tap.stop() }
+                    log("capture: system sound via Core Audio")
+                }
+            } catch {
+                configQueue.async { [weak self] in
+                    guard let self, current() else { return }
+                    log("capture: \(error), using ScreenCaptureKit for sound")
+                    self.startSoundFallback(filter: filter)
+                }
+            }
+        }
+    }
+
+    private func startSoundFallback(filter: SCContentFilter) {
+        let s = SCStream(filter: filter, configuration: Self.audioOnlyConfig(), delegate: self)
+        do {
+            try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+            lock.lock()
+            stream = s
+            lock.unlock()
+            try startStream(s)
+            log("capture: system sound via ScreenCaptureKit")
+        } catch {
+            log("capture: audio-only stream failed (\(error)), switching to ScreenCaptureKit")
+            preferDisplayStream = false
+            stopSources()
+            restart(attempt: 1)
+        }
+    }
+
+    private func startStream(_ s: SCStream) throws {
+        let sem = DispatchSemaphore(value: 0)
+        var startError: Error?
+        s.startCapture { err in
+            startError = err
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + 10) == .timedOut {
+            throw HostError.capture("startCapture timed out")
+        }
+        if let e = startError {
+            throw HostError.capture("startCapture failed: \(e.localizedDescription) (grant uulan Screen Recording permission)")
+        }
+    }
+
+    private func activate(_ source: DisplayStream?, filter: SCContentFilter, cfg: SCStreamConfiguration, hz: Int) throws {
+        var s: SCStream?
+        if source == nil {
+            let sc = SCStream(filter: filter, configuration: cfg, delegate: self)
+            try sc.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+            if cfg.capturesAudio { try sc.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue) }
+            s = sc
+        }
+        let pace = source == nil ? Self.needsFractionalPacing(targetFps: activeFps, displayHz: hz) : activeFps < hz
+        lock.lock()
+        displayHz = hz
+        pacingIntervalUs = pace ? 1_000_000 / UInt64(activeFps) : 0
+        paceLastUs = 0
+        stream = s
+        displayStream = source
+        lock.unlock()
+
+        if let source {
+            guard source.start() else {
+                stopSources()
+                throw HostError.capture("CGDisplayStream start failed")
+            }
+            if cfg.capturesAudio {
+                let epoch = sessionEpoch
+                configQueue.async { [weak self] in
+                    guard let self, self.sessionEpoch == epoch else { return }
+                    self.startSound(filter: filter)
+                }
+            }
+        } else if let s {
+            do { try startStream(s) }
+            catch { stopSources(); throw error }
+        }
+        let format = cfg.pixelFormat == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+            ? "444v" : (cfg.pixelFormat == kCVPixelFormatType_32BGRA ? "BGRA" : "420v")
+        let backend = source == nil ? "ScreenCaptureKit" : "CGDisplayStream"
+        log("capture: display \(displayID) (\(hz)Hz) -> \(cfg.width)x\(cfg.height) @\(activeFps)fps \(format) " +
+            "via \(backend), pacing=\(pace ? "fractional" : "source"), cursor in video=\(cfg.showsCursor), audio=\(cfg.capturesAudio)")
+    }
+
+    /// Pace whole-display capture locally. Only reconfigure a video SCStream, never the
+    /// lightweight stream used solely for sound.
     func updateFps(_ fps: Int) {
         let clamped = max(10, fps)
         configQueue.async { [weak self] in
@@ -262,6 +350,16 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             self.lock.lock()
             let s = self.stream
             let hz = self.displayHz
+            if self.displayStream != nil {
+                // CoreGraphics has no live rate change. Pace down locally, even below half-rate.
+                if self.activeFps != clamped {
+                    self.activeFps = clamped
+                    self.pacingIntervalUs = clamped < hz ? 1_000_000 / UInt64(clamped) : 0
+                    self.paceLastUs = 0
+                }
+                self.lock.unlock()
+                return
+            }
             let useFractional = Self.needsFractionalPacing(targetFps: clamped, displayHz: hz)
             let desiredPacing: UInt64 = useFractional ? (1_000_000 / UInt64(clamped)) : 0
             let already = self.activeFps == clamped && self.pacingIntervalUs == desiredPacing
@@ -280,7 +378,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             s.updateConfiguration(cfg) { [weak self] err in
                 guard let self = self else { return }
                 self.lock.lock()
-                if self.activeFps == clamped {
+                if self.stream === s && self.activeFps == clamped {
                     if let err = err {
                         self.pacingIntervalUs = 1_000_000 / UInt64(clamped)
                         self.paceLastUs = 0
@@ -302,14 +400,20 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     func updateSize(width: Int, height: Int) {
         configQueue.async { [weak self] in
             guard let self = self else { return }
+            guard let cfg = self.streamConfig, cfg.width != width || cfg.height != height else { return }
             self.lock.lock()
             let s = self.stream
             self.lastPixelBuffer = nil   // old size; never re-emit it to the new encoder
             self.skipped = nil
             self.lock.unlock()
-            guard let cfg = self.streamConfig else { return }
             cfg.width = width
             cfg.height = height
+            if self.displayStream != nil {
+                // CGDisplayStream's dimensions are fixed for its lifetime.
+                self.stopSources()
+                self.restart(attempt: 1)
+                return
+            }
             guard let s = s else { return }   // stopped: restarted later with this size
             s.updateConfiguration(cfg) { err in
                 if let err = err { log("capture: resize to \(width)x\(height) failed: \(err.localizedDescription)") }
@@ -322,39 +426,25 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     /// one coalesced 35 ms delayed recheck so a keyframe request just before screen idle still recovers.
     func reemitLastFrameIfIdle(idleThresholdUs: UInt64 = 30_000) {
         lock.lock()
-        guard stream != nil, lastFrameArrivalUs > 0 else {
+        guard lastFrameArrivalUs > 0, !reemitScheduled else {
             lock.unlock()
             return
         }
-        let now = Clock.nowUs()
-        if let pb = lastPixelBuffer, now >= lastFrameArrivalUs, now - lastFrameArrivalUs >= idleThresholdUs {
-            let pts = nextMonotonicPtsLocked()
-            lastFrameArrivalUs = now
-            lock.unlock()
-            queue.async { [weak self] in self?.onFrame(pb, pts, now) }
-            return
-        }
-        if !reemitScheduled {
-            reemitScheduled = true
-            let epoch = sessionEpoch
-            lock.unlock()
-            queue.asyncAfter(deadline: .now() + .milliseconds(35)) { [weak self] in
-                self?.runDelayedReemit(epoch: epoch, idleThresholdUs: idleThresholdUs)
-            }
-        } else {
-            lock.unlock()
+        let epoch = sessionEpoch
+        let delay = Clock.nowUs() &- lastFrameArrivalUs >= idleThresholdUs ? 0 : 35
+        reemitScheduled = true
+        lock.unlock()
+        queue.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
+            self?.runDelayedReemit(epoch: epoch, idleThresholdUs: idleThresholdUs)
         }
     }
 
     private func runDelayedReemit(epoch: UInt64, idleThresholdUs: UInt64) {
         lock.lock()
+        guard sessionEpoch == epoch else { lock.unlock(); return }
         reemitScheduled = false
-        guard sessionEpoch == epoch, stream != nil, let pb = lastPixelBuffer, lastFrameArrivalUs > 0 else {
-            lock.unlock()
-            return
-        }
         let now = Clock.nowUs()
-        guard now >= lastFrameArrivalUs, now - lastFrameArrivalUs >= idleThresholdUs else {
+        guard let pb = lastPixelBuffer, now >= lastFrameArrivalUs, now - lastFrameArrivalUs >= idleThresholdUs else {
             lock.unlock()
             return
         }
@@ -374,22 +464,29 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stop() {
+        configQueue.sync {
+            streamConfig = nil
+            stopSources()
+        }
+    }
+
+    /// Invalidate queued work before asking either source to stop. Keep PTS monotonic
+    /// across switches: a fresh stream can timestamp its first frame before the last IDR.
+    private func stopSources() {
         lock.lock()
         sessionEpoch &+= 1
-        let s = stream
+        let s = stream, source = displayStream
         stream = nil
+        displayStream = nil
         lastPixelBuffer = nil
         skipped = nil
         lastFrameArrivalUs = 0
-        lastSubmittedPts = .invalid
-        pacingIntervalUs = 0
-        paceLastUs = 0
         reemitScheduled = false
         lock.unlock()
-        configQueue.sync {
-            self.streamConfig = nil
-        }
-        guard let s = s else { return }
+        source?.stop()
+        stopAudioTap?()
+        stopAudioTap = nil
+        guard let s else { return }
         let sem = DispatchSemaphore(value: 0)
         s.stopCapture { _ in sem.signal() }
         _ = sem.wait(timeout: .now() + 2)
@@ -406,7 +503,13 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard CMSampleBufferIsValid(sb) else { return }
-        if type == .audio { handleAudio(sb); return }
+        if type == .audio {
+            lock.lock()
+            let current = self.stream === stream
+            lock.unlock()
+            if current { handleAudio(sb) }
+            return
+        }
         guard type == .screen else { return }
         guard let atts = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let info = atts.first,
@@ -423,6 +526,20 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let pts = CMSampleBufferGetPresentationTimeStamp(sb)
 
         lock.lock()
+        guard self.stream === stream, displayStream == nil else { lock.unlock(); return }
+        paceLocked(pb, pts: pts, captureUs: captureUs, arrivalUs: arrivalUs)
+    }
+
+    private func displayFrame(_ pb: CVPixelBuffer, time: UInt64, epoch: UInt64) {
+        let arrivalUs = Clock.nowUs()
+        let displayUs = time == 0 ? arrivalUs : Clock.machToUs(time)
+        let pts = CMTime(value: CMTimeValue(displayUs), timescale: 1_000_000)
+        lock.lock()
+        guard sessionEpoch == epoch, displayStream != nil else { lock.unlock(); return }
+        paceLocked(pb, pts: pts, captureUs: min(arrivalUs, displayUs), arrivalUs: arrivalUs)
+    }
+
+    private func paceLocked(_ pb: CVPixelBuffer, pts: CMTime, captureUs: UInt64, arrivalUs: UInt64) {
         if pacingIntervalUs > 0 {
             // One frame per interval on average, up to two in a row: a refresh the screen skipped
             // (content slower than the display, e.g. 100 Hz on 144 Hz) leaves its share to the
@@ -433,11 +550,12 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             paceTokens = min(2, paceTokens + refill)
             paceLastUs = arrivalUs
             if paceTokens < 1 - 500 / interval {
-                // The last one before the screen goes still has no next frame to make up for it:
-                // sent after all if none comes within a refresh and a half.
+                // Flush a final change on a still desktop. At low targets (e.g. minimized)
+                // wait for the next token too, or sparse updates would all get through.
                 skipped = (pb, pts, captureUs)
                 skips &+= 1
-                let n = skips, wait = 1_500_000 / max(displayHz, 1)
+                let n = skips
+                let wait = max(1_500_000 / max(displayHz, 1), Int((1 - paceTokens) * interval))
                 lock.unlock()
                 queue.asyncAfter(deadline: .now() + .microseconds(wait)) { [weak self] in self?.sendSkipped(n) }
                 return
@@ -453,8 +571,13 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         lock.lock()
         guard n == skips, let (pb, pts, captureUs) = skipped else { lock.unlock(); return }
         skipped = nil
-        paceTokens = max(0, paceTokens - 1)
-        deliverLocked(pb, pts: pts, captureUs: captureUs, arrivalUs: Clock.nowUs())
+        let now = Clock.nowUs()
+        if pacingIntervalUs > 0 && paceLastUs != 0 {
+            let refill = Double(now &- paceLastUs) / Double(pacingIntervalUs)
+            paceTokens = max(0, min(2, paceTokens + refill) - 1)
+            paceLastUs = now
+        }
+        deliverLocked(pb, pts: pts, captureUs: captureUs, arrivalUs: now)
     }
 
     /// With `lock` held, which it releases: `pb` is the newest picture, handed on.
@@ -528,96 +651,77 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    // MARK: SCStreamDelegate
+    // MARK: source recovery (configQueue)
+
+    private func checkFirstFrame(epoch: UInt64) {
+        guard sessionEpoch == epoch, displayStream != nil else { return }
+        lock.lock()
+        let missing = lastFrameArrivalUs == 0
+        lock.unlock()
+        guard missing else { return }
+        log("capture: no usable CGDisplayStream frame, falling back to ScreenCaptureKit")
+        preferDisplayStream = false
+        stopSources()
+        restart(attempt: 1)
+    }
+
+    private func displayInterrupted(epoch: UInt64, stopped: Bool) {
+        guard sessionEpoch == epoch, displayStream != nil else { return }
+        // There is no error code. Never re-open a stream stopped on an active
+        // display: the user may have ended sharing in the system menu.
+        let offline = CGDisplayIsOnline(displayID) == 0 || CGDisplayIsActive(displayID) == 0 || CGDisplayIsAsleep(displayID) != 0
+        // A blank frame alone need not mean a disconnect (e.g. a transient blank).
+        if stopped || offline { sourcesEnded(userStopped: !offline) }
+    }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        let code = (error as NSError).code
-        lock.lock()
-        guard self.stream === stream else {
-            lock.unlock()
-            return
-        }
-        self.stream = nil
-        lastPixelBuffer = nil
-        skipped = nil
-        lastFrameArrivalUs = 0
-        let epoch = sessionEpoch
-        lock.unlock()
-        if code == SCStreamError.Code.userStopped.rawValue {
-            log("capture stopped from the screen-sharing menu (\(error.localizedDescription))")
-            onStoppedByUser?()
-            return
-        }
-        log("capture stopped: \(error.localizedDescription) (\(code)); starting again once the display is back")
-        let since = Clock.nowUs()
-        configQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
-            self?.restart(epoch: epoch, since: since, attempt: 1)
+        configQueue.async { [weak self] in
+            guard let self, self.stream === stream else { return }
+            log("capture: ScreenCaptureKit stopped: \(error.localizedDescription)")
+            if self.displayStream != nil { self.preferDisplayStream = false }
+            self.lock.lock()
+            self.stream = nil // already stopped
+            self.lock.unlock()
+            self.sourcesEnded(userStopped: (error as NSError).code == SCStreamError.Code.userStopped.rawValue)
         }
     }
 
-    /// On `configQueue`, once a second until the display is back (or the session ends): a new
-    /// stream with the current configuration (size and frame rate may have changed meanwhile).
-    private func restart(epoch: UInt64, since: UInt64, attempt: Int) {
-        lock.lock()
-        let wanted = sessionEpoch == epoch && stream == nil
-        let id = displayID
-        let fps = activeFps
-        lock.unlock()
-        guard wanted, let cfg = streamConfig else { return }
-        func again() {
-            configQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
-                self?.restart(epoch: epoch, since: since, attempt: attempt + 1)
-            }
+    private func sourcesEnded(userStopped: Bool) {
+        stopSources()
+        if userStopped {
+            streamConfig = nil
+            log("capture: screen sharing ended")
+            onStoppedByUser?()
+        } else {
+            scheduleRestart()
         }
-        guard let content = try? Self.shareableContent(),
-              let display = content.displays.first(where: { $0.displayID == id }) else {
-            if attempt == 1 || attempt % 60 == 0 { log("capture: waiting for display \(id) to come back") }
-            again()
-            return
+    }
+
+    private func scheduleRestart(attempt: Int = 1) {
+        let epoch = sessionEpoch
+        configQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, self.sessionEpoch == epoch else { return }
+            self.restart(attempt: attempt)
         }
-        let hz = displayRefreshRate(id)
-        let fractional = Self.needsFractionalPacing(targetFps: fps, displayHz: hz)
-        cfg.minimumFrameInterval = Self.frameInterval(targetFps: fps, displayHz: hz)
-        let s = SCStream(filter: makeFilter(display: display, content: content).0, configuration: cfg, delegate: self)
+    }
+
+    /// Wait for the same display and all required exclusions. Size and rate may have
+    /// changed in the meantime. A stopped session cancels pending retries.
+    private func restart(attempt: Int) {
+        guard let cfg = streamConfig, stream == nil, displayStream == nil else { return }
         do {
-            try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-            if cfg.capturesAudio { try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue) }
-        } catch {
-            log("capture: restart failed: \(error.localizedDescription)")
-            again()
-            return
-        }
-        let sem = DispatchSemaphore(value: 0)
-        var startError: Error?
-        s.startCapture { err in
-            startError = err
-            sem.signal()
-        }
-        if sem.wait(timeout: .now() + 10) == .timedOut || startError != nil {
-            if attempt == 1 || attempt % 60 == 0 {
-                log("capture: restart failed: \(startError?.localizedDescription ?? "timed out")")
+            let content = try Self.shareableContent()
+            let windows = content.windows.filter { excludedIDs.contains($0.windowID) }
+            guard let display = content.displays.first(where: { $0.displayID == displayID }),
+                  windows.count == excludedIDs.count else {
+                throw HostError.capture("waiting for display \(displayID) and its privacy windows")
             }
-            s.stopCapture { _ in }
-            again()
-            return
+            try startSources(display: display, windows: windows, cfg: cfg)
+            onResumed?()
+        } catch {
+            if attempt == 1 || attempt % 60 == 0 { log("capture: restart failed: \(error)") }
+            scheduleRestart(attempt: attempt + 1)
         }
-        lock.lock()
-        guard sessionEpoch == epoch, stream == nil else {
-            lock.unlock()
-            s.stopCapture { _ in }
-            return
-        }
-        stream = s
-        displayHz = hz
-        pacingIntervalUs = fractional ? 1_000_000 / UInt64(fps) : 0
-        paceLastUs = 0
-        lastPixelBuffer = nil
-        skipped = nil
-        lastFrameArrivalUs = 0
-        lock.unlock()
-        let secs = Double(Clock.nowUs() &- since) / 1e6
-        log(String(format: "capture: running again after %.1f s (%dx%d @%dfps)", secs, cfg.width, cfg.height, fps))
-        onResumed?()
     }
 }
 

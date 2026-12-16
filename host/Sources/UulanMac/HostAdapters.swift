@@ -273,7 +273,7 @@ final class HostSessionAdapter {
             enc.invalidate()
             throw HostError.capture("session stopped during startup")
         }
-        if (w, h) != (baseW, baseH) && sckScales(cap) {
+        if (w, h) != (baseW, baseH) && captureScales(cap) {
             cap.updateSize(width: w, height: h)
         }
         let codec = hevc ? (regionsOn ? "HEVC regions" : actual444 ? "HEVC 4:4:4" : "HEVC") : "H.264"
@@ -305,7 +305,7 @@ final class HostSessionAdapter {
     }
 
     /// Whether WindowServer scales the capture to the stream size (rather than the sink).
-    private func sckScales(_ cap: ScreenCapture) -> Bool {
+    private func captureScales(_ cap: ScreenCapture) -> Bool {
         Downscaler.fastScale || chroma444 || !hasDownscaler || cap.pixelFormat != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
     }
 
@@ -351,7 +351,8 @@ final class HostSessionAdapter {
         curW = w; curH = h; curFps = fps
         lock.unlock()
         uulan_hs_announce(id, firstId, enc.chroma444)
-        if sckScales(cap) {
+        cap.updateFps(fps)
+        if captureScales(cap) {
             cap.updateSize(width: w, height: h)
         }
         sink.set(enc)

@@ -278,7 +278,7 @@ impl HostSession for MacSession {
         Some(Box::new(MacCursor(self.id)))
     }
 
-    /// The audio is captured with the video (ScreenCaptureKit); this only forwards it.
+    /// The Swift capture session owns system audio; this only forwards it.
     fn start_audio(&self, out: FrameOut) -> Option<Box<dyn Service>> {
         *ctx(self.id)?.audio.lock().unwrap() = Some(out);
         unsafe { ls_hs_audio(self.id, true) };

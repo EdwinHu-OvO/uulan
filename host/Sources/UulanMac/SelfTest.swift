@@ -178,11 +178,16 @@ private final class SelfTest {
             check("\(error)".contains("拒绝了连接"), "端口没人监听时报错", "「\(error)」")
         }
 
+        // A high-refresh display exercises the whole-display path, including IDR, resize,
+        // minimizing and audio. Session B still exercises ScreenCaptureKit at 60 fps.
+        var displayParams = params(hevc: hevc)
+        displayParams.fps = min(144, displayRefreshRate(CGMainDisplayID()))
+
         // Session A: the stream.
         var t0 = Clock.nowUs()
         var a: ViewerSession?
         do {
-            a = try ViewerSession.connect(params(hevc: hevc))
+            a = try ViewerSession.connect(displayParams)
         } catch {
             check(false, "连接", "\(error)")
             return finish()
@@ -297,7 +302,10 @@ private final class SelfTest {
         // Session C: the viewer hangs up.
         var c: ViewerSession?
         do {
-            c = try ViewerSession.connect(params(hevc: hevc))
+            // No auxiliary SCStream to keep the video alive or handle idle IDRs.
+            displayParams.audio = false
+            displayParams.cursorInVideo = true
+            c = try ViewerSession.connect(displayParams)
         } catch {
             check(false, "第三个控制端连接", "\(error)")
         }
@@ -305,7 +313,12 @@ private final class SelfTest {
             let pc = Probe(hevc: hevc)
             pc.attach(sc)
             sc.start()
-            wait(5) { pc.read { $0.firstFrameUs != 0 } && self.hostHasSession == true }
+            let first = wait(5) { pc.read { $0.firstFrameUs != 0 } && self.hostHasSession == true }
+            check(first && !sc.info.audio, "关闭声音后收到画面")
+            Thread.sleep(forTimeInterval: 0.5)
+            let keys = pc.read { $0.keyframes }
+            sc.requestKeyframe()
+            check(wait(2) { pc.read { $0.keyframes } > keys }, "关闭声音后请求关键帧")
             t0 = Clock.nowUs()
             sc.close()
             let hostEnded = wait(3) { self.hostHasSession == false }
