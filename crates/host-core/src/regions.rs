@@ -66,8 +66,9 @@ const ATLAS_QP_SOONER: u8 = 30;
 /// What region updates may cost against plain pictures (‰): they bring every picture several ms
 /// sooner and keep up with the frame rate.
 const ALLOWANCE: u64 = 1_250;
-/// How often the atlas QP is reconsidered.
+/// How often the atlas QP is reconsidered; in a drag as soon as this once the session's rate is overrun.
 const QP_WINDOW_US: u64 = 250_000;
+const QP_WINDOW_DRAG_US: u64 = 50_000;
 /// The rate of a mode is measured over this long (from the first picture counted).
 const WINDOW_US: u64 = 500_000;
 /// A window with fewer pictures (the screen mostly still) decides nothing.
@@ -81,7 +82,8 @@ const COMPARE_SHARE: u64 = 8;
 /// A mode that just lost isn't tried again for this long (region updates, plain pictures), doubled
 /// each time it loses again up to so many times that; a measured plain rate is believed as long.
 /// Plain pictures wait longer: trying them takes half a second, in which every picture is late.
-const BACKOFF_US: [u64; 2] = [4_000_000, 16_000_000];
+/// Region updates in a drag are a choice of their own: what lost at rest says nothing about them.
+const BACKOFF_US: [u64; 3] = [4_000_000, 16_000_000, 4_000_000];
 const BACKOFF_MOST: u64 = 16;
 /// Plain pictures aren't measured for this long after an IDR or region updates: they make up for
 /// what those left blurred or behind, all over the screen.
@@ -100,6 +102,13 @@ const SETTLE_US: u64 = 2_000_000;
 const CREDIT_US: u64 = 1_000_000;
 /// That rate (kbit/s) at least: after typing, the first moving window needn't overdraw it at once.
 const ACCOUNT_MIN_KBPS: u64 = 2_000;
+/// And this part of the session's rate while something is dragged or scrolled: whole pictures that
+/// can't keep up with it cost little, but that is no measure of what it may take.
+const MOTION_SHARE: u64 = 3;
+/// A drag or scroll goes on for this long after the last input: until the next notch of the wheel.
+const MOTION_US: u64 = 1_000_000;
+/// Input for less than this is a single notch: over before a switch to region updates would help.
+const NOTCH_US: u64 = 150_000;
 /// Atlas bytes per changed pixel (× 65536) at [`ATLAS_QP_MIN`] before any atlas was measured: what
 /// half of real sessions stay below. Too high a guess, and region updates are never tried where
 /// plain pictures are cheap; too low a one is put right by the first few pictures.
@@ -524,7 +533,7 @@ impl RegionCoder {
         let mode = self.chooser.mode;
         self.chooser.qp = self.qp;
         self.chooser.kbps = kbps as u64;
-        self.chooser.interacting = interacting && self.chooser.target_fps > 60;
+        self.chooser.interact(interacting && self.chooser.target_fps > 60, now_us);
         self.chooser.sharpened(self.quick.quiet);
         self.chooser.tick(now_us, self.ready);
         if self.chooser.mode != mode {
@@ -944,7 +953,11 @@ impl RegionCoder {
             return;
         };
         let dt = now_us.saturating_sub(start);
-        if dt < QP_WINDOW_US {
+        // In a drag each picture is late while the session's rate is overrun: the QP gives way as
+        // soon as more than an eighth of a second of it went out, and in larger steps.
+        let drag = self.chooser.interacting;
+        let overrun = drag && dt >= QP_WINDOW_DRAG_US && bytes * 8 > kbps as u64 * 125;
+        if dt < QP_WINDOW_US && !overrun {
             return;
         }
         let rate = bytes * 8_000 / dt; // kbit/s
@@ -952,17 +965,20 @@ impl RegionCoder {
             self.sent = Some((now_us, 0));
             return;
         }
-        // Region updates are held to what they may cost, once nothing they saved is left.
-        let bar = self.chooser.bar.unwrap_or(u64::MAX);
+        // Region updates are held to what they may cost, once nothing they saved is left. (That is of
+        // the last window: a drag may have begun since.)
+        let bar = self.chooser.bar.map_or(u64::MAX, |bar| bar.max(self.chooser.least()));
         let kbps = kbps as u64;
         // Half as much every 6 steps.
         let steps = |from: u64, to: u64| 6.0 * (from.max(1) as f64 / to.max(1) as f64).log2();
         // Well under both: room for a lower QP.
         let room = (kbps * 6 / 10).min(bar / 4 * 3);
         if rate > kbps {
-            self.qp = (self.qp + (steps(rate, kbps).ceil() as u8).clamp(2, 6)).min(ATLAS_QP_MAX);
+            let most = if drag { 16 } else { 6 };
+            self.qp = (self.qp + (steps(rate, kbps).ceil() as u8).clamp(2, most)).min(ATLAS_QP_MAX);
         } else if rate > bar {
-            if self.chooser.credit <= 0 && self.qp < ATLAS_QP_FAIR {
+            let credit = self.chooser.account(now_us).map_or(self.chooser.credit, |(_, credit)| credit);
+            if credit <= 0 && self.qp < ATLAS_QP_FAIR {
                 self.qp = (self.qp + (steps(rate, bar).ceil() as u8).clamp(1, 6)).min(ATLAS_QP_FAIR);
             }
         } else if rate < room {
@@ -1533,8 +1549,10 @@ struct Chooser {
     /// no more on average, whatever a window measured.
     target_fps: u32,
     kbps: u64,
-    /// Remote drag or wheel events are still arriving.
+    /// Something is dragged or scrolled, or was less than [`MOTION_US`] ago.
     interacting: bool,
+    /// The first and the last input of it.
+    motion: Option<(u64, u64)>,
     /// The atlas QP now, and the one region updates start or go on at.
     qp: u8,
     start_qp: Option<u8>,
@@ -1554,21 +1572,29 @@ struct Chooser {
     span: u64,
     /// The plain rate measured last.
     plain: Option<Plain>,
-    /// Per mode: no switch to it before (unless it clearly wins), and how long the next wait is.
-    next: [u64; 2],
-    backoff: [u64; 2],
+    /// Per [`choice`](Self::choice): no switch to it before (unless it clearly wins), and how long the
+    /// next wait is.
+    next: [u64; 3],
+    backoff: [u64; 3],
     last_switch: Option<u64>,
     /// What region updates saved in this turn (kbit/s × µs; less than 0: cost more).
     credit: i64,
+    /// What they sent over the session's rate in a drag since the QP can't give way any more (the same).
+    debt: u64,
+    /// When the last picture was counted.
+    counted: u64,
     /// What region updates cost over the estimate for the same pictures (‰, >= 1000): what was sent
-    /// again sharp.
-    k: u64,
+    /// again sharp. At rest, and in a drag.
+    k: [u64; 2],
     /// Atlas bytes per changed pixel (× 65536) at [`ATLAS_QP_MIN`].
     atlas_cost: u64,
     /// The bytes (at that QP) and pixels it comes from, the last [`LEARN_PICTURES`] or so.
     learned: (f64, f64),
     /// Pixels of those that were only guessed ([`LEARN_START`]).
     guessed: f64,
+    /// What region updates cost at the best QP (kbit/s) in their last window since the last input:
+    /// what changes at rest (a video in a window).
+    still_sharp: u64,
     switches: u32,
 }
 
@@ -1637,6 +1663,7 @@ impl Chooser {
             catching_up: 0,
             target_fps: 0,
             interacting: false,
+            motion: None,
             kbps: u64::MAX,
             qp: ATLAS_QP_MIN,
             start_qp: None,
@@ -1648,16 +1675,75 @@ impl Chooser {
             left: None,
             span: WINDOW_US,
             plain: None,
-            next: [0; 2],
+            next: [0; 3],
             backoff: BACKOFF_US,
             last_switch: None,
             credit: 0,
-            k: 1000,
+            debt: 0,
+            counted: 0,
+            k: [1000; 2],
             atlas_cost: ATLAS_COST_START,
             learned: (ATLAS_COST_START as f64 * LEARN_START / 65536.0, LEARN_START),
             guessed: LEARN_START,
+            still_sharp: 0,
             switches: 0,
         }
+    }
+
+    /// The remote input is `moving` something. When that starts or is over, what was sent until then
+    /// isn't held to what may be spent from then on. Nothing is sent again sharp in a drag (`k`), and
+    /// the plain rate being measured is another.
+    fn interact(&mut self, moving: bool, now: u64) {
+        let last = self.motion.filter(|m| now < m.1 + MOTION_US);
+        if moving {
+            self.motion = Some((last.map_or(now, |m| m.0), now));
+            self.still_sharp = 0;
+        }
+        let interacting = moving || last.is_some();
+        if interacting == self.interacting {
+            return;
+        }
+        if interacting {
+            if self.mode == Mode::Plain && self.left.is_some() {
+                // Region updates had overdrawn their account, and that won't be judged any more.
+                self.put_off(Mode::Regions, false, now);
+            }
+            (self.k[1], self.left) = (1000, None);
+        }
+        self.interacting = interacting;
+        if self.mode == Mode::Regions {
+            (self.win, self.rate, self.credit, self.debt) = (None, None, 0, 0);
+            // At rest at once at what plain pictures would cost for what still changes, and at a QP
+            // that fits it: from the drag's lower QP and an empty account, a video in a window alone
+            // would overdraw it, and every short scroll would begin with whole pictures.
+            if let (false, Some(plain)) = (interacting, self.plain_for(Some(self.still_sharp))) {
+                let plain = plain.max(self.least() * 1000 / ALLOWANCE);
+                let qp = fair_qp(self.still_sharp * self.k[0] / 1000, plain).unwrap_or(ATLAS_QP_FAIR);
+                self.start_qp = Some(qp).filter(|&qp| qp > self.qp);
+                self.bar = Some(plain * ALLOWANCE / 1000);
+            }
+        }
+    }
+
+    /// Region updates are worth a switch for what is dragged or scrolled now.
+    fn dragged(&self) -> bool {
+        self.interacting && self.motion.is_some_and(|(first, last)| last - first >= NOTCH_US)
+    }
+
+    /// The place of `mode` in `next`: region updates at rest, plain pictures, region updates in a drag.
+    fn choice(mode: Mode, drag: bool) -> usize {
+        if mode == Mode::Regions && drag { 2 } else { mode as usize }
+    }
+
+    /// The session's rate (kbit/s), also before it is known.
+    fn session(&self) -> u64 {
+        self.kbps.min(u32::MAX as u64)
+    }
+
+    /// What region updates may cost at least (kbit/s).
+    fn least(&self) -> u64 {
+        let motion = if self.interacting { self.session() / MOTION_SHARE } else { 0 };
+        motion.max(ACCOUNT_MIN_KBPS)
     }
 
     fn note_offered(&mut self, frames: u32) {
@@ -1673,6 +1759,11 @@ impl Chooser {
     }
 
     fn count(&mut self, bytes: u64, idr: bool, now: u64) {
+        let brought = self.session() * now.saturating_sub(std::mem::replace(&mut self.counted, now));
+        self.debt = match self.interacting && self.qp >= ATLAS_QP_FAIR {
+            true => (self.debt + bytes * 8_000).saturating_sub(brought),
+            false => 0,
+        };
         if idr {
             self.catching_up = now + CATCH_UP_US;
         }
@@ -1730,13 +1821,30 @@ impl Chooser {
     /// last measurement, as much more or less as region updates would at the same QP, and
     /// [`ALLOWANCE`].
     fn allowed(&self, w: &Window, dt: u64) -> Option<u64> {
+        let sharp = (w.sharp >= 4096).then(|| w.sharp * 8_000 / dt.max(1));
+        Some((self.plain_for(sharp)? * ALLOWANCE / 1000).max(self.least()))
+    }
+
+    /// What plain pictures would cost (kbit/s) by the last measurement where region updates cost
+    /// `sharp` at the best QP (kbit/s; None: as then).
+    fn plain_for(&self, sharp: Option<u64>) -> Option<u64> {
         let last = self.plain?;
-        let now = w.sharp * 8_000 / dt.max(1);
         // Cheaper only as less changes, not as it turns out to cost less than it was taken for.
         let then = last.then.min(last.then(self.atlas_cost));
-        let plain = last.rate;
-        let plain = if then > 0 && w.sharp >= 4096 { (plain * now / then).clamp(plain / 4, plain * 3 / 2) } else { plain };
-        Some((plain.min(self.kbps) * ALLOWANCE / 1000).max(ACCOUNT_MIN_KBPS))
+        let plain = match sharp {
+            Some(now) if then > 0 => (last.rate * now / then).clamp(last.rate / 4, last.rate * 3 / 2),
+            _ => last.rate,
+        };
+        Some(plain.min(self.kbps))
+    }
+
+    /// What region updates may cost (kbit/s), and what is left in their account by now.
+    fn account(&self, now: u64) -> Option<(u64, i64)> {
+        let w = self.win.filter(|_| self.mode == Mode::Regions)?;
+        let dt = now.saturating_sub(w.start);
+        let bar = self.allowed(&w, dt)?;
+        let saved = (bar * dt) as i64 - (w.bytes * 8_000) as i64;
+        Some((bar, (self.credit + saved).min((bar * CREDIT_US) as i64)))
     }
 
     /// Plain pictures cost `rate`; region updates of the same would have cost `raw` at the best QP
@@ -1765,14 +1873,17 @@ impl Chooser {
         };
         let dt = now.saturating_sub(w.start);
         let sharpening = self.mode == Mode::Plain && !self.sharp && w.frames as u64 * SPARSE_US < dt;
-        // What is left in region updates' account, and whether it is overdrawn.
-        let mut credit = 0;
-        let bar = if self.mode == Mode::Regions { self.allowed(&w, dt) } else { None };
-        let over = bar.is_some_and(|bar| {
-            let saved = (bar * dt) as i64 - (w.bytes * 8_000) as i64;
-            credit = (self.credit + saved).min((bar * CREDIT_US) as i64);
-            w.frames >= WINDOW_MIN_FRAMES / 2 && credit < -((bar * self.span) as i64)
-        });
+        // Region updates' account is overdrawn. In a drag the QP gives way instead, and whole pictures
+        // are for what keeps taking more than the session's rate even so: they cost a lot then, too.
+        let (bar, credit) = self.account(now).unzip();
+        let credit = credit.unwrap_or(0);
+        let over = w.frames >= WINDOW_MIN_FRAMES / 2
+            && bar.is_some_and(|bar| match self.interacting {
+                true => self.debt > self.session() * WINDOW_US,
+                false => credit < -((bar * self.span) as i64),
+            });
+        // Region updates among plain pictures.
+        let drag = self.dragged();
 
         let gap = if self.mode == Mode::Plain { w.fps_gap_permil(dt, self.target_fps) } else { 0 };
         let local_updates = w.estimated >= 4 && w.local * 4 >= w.estimated * 3;
@@ -1788,7 +1899,7 @@ impl Chooser {
         };
         // A whole-picture encoder can already have throttled the capture rate.
         // Meeting that lower rate doesn't make it fast enough for a drag.
-        let interactive_ready = self.interacting && self.mode == Mode::Plain && self.left.is_none()
+        let interactive_ready = drag && self.mode == Mode::Plain && self.left.is_none()
             && local_updates && dt >= 150_000 && w.frames >= WINDOW_MIN_FRAMES;
         if dt < enough && !over && !gap_ready && !interactive_ready {
             return;
@@ -1809,11 +1920,17 @@ impl Chooser {
         match self.mode {
             Mode::Regions => {
                 (self.credit, self.bar) = (credit, bar);
+                self.still_sharp = w.sharp * 8_000 / dt.max(1);
                 if w.shadow >= 4096 {
                     let k = (w.bytes * 1000 / w.shadow).clamp(1000, 8000);
-                    self.k = if self.left.is_some() { k } else { (self.k * 3 + k) / 4 };
+                    let old = &mut self.k[self.interacting as usize];
+                    *old = if self.left.is_some() { k } else { (*old * 3 + k) / 4 };
                 }
                 if over {
+                    // Not again in this drag before their wait: they took more than the session's rate.
+                    if self.interacting {
+                        self.put_off(Mode::Regions, false, now);
+                    }
                     // Plain pictures may cost more by now, too.
                     return self.switch(Mode::Plain, Some(rate), now);
                 }
@@ -1857,17 +1974,20 @@ impl Chooser {
                 // settles (120 fps: 100 where it manages 108, 60 to 72 where it manages 84): plain
                 // pictures would cost no more than that.
                 let manages = 1000 - fps_need;
-                let managed = (self.kbps.min(u32::MAX as u64) * manages * manages / 1_000_000).max(TURNED_DOWN_KBPS);
+                let managed = (self.session() * manages * manages / 1_000_000).max(TURNED_DOWN_KBPS);
                 let rate = rate.min(self.kbps).min(managed);
                 // What region updates would cost with every capture sent, and the QP to start them at
                 // so that it is about what plain pictures cost now. None: plain pictures do better.
                 let every = w.demanded(dt, self.target_fps) * 1000 / (w.frames + w.still).max(1) as u64;
                 let more = if fps_need > 0 { every.clamp(1000, 2000) } else { 1000 };
-                let prefer_motion = fps_need > 0 || self.interacting;
+                let prefer_motion = fps_need > 0 || drag;
+                let least = self.least() * 1000 / ALLOWANCE;
+                // In a drag they are tried as long as the session's rate should do: how much it uncovers
+                // doesn't grow with the pictures, as guessed here, and their account sees to the rest.
+                let trial = if drag && local_updates { self.kbps } else { 0 };
                 let fit = |raw: u64, k: u64, rate: u64| {
                     let guess = raw * k / 1000;
-                    // What region updates may cost at least.
-                    let fair = rate.max(ACCOUNT_MIN_KBPS * 1000 / ALLOWANCE);
+                    let fair = rate.max(least);
                     let most = match (local_updates, prefer_motion) {
                         (true, true) => ATLAS_QP_FAIR,
                         (true, false) => ATLAS_QP_SOONER,
@@ -1875,9 +1995,11 @@ impl Chooser {
                         _ if guess * 20 < rate * 19 => ATLAS_QP_MIN,
                         _ => return None,
                     };
-                    fair_qp(guess * every / 1000, fair).filter(|&qp| qp <= most).or((guess * 20 < rate * 19).then_some(most))
+                    let tried = guess * 20 < rate * 19 || (guess * every / 1000) as f64 * at_qp(most) < trial as f64;
+                    fair_qp(guess * every / 1000, fair).filter(|&qp| qp <= most).or(tried.then_some(most))
                 };
                 let raw = w.guess().map(|bytes| bytes * 8_000 / dt.max(1));
+                let k = self.k[drag as usize];
                 if let Some(regions) = self.left.take() {
                     // One window is a small sample: with the one before, if that isn't out of date.
                     let rate = match self.plain {
@@ -1887,10 +2009,15 @@ impl Chooser {
                     // What region updates would have cost for the same pictures, not for what they
                     // sent before.
                     self.measured(rate, raw, more);
-                    if let Some(qp) = raw.and_then(|raw| fit(raw, self.k, rate)) {
+                    // (Region updates that overran the session in this drag wait.)
+                    let wait = self.interacting && now < self.next[Self::choice(Mode::Regions, true)];
+                    if let Some(qp) = raw.and_then(|raw| fit(raw, k, rate)).filter(|_| !wait) {
                         return self.start(rate, qp, now);
                     }
-                    let regions = raw.map_or(regions, |raw| raw * self.k / 1000);
+                    if wait {
+                        return;
+                    }
+                    let regions = raw.map_or(regions, |raw| raw * k / 1000);
                     let close = close(rate, regions);
                     return match raw.is_none() && rate >= regions {
                         true => self.judge(Mode::Regions, Mode::Plain, close, now),
@@ -1902,20 +2029,23 @@ impl Chooser {
                     return;
                 };
                 self.measured(rate, Some(raw), more);
-                let regions = Mode::Regions as usize;
-                if self.k > 1000 && now >= self.next[regions] && fit(raw, self.k, rate).is_none() {
-                    self.k = 1000 + (self.k - 1000) / 4;
-                    if fit(raw, self.k, rate).is_none() {
-                        self.next[regions] = now + BACKOFF_US[regions];
+                let (mut k, choice) = (k, Self::choice(Mode::Regions, drag));
+                if k > 1000 && now >= self.next[choice] && fit(raw, k, rate).is_none() {
+                    k = 1000 + (k - 1000) / 4;
+                    self.k[drag as usize] = k;
+                    if fit(raw, k, rate).is_none() {
+                        self.next[choice] = now + BACKOFF_US[choice];
                     }
                 }
-                let Some(qp) = fit(raw, self.k, rate) else { return };
+                let Some(qp) = fit(raw, k, rate) else { return };
                 let settle = SETTLE_US * 100 / (100 + fps_need * 3);
-                let settled = self.last_switch.is_none_or(|t| now >= t + settle);
-                let clear = raw * self.k / 1000 * 2 < rate;
+                // (A drag begun since then is another matter.)
+                let new = |t: u64| drag && self.motion.is_some_and(|(first, _)| first > t);
+                let settled = self.last_switch.is_none_or(|t| now >= t + settle || new(t));
+                let clear = raw * k / 1000 * 2 < rate;
                 // However little plain pictures cost, each of something that keeps moving is late.
                 let matters = rate >= COMPARE_MIN_KBPS || local_updates && w.frames as u64 * SPARSE_US >= dt;
-                if ready && matters && settled && (clear || now >= self.next[regions]) {
+                if ready && matters && settled && (clear || now >= self.next[choice]) {
                     self.start(rate, qp, now);
                 }
             }
@@ -1926,19 +2056,24 @@ impl Chooser {
     /// (a plain rate measured is believed as long); much longer if they cost about the same (`close`):
     /// trying again would gain little.
     fn judge(&mut self, winner: Mode, loser: Mode, close: bool, now: u64) {
-        let l = loser as usize;
-        self.next[l] = now + self.backoff[l];
-        self.backoff[l] = (self.backoff[l] * if close { 4 } else { 2 }).min(BACKOFF_US[l] * BACKOFF_MOST);
-        self.backoff[winner as usize] = BACKOFF_US[winner as usize];
+        self.put_off(loser, close, now);
+        let w = Self::choice(winner, self.interacting);
+        self.backoff[w] = BACKOFF_US[w];
         if self.mode != winner {
             self.switch(winner, None, now);
         }
     }
 
+    fn put_off(&mut self, loser: Mode, close: bool, now: u64) {
+        let l = Self::choice(loser, self.interacting);
+        self.next[l] = now + self.backoff[l];
+        self.backoff[l] = (self.backoff[l] * if close { 4 } else { 2 }).min(BACKOFF_US[l] * BACKOFF_MOST);
+    }
+
     /// Region updates are tried against plain pictures of `rate`, at the QP `qp`.
     fn start(&mut self, rate: u64, qp: u8, now: u64) {
         self.start_qp = Some(qp);
-        self.bar = Some((rate * ALLOWANCE / 1000).max(ACCOUNT_MIN_KBPS));
+        self.bar = Some((rate * ALLOWANCE / 1000).max(self.least()));
         self.switch(Mode::Regions, Some(rate), now);
     }
 
@@ -1946,7 +2081,7 @@ impl Chooser {
         self.mode = to;
         self.left = left;
         self.rate = None;
-        self.credit = 0;
+        (self.credit, self.debt) = (0, 0);
         self.win = Some(Window::at(now));
         if to == Mode::Plain {
             self.left_qp = self.qp;
@@ -1970,7 +2105,7 @@ impl Chooser {
         if let Some(r) = self.rate {
             out += &format!(" now {:.1} Mbit/s", r as f64 / 1000.0);
         }
-        out + &format!(" est ×{:.1} atlas {:.3} B/px", self.k as f64 / 1000.0, self.atlas_cost as f64 / 65536.0)
+        out + &format!(" est ×{:.1} atlas {:.3} B/px", self.k[0] as f64 / 1000.0, self.atlas_cost as f64 / 65536.0)
     }
 }
 
