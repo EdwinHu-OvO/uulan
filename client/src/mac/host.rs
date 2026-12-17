@@ -361,7 +361,7 @@ impl Video for MacVideo {
     }
 
     fn take_stats(&self) -> VideoStats {
-        let mut a = [0u64; 20];
+        let mut a = [0u64; 21];
         unsafe { ls_hs_video_stats(self.id, a.as_mut_ptr(), a.len()) };
         let stage = |i: usize| hc::stats::StageSummary { count: a[i], sum_us: a[i + 1], avg_us: a[i + 2], p95_us: a[i + 3], max_us: a[i + 4] };
         // None planned although pictures went out: the plain encoder is at work.
@@ -378,7 +378,7 @@ impl Video for MacVideo {
             dropped: a[3] as u32,
             keyframes: a[4] as u32,
             whole,
-            desktop: None,
+            desktop: a[20].checked_sub(1).map(|n| n as u32),
             enc_queue: stage(5),
             encode: stage(10),
             capture_delay: stage(15),

@@ -12,10 +12,13 @@ final class DisplayStream {
     private typealias Create = @convention(c) (CGDirectDisplayID, Int, Int, Int32, CFDictionary,
                                                DispatchQueue, @escaping Handler) -> Unmanaged<CGDisplayStream>?
     private typealias Control = @convention(c) (CGDisplayStream) -> CGError
+    private typealias DropCount = @convention(c) (OpaquePointer) -> Int
     private struct API {
         let create: Create
         let start: Control
         let stop: Control
+        /// Frames the stream left out since the last one it delivered (optional).
+        let dropCount: DropCount?
 
         init?() {
             let scope = UnsafeMutableRawPointer(bitPattern: -2) // RTLD_DEFAULT
@@ -25,6 +28,7 @@ final class DisplayStream {
             self.create = unsafeBitCast(create, to: Create.self)
             self.start = unsafeBitCast(start, to: Control.self)
             self.stop = unsafeBitCast(stop, to: Control.self)
+            dropCount = dlsym(scope, "CGDisplayStreamUpdateGetDropCount").map { unsafeBitCast($0, to: DropCount.self) }
         }
     }
 
@@ -33,7 +37,16 @@ final class DisplayStream {
     private let control: API
     private let stopped = DispatchGroup()
     private var started = false
+    private let changes: Changes?
     let usesRGB10: Bool
+
+    /// Frames of the display the stream delivered or left out: how often the screen changed.
+    private final class Changes {
+        private let lock = NSLock()
+        private var count = 0
+        func add(_ n: Int) { lock.lock(); count += n; lock.unlock() }
+        func take() -> Int { lock.lock(); defer { count = 0; lock.unlock() }; return count }
+    }
 
     /// `format`: 420v or 444v.
     init?(display: CGDirectDisplayID, width: Int, height: Int, format: OSType, cursor: Bool, queue: DispatchQueue,
@@ -55,16 +68,19 @@ final class DisplayStream {
             properties["kCGDisplayStreamYCbCrMatrix"] = kCVImageBufferYCbCrMatrix_ITU_R_709_2
         }
         let stopped = self.stopped
+        let changes = api.dropCount.map { _ in Changes() }
         let delivered = usesRGB10 ? kCVPixelFormatType_ARGB2101010LEPacked : format
         guard let handle = api.create(display, width, height, Int32(bitPattern: delivered),
-                                      properties as CFDictionary, queue, { status, time, surface, _ in
+                                      properties as CFDictionary, queue, { status, time, surface, update in
             if status == .stopped {
                 stopped.leave()
                 interrupted(.stopped)
                 return
             }
             if status == .frameBlank { interrupted(.blank); return }
-            guard status == .frameComplete, let surface else { return }
+            guard status == .frameComplete else { return }
+            if let changes, let update, let dropped = api.dropCount?(update) { changes.add(1 + dropped) }
+            guard let surface else { return }
             if let converter {
                 guard let pb = converter.convert(surface) else {
                     interrupted(.conversionFailed)
@@ -82,7 +98,11 @@ final class DisplayStream {
         }) else { return nil }
         self.stream = handle.takeRetainedValue()
         self.control = api
+        self.changes = changes
     }
+
+    /// How often the screen changed since the last call (nil: this system can't tell).
+    func takeChanges() -> Int? { changes?.take() }
 
     func start() -> Bool {
         stopped.enter()

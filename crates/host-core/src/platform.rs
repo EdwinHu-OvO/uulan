@@ -179,8 +179,8 @@ pub struct VideoStats {
     /// Whole pictures among `encoded`, where region updates can take their place (None: they
     /// can't, every picture is a whole one).
     pub whole: Option<u32>,
-    /// Times the screen changed, where the platform can tell (Windows): with `captured` it tells
-    /// a still screen from a pipeline that can't keep up.
+    /// Times the screen changed, where the platform can tell (Windows; a Mac capturing with
+    /// CGDisplayStream): with `captured` it tells a still screen from a pipeline that can't keep up.
     pub desktop: Option<u32>,
     /// Waiting for the encoder.
     pub enc_queue: StageSummary,

@@ -62,6 +62,8 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     struct IntervalStats {
         let frames: Int
+        /// How often the screen changed (nil: the capture can't tell).
+        let desktop: Int?
         let delaySumUs: UInt64
         let delayAvgUs: UInt64
         let delayP95Us: UInt64
@@ -495,8 +497,9 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     func takeIntervalStats() -> IntervalStats {
         lock.lock()
         let s = delaySampler.take()
+        let source = displayStream
         lock.unlock()
-        return IntervalStats(frames: s.count, delaySumUs: s.sumUs, delayAvgUs: s.avgUs, delayP95Us: s.p95Us, delayMaxUs: s.maxUs)
+        return IntervalStats(frames: s.count, desktop: source?.takeChanges(), delaySumUs: s.sumUs, delayAvgUs: s.avgUs, delayP95Us: s.p95Us, delayMaxUs: s.maxUs)
     }
 
     // MARK: SCStreamOutput

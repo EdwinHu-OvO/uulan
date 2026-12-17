@@ -385,14 +385,16 @@ final class HostSessionAdapter {
     }
 
     /// captured, encoded, superseded, dropped, keyframes, then waiting for the encoder, in the
-    /// encoder and the capture delay (count, sum, avg, p95, max each).
+    /// encoder and the capture delay (count, sum, avg, p95, max each), then how often the screen
+    /// changed plus one (0: the capture can't tell).
     func stats() -> [UInt64] {
         lock.lock()
         let enc = encoder, cap = capture
         lock.unlock()
-        var a = [UInt64](repeating: 0, count: 20)
+        var a = [UInt64](repeating: 0, count: 21)
         if let c = cap?.takeIntervalStats() {
             a[0] = UInt64(c.frames)
+            a[20] = c.desktop.map { UInt64($0) + 1 } ?? 0
             a[15] = UInt64(c.frames); a[16] = c.delaySumUs; a[17] = c.delayAvgUs; a[18] = c.delayP95Us; a[19] = c.delayMaxUs
         }
         if let e = enc?.takeIntervalStats() {
