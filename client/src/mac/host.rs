@@ -14,6 +14,7 @@ use std::time::Duration;
 use uulan_core::files::{self, ClipFiles, Dir};
 use uulan_core::proto::{self, DisplayInfo};
 use uulan_core::work::Work;
+use uulan_host_core::regions::pace::{Admission, Motion, Pacer, Refine, Refiner};
 use uulan_host_core::regions::{self as host_regions, Job, RegionCoder, Step};
 use uulan_host_core::{
     self as hc, Clipboard, Copied, Cursor, DisplayRequest, FrameOut, Host, HostSession, Input, LinkSource, Privacy, Refusal,
@@ -76,6 +77,14 @@ struct Ctx {
     hotkey: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// HEVC region updates (uulan_hs_region_*), once granted.
     regions: Mutex<Option<Regions>>,
+    /// When the region encoder thread does what. Locked after `regions` if both are.
+    pace: Mutex<Pace>,
+}
+
+#[derive(Default)]
+struct Pace {
+    pacer: Pacer,
+    refiner: Refiner,
 }
 
 /// The region coder of a session and the pictures it is encoding (planned on Swift's region
@@ -92,6 +101,7 @@ struct Regions {
     whole: u32,
     /// The atlas encoders are open (uulan_hs_region_ready).
     ready: bool,
+    motion: Arc<Motion>,
     logged_us: u64,
 }
 
@@ -206,6 +216,7 @@ impl Host for MacPlatform {
             announce: Mutex::new(None),
             hotkey: Mutex::new(None),
             regions: Mutex::new(None),
+            pace: Mutex::default(),
         });
         CTXS.lock().unwrap().insert(id, ctx);
         let peer = cstr(&link.peer().map(|p| p.ip().to_string()).unwrap_or_default());
@@ -246,7 +257,10 @@ impl HostSession for MacSession {
             let tiered = spec.regions & uulan_core::regions::CAP_TIERS != 0;
             let dual = spec.regions & uulan_core::regions::CAP_DUAL_ATLAS != 0;
             let chroma_444 = spec.regions & uulan_core::regions::CAP_444 != 0;
-            *c.regions.lock().unwrap() = Some(Regions { tiered, dual, chroma_444, coder: None, jobs: VecDeque::new(), planned: 0, whole: 0, ready: false, logged_us: 0 });
+            let motion = spec.motion.clone();
+            *c.regions.lock().unwrap() =
+                Some(Regions { tiered, dual, chroma_444, coder: None, jobs: VecDeque::new(), planned: 0, whole: 0, ready: false, motion, logged_us: 0 });
+            *c.pace.lock().unwrap() = Pace::default();
         }
         let v = json_of(unsafe {
             ls_hs_video_start(self.id, spec.hevc, spec.chroma_444, spec.cursor_in_video, spec.audio, spec.regions)
@@ -689,7 +703,6 @@ pub unsafe extern "C" fn uulan_hs_region_plan(
     kbps: u32,
     fps: u32,
     offered: u32,
-    interacting: bool,
     capture_us: u64,
     frame_id: u32,
     out: *mut u32,
@@ -702,10 +715,15 @@ pub unsafe extern "C" fn uulan_hs_region_plan(
     if r.coder.as_ref().is_none_or(|c| c.size() != (w, h)) {
         let mut coder = RegionCoder::new(w, h, r.tiered).with_dual_atlas(r.dual).with_chroma_444(r.chroma_444);
         coder.atlases_ready(r.ready);
-        r.coder = Some(coder);
+        // Another size: another encoder thread, which starts afresh.
+        if r.coder.replace(coder).is_some() {
+            *c.pace.lock().unwrap() = Pace::default();
+        }
         r.jobs.clear();
     }
     let now = uulan_core::net::now_us();
+    // Counted by the coder once, on the call that gets past its first checks.
+    let interacting = r.motion.until() > now;
     region_log(r, now);
     if r.jobs.len() >= 2 {
         return 3;
@@ -853,20 +871,76 @@ pub unsafe extern "C" fn uulan_hs_region_refine(id: u64, cur: *const UulanBiPlan
     region_step(&c, g, step, now, frame_id, out)
 }
 
-/// When to call `uulan_hs_region_refine` next: µs from now, 0 if nothing is blurred.
+/// Whether to call `uulan_hs_region_refine` now (0), with the encoders idle; `pending`: a capture
+/// is waiting, `backlogged`: the link is behind. Otherwise when to ask again (µs from now), or
+/// `u64::MAX` if nothing is blurred.
 #[no_mangle]
-pub extern "C" fn uulan_hs_region_refine_due(id: u64) -> u64 {
-    let Some(c) = ctx(id) else { return 0 };
+pub extern "C" fn uulan_hs_region_refine_poll(id: u64, pending: bool, backlogged: bool) -> u64 {
+    let Some(c) = ctx(id) else { return u64::MAX };
     let mut g = c.regions.lock().unwrap();
-    g.as_mut().and_then(|r| r.coder.as_mut()).and_then(|c| c.refine_due(uulan_core::net::now_us())).unwrap_or(0)
+    let Some(r) = g.as_mut() else { return u64::MAX };
+    let now = uulan_core::net::now_us();
+    let gate = r.motion.until();
+    let due = || r.coder.as_mut().and_then(|c| Some((c.refine_due(now)?, c.refine_rough())));
+    let refine = c.pace.lock().unwrap().refiner.poll(now, gate, pending, backlogged, due);
+    match refine {
+        Refine::Now => 0,
+        Refine::Within(us) => us,
+        Refine::Idle => u64::MAX,
+    }
 }
 
-/// Whether what is blurred is what a large motion left ([`host_regions::RegionCoder::refine_rough`]).
+/// A refinement's picture came out of its encoder `took_us` after the refinement started.
 #[no_mangle]
-pub extern "C" fn uulan_hs_region_refine_rough(id: u64) -> bool {
-    let Some(c) = ctx(id) else { return false };
-    let g = c.regions.lock().unwrap();
-    g.as_ref().and_then(|r| r.coder.as_ref()).is_some_and(|c| c.refine_rough())
+pub extern "C" fn uulan_hs_region_refined(id: u64, took_us: u64) {
+    if let Some(c) = ctx(id) {
+        c.pace.lock().unwrap().refiner.took(took_us);
+    }
+}
+
+/// A capture came (for refinement to keep out of the way of the next).
+#[no_mangle]
+pub extern "C" fn uulan_hs_region_arrived(id: u64) {
+    if let Some(c) = ctx(id) {
+        c.pace.lock().unwrap().refiner.arrived(uulan_core::net::now_us());
+    }
+}
+
+/// When to plan the next capture while a picture is in the encoder ([`Pacer::admission`]): 0 now,
+/// µs from now, or -1: once that picture is done.
+#[no_mangle]
+pub extern "C" fn uulan_hs_region_admit(id: u64, pixels: u64, pictures: u32, submit_us: u64, next_region: bool, now_us: u64, fps: u32, backlog_us: u64) -> i64 {
+    let Some(c) = ctx(id) else { return 0 };
+    let admission = c.pace.lock().unwrap().pacer.admission(pixels, pictures, submit_us, next_region, now_us, fps, backlog_us);
+    match admission {
+        Admission::Now => 0,
+        Admission::After(us) => us.min(i64::MAX as u64) as i64,
+        Admission::OnCompletion => -1,
+    }
+}
+
+/// A picture came out of the encoder ([`Pacer::observe`]): how long the hardware took (µs); `mpps`:
+/// what it is estimated to sustain.
+#[no_mangle]
+pub unsafe extern "C" fn uulan_hs_region_observe(
+    id: u64,
+    pixels: u64,
+    pictures: u32,
+    prepare_us: u64,
+    submit_us: u64,
+    done_us: u64,
+    key: bool,
+    region: bool,
+    fps: u32,
+    mpps: *mut u32,
+) -> u64 {
+    let Some(c) = ctx(id) else { return done_us.saturating_sub(submit_us) };
+    let mut p = c.pace.lock().unwrap();
+    let busy = p.pacer.observe(pixels, pictures, prepare_us, submit_us, done_us, key, region, fps);
+    if let Some(mpps) = mpps.as_mut() {
+        *mpps = p.pacer.mpps();
+    }
+    busy
 }
 
 /// A plain picture handed to the encoder (out[9] of the plan): `cur` compared with `prev`, for
@@ -936,6 +1010,10 @@ pub extern "C" fn uulan_hs_region_failed(id: u64) {
         jobs.clear();
         coder.reset();
     }
+    // What the encoders can do hasn't changed: only the pictures in flight are gone.
+    let mut p = c.pace.lock().unwrap();
+    p.pacer.reset_pipeline();
+    p.refiner.reset();
 }
 
 /// The oldest picture being encoded, its access unit: sent as frame `frame_id` (true), or not (an

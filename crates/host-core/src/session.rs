@@ -7,6 +7,7 @@ use crate::adapt::{Action, Adaptation, AdaptiveController, HostInterval, PaceCon
 use crate::hello::{self, Hello, HelloAck, HelloError};
 use crate::platform::*;
 use crate::privacy::PrivacyCtl;
+use crate::regions::pace::Motion;
 use crate::server::{Server, Status};
 use crate::stream::{effective_kbps, hidden_kbps, Geometry, RegionRates};
 use crate::telemetry::{TelemetryDelta, TelemetryInbox};
@@ -682,7 +683,8 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         platform.stop();
         return refuse(&mut rd, 3, &reason::replaced(who));
     }
-    let input = platform.input();
+    let motion = Arc::new(Motion::default());
+    let input = platform.input().map(|i| Arc::new(Watched { input: i, motion: motion.clone() }) as Arc<dyn Input>);
     *session.input.lock().unwrap() = input.clone();
     {
         let (i1, i2) = (input.clone(), input.clone());
@@ -730,6 +732,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
             let c = AdaptiveController::new(base.0, base.1, req_fps, fps, kbps, 0);
             (c.fps(), effective_kbps(c.kbps(), base, size))
         }),
+        motion,
     };
     let video = match platform.start_video(spec, FrameOut::new(server.udp.clone(), token)) {
         Ok(v) => v,
@@ -1366,5 +1369,46 @@ fn files_connect(server: &Server, stream: TcpStream, ip: Ipv4Addr, body: &[u8]) 
             }
         }
         Err(e) => log(format!("file connection from {ip}: {e:#}")),
+    }
+}
+
+/// The platform's input, watched on the way for drags and scrolls ([`Motion`]).
+struct Watched {
+    input: Arc<dyn Input>,
+    motion: Arc<Motion>,
+}
+
+impl Input for Watched {
+    fn key(&self, scancode: u16, down: bool, repeat: bool) {
+        self.input.key(scancode, down, repeat);
+    }
+
+    fn button(&self, button: u8, down: bool, x: u16, y: u16, at_current: bool) {
+        self.motion.button(button, down, (!at_current).then_some((x, y)), now_us());
+        self.input.button(button, down, x, y, at_current);
+    }
+
+    fn scroll(&self, dx: i16, dy: i16) {
+        self.motion.scrolled(dx, dy, now_us());
+        self.input.scroll(dx, dy);
+    }
+
+    fn mouse_move(&self, x: u16, y: u16) {
+        self.motion.moved(x, y, now_us());
+        self.input.mouse_move(x, y);
+    }
+
+    fn mouse_rel(&self, dx: i16, dy: i16) {
+        self.motion.moved_by(dx, dy, now_us());
+        self.input.mouse_rel(dx, dy);
+    }
+
+    fn release_all(&self) {
+        self.motion.released();
+        self.input.release_all();
+    }
+
+    fn paste(&self) {
+        self.input.paste();
     }
 }

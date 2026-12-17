@@ -39,7 +39,7 @@
 //! sharpens what stays the same with every picture after; here nothing sends it again, and icons
 //! or text stay blurred. So the coder keeps what the viewer's canvas has (per 8 px block, the QP
 //! it was sent at) and, once a blurred block has stopped changing, sends it again sharp:
-//! [`RegionCoder::refine`], on the platform's timer ([`RegionCoder::refine_due`]). A little at a
+//! [`RegionCoder::refine`], when [`pace::Refiner`] says ([`RegionCoder::refine_due`]). A little at a
 //! time while the screen changes elsewhere; all of it at once when a scroll or a drag stops.
 //! A move can carry the previous picture's compression error or a different dithering pattern
 //! ([`regions::analyze_near`]).
@@ -921,7 +921,7 @@ impl RegionCoder {
     }
 
     /// Whether a large part is blurred (what a motion left: faint lines all over the screen, or a
-    /// whole picture): the platform should keep its refinement waiting for captures less long.
+    /// whole picture): refinement gives way to captures less long ([`pace::Refiner`]).
     pub fn refine_rough(&self) -> bool {
         self.canvas.large()
     }
@@ -2144,6 +2144,8 @@ fn atlas_kbps(kbps: u32, (aw, ah): (u16, u16), (w, h): (u16, u16)) -> u32 {
     let share = kbps as u64 * aw as u64 * ah as u64 * 2 / (w as u64 * h as u64).max(1);
     (share as u32).max(ATLAS_MIN_KBPS).min(kbps)
 }
+
+pub mod pace;
 
 #[cfg(test)]
 mod tests;

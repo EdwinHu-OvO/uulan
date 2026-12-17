@@ -180,8 +180,21 @@ typedef struct {
 /// 4: lock the pictures and retry with planes; 5: a queued move/inline packet, finish with
 /// an empty access unit when it reaches the front.
 uint8_t uulan_hs_region_plan(uint64_t id, const UulanBiPlanar *prev, const UulanBiPlanar *cur, uint16_t w, uint16_t h,
-                             bool force_key, uint32_t kbps, uint32_t fps, uint32_t offered, bool interacting,
+                             bool force_key, uint32_t kbps, uint32_t fps, uint32_t offered,
                              uint64_t capture_us, uint32_t frame_id, uint32_t *out);
+/// A capture came (handed to the encoder thread).
+void uulan_hs_region_arrived(uint64_t id);
+/// When to plan the next capture while a picture of `pixels` in `pictures` (2: dual atlas), submitted
+/// at `submit_us`, is being encoded; `next_region`: the next is likely a region update; `backlog_us`:
+/// what waits to be sent, in time. 0: now; > 0: in that many µs; -1: once that picture is done.
+/// Times on Swift's clock.
+int64_t uulan_hs_region_admit(uint64_t id, uint64_t pixels, uint32_t pictures, uint64_t submit_us, bool next_region,
+                              uint64_t now_us, uint32_t fps, uint64_t backlog_us);
+/// A picture came out of its encoder (not a ready packet): returns how long the hardware took (µs,
+/// without the wait behind an earlier picture); `mpps`: what it is estimated to sustain. `region`: a
+/// compared and packed picture, prepared in `prepare_us`. Times on Swift's clock.
+uint64_t uulan_hs_region_observe(uint64_t id, uint64_t pixels, uint32_t pictures, uint64_t prepare_us, uint64_t submit_us,
+                                 uint64_t done_us, bool key, bool region, uint32_t fps, uint32_t *mpps);
 /// The calling thread works in short bursts that the stream waits for: told of each and of when it
 /// has to be done, the system doesn't clock the cores and memory down in between. NULL (all take it)
 /// if that can't be. A handle stays on the thread it was made on.
@@ -199,11 +212,12 @@ void uulan_hs_region_ready(uint64_t id, bool ready);
 /// uulan_hs_region_plan (its packet or picture carries no capture: now is its capture time).
 uint8_t uulan_hs_region_refine(uint64_t id, const UulanBiPlanar *cur, uint16_t w, uint16_t h, uint32_t kbps,
                                uint32_t frame_id, uint32_t *out);
-/// When to call uulan_hs_region_refine next: µs from now; 0: nothing is blurred.
-uint64_t uulan_hs_region_refine_due(uint64_t id);
-/// Whether what is blurred is what a large motion left, sent again first (the eye is on it): it
-/// should give way to captures less long.
-bool uulan_hs_region_refine_rough(uint64_t id);
+/// With no picture being encoded: 0 to call uulan_hs_region_refine now; otherwise ask again within that
+/// many µs, UINT64_MAX: nothing is blurred. `pending`: a capture is waiting; `backlogged`: the link is
+/// behind.
+uint64_t uulan_hs_region_refine_poll(uint64_t id, bool pending, bool backlogged);
+/// A refinement's picture came out of its encoder `took_us` after the refinement started.
+void uulan_hs_region_refined(uint64_t id, uint64_t took_us);
 /// A plain picture handed to the encoder (out[9] of the plan): `cur` compared with `prev` (the
 /// capture before it), for what region updates would have sent instead.
 void uulan_hs_region_estimate(uint64_t id, const UulanBiPlanar *prev, const UulanBiPlanar *cur, uint16_t w, uint16_t h);

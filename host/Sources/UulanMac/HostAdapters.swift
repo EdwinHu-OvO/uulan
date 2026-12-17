@@ -307,8 +307,7 @@ final class HostSessionAdapter {
             do {
                 enc = try RegionEncoder(id: id, width: w, height: h, fps: fps, bitrateKbps: kbps, chroma444: chroma444,
                                         firstFrameId: firstFrameId,
-                                        engineUs: { $0 > offset ? $0 - offset : 0 },
-                                        refineAfterUs: { [weak self] in self?.injector?.refineAfterUs ?? 0 })
+                                        engineUs: { $0 > offset ? $0 - offset : 0 })
             } catch where firstFrameId == 1 || !chroma444 {
                 // Later on a 4:4:4 viewer expects these pictures, not plain 4:4:4 ones.
                 log("HEVC regions unavailable (\(error)), plain HEVC instead")

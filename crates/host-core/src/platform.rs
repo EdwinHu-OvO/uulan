@@ -146,6 +146,9 @@ pub struct VideoSpec {
     /// picks `base` with `stream::base_size` (it knows whether its encoder runs on the CPU) and
     /// the stream size with `stream::window_size`, then asks here.
     pub rates: Box<dyn Fn((u32, u32), (u32, u32)) -> (u32, u32) + Send + Sync>,
+    /// Whether the viewer is dragging or scrolling (the session's input goes through it), for
+    /// region updates' refinement.
+    pub motion: Arc<crate::regions::pace::Motion>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

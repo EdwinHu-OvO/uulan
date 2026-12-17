@@ -19,8 +19,9 @@ import VideoToolbox
 /// even across sessions and when a callback runs before submit returns.
 ///
 /// Blocks the viewer got blurred (an atlas picture's QP, a masked picture's rate control) are sent
-/// again sharp once they stop changing: on the engine's timer (uulan_hs_region_refine_due), from
-/// the capture sent last, the screen may be still (no captures come then).
+/// again sharp once they stop changing: when the engine says (uulan_hs_region_refine_poll), from
+/// the capture sent last, the screen may be still (no captures come then). The engine also says when
+/// to plan the next capture while a picture is being encoded (uulan_hs_region_admit).
 final class RegionEncoder: FrameEncoder {
     let width: Int
     let height: Int
@@ -30,7 +31,6 @@ final class RegionEncoder: FrameEncoder {
     private let id: UInt64
     /// Swift's clock to the engine's.
     private let engineUs: (UInt64) -> UInt64
-    private let refineAfterUs: () -> UInt64
 
     private let lock = NSLock()
     private var pending: (CVPixelBuffer, CMTime, UInt64, UInt64)?   // (pb, pts, captureUs, enqueuedUs)
@@ -49,9 +49,6 @@ final class RegionEncoder: FrameEncoder {
     /// Earliest time (Clock µs) `pending` was allowed to start, so `encQueue` excludes intentional
     /// pacing sleep.
     private var paceReadyUs: UInt64 = 0
-    /// When the last capture came and the time between them lately (0: they don't flow).
-    private var lastArrivalUs: UInt64 = 0
-    private var periodUs: UInt64 = 0
     /// The atlas encoders, by size: opened ahead (`warm`), and kept while the engine uses others
     /// (it asks for an IDR when it comes back to one).
     private var atlases: [UInt32: Track] = [:]
@@ -95,10 +92,6 @@ final class RegionEncoder: FrameEncoder {
     private var previous: CVPixelBuffer?  // committed source, separate from the speculative tail
     private var flight: [Ticket] = []
     private var waitForBase = false
-    /// One ASIC throughput model for full-size and atlas pictures (outputLock).
-    private var pacer = AtlasPacer()
-    /// How long blurred blocks sent again are in a capture's way (outputLock; µs).
-    private var refineCostUs: UInt64 = 5_000
 
     // Stats (lock).
     private var statEncoded = 0
@@ -134,10 +127,6 @@ final class RegionEncoder: FrameEncoder {
     private var lastPlanVideo = false
     private let closer = DispatchQueue(label: "uulan.regions.close", qos: .utility)
     private let estimateQueue = DispatchQueue(label: "uulan.regions.estimate", qos: .userInitiated)
-    /// When to send blurred blocks again (Clock µs; 0: nothing blurred).
-    private var refineAtUs: UInt64 = 0
-    /// They are what a large motion left (uulan_hs_region_refine_rough).
-    private var refineRough = false
 
     var nextId: UInt32 {
         lock.lock(); defer { lock.unlock() }
@@ -145,7 +134,7 @@ final class RegionEncoder: FrameEncoder {
     }
 
     init(id: UInt64, width: Int, height: Int, fps: Int, bitrateKbps: Int, chroma444: Bool, firstFrameId: UInt32 = 1,
-         engineUs: @escaping (UInt64) -> UInt64, refineAfterUs: @escaping () -> UInt64) throws {
+         engineUs: @escaping (UInt64) -> UInt64) throws {
         guard width > 0, height > 0, width <= 8192, height <= 8192, width % 2 == 0, height % 2 == 0 else {
             throw HostError.encoder("HEVC regions: unsupported size \(width)x\(height)")
         }
@@ -157,7 +146,6 @@ final class RegionEncoder: FrameEncoder {
         self.kbps = bitrateKbps
         self.nextFrameId = max(1, firstFrameId)
         self.engineUs = engineUs
-        self.refineAfterUs = refineAfterUs
         // Fail now (the session falls back) rather than on the first picture.
         full = try Track(width: width, height: height, fps: fps, kbps: bitrateKbps, atlas: false)
         log("encoder: HEVC regions\(chroma444 ? " 4:4:4" : "") \(width)x\(height)@\(fps) \(bitrateKbps)kbps")
@@ -184,12 +172,10 @@ final class RegionEncoder: FrameEncoder {
         }
         pending = (pixelBuffer, pts, captureUs, enqueuedUs)
         pendingOffered &+= 1
-        let gap = enqueuedUs &- lastArrivalUs
-        periodUs = gap >= Self.flowUs ? 0 : periodUs == 0 ? gap : (periodUs * 7 + gap) / 8
-        lastArrivalUs = enqueuedUs
         let signal = !wakePending
         wakePending = true
         lock.unlock()
+        uulan_hs_region_arrived(id)
         if signal { wake.signal() }
     }
 
@@ -268,7 +254,7 @@ final class RegionEncoder: FrameEncoder {
             }
             lock.lock()
             let admitUs = Clock.nowUs()
-            let holdHorizon = max(12_000, AtlasPacer.budget(self.fps) * 2)
+            let holdHorizon = max(12_000, Self.frameUs(self.fps) * 2)
             var job: (CVPixelBuffer, CMTime, UInt64, UInt64)?
             var offered: UInt32 = 0
             var jobReadyUs: UInt64 = 0
@@ -291,15 +277,14 @@ final class RegionEncoder: FrameEncoder {
                 // Feed the ASIC just in time: the next capture starts planning so that it is
                 // submitted as the picture in flight leaves the hardware (adaptive pixel
                 // bandwidth model), never queued behind it inside VideoToolbox.
-                var admission = AtlasPacer.Admission.now
+                // 0: now; > 0: in that many µs; < 0: once the picture in flight is done.
+                var admission: Int64 = 0
                 if !forceKey, let first = flight.first, !first.readyPacket {
                     let px = first.atlas ? first.atlasPixels : width * height
-                    admission = pacer.admission(inFlightPixels: px, inFlightPictures: first.dual ? 2 : 1,
-                                                submitUs: first.submitUs, nextRegion: lastPlanRegion,
-                                                nowUs: admitUs, fps: self.fps, backlogUs: backlogUs)
+                    admission = uulan_hs_region_admit(id, UInt64(px), first.dual ? 2 : 1, first.submitUs, lastPlanRegion,
+                                                      admitUs, UInt32(max(1, self.fps)), backlogUs)
                 }
-                switch admission {
-                case .now:
+                if admission == 0 {
                     job = pending
                     pending = nil
                     offered = pendingOffered
@@ -308,8 +293,8 @@ final class RegionEncoder: FrameEncoder {
                     paceHoldUntilUs = 0
                     paceReadyUs = 0
                     if flight.first?.atlas == true { statPlanningOverlap += 1 }
-                case .afterUs(let delay):
-                    let clamped = min(max(delay, 200), 50_000)
+                } else if admission > 0 {
+                    let clamped = Int(min(max(admission, 200), 50_000))
                     timeoutUs = clamped
                     paceReadyUs = admitUs + UInt64(clamped)
                     // Coalescing under ASIC bandwidth pacing is expected in region mode; in plain
@@ -317,7 +302,7 @@ final class RegionEncoder: FrameEncoder {
                     // can step fps when full-frame video cannot reach the target.
                     paceHoldUntilUs = lastPlanVideo ? 0 : (paceReadyUs + 4_000)
                     if flight.first?.atlas == true { statJitWait += 1 }
-                case .onCompletion:
+                } else {
                     // Queued work past the model, or a stall: the encoder really is behind.
                     paceHoldUntilUs = 0
                     paceReadyUs = 0
@@ -340,14 +325,12 @@ final class RegionEncoder: FrameEncoder {
             outputLock.lock()
             let idle = flight.isEmpty && !broken
             let committed = previous
-            let refineCost = refineCostUs
             outputLock.unlock()
             if !idle { continue }
-            var now = Clock.nowUs()
-            let refineWait = refineAtUs != 0 && now >= refineAtUs ? captureDueUs(now, refineCost) : 0
-            if refineAtUs != 0 && now >= refineAtUs && !backlogged && refineWait == 0 {
-                refineAtUs = 0
+            var refine = uulan_hs_region_refine_poll(id, isPending, backlogged)
+            if refine == 0 {
                 if let pb = committed {
+                    let now = Clock.nowUs()
                     let pts = CMClockGetTime(CMClockGetHostTimeClock())
                     encode(pb, pts: pts, captureUs: now, enqueuedUs: now, force: false, fps: fps, kbps: kbps, offered: 0, refine: true)
                 }
@@ -356,17 +339,10 @@ final class RegionEncoder: FrameEncoder {
                 let encoding = !flight.isEmpty || broken
                 outputLock.unlock()
                 if encoding { continue }
-                now = Clock.nowUs()
+                refine = uulan_hs_region_refine_poll(id, isPending, backlogged)
             }
-            if refineAtUs == 0 {
-                let due = uulan_hs_region_refine_due(id)
-                if due > 0 {
-                    refineAtUs = now + due
-                    refineRough = uulan_hs_region_refine_rough(id)
-                }
-            }
-            if refineAtUs != 0 {
-                let left = refineAtUs > now ? Int(min(refineAtUs - now, 1_000_000)) : Int(max(refineWait, 1_000))
+            if refine != UInt64.max {
+                let left = Int(min(max(refine, 1_000), 1_000_000))
                 timeoutUs = timeoutUs > 0 ? min(timeoutUs, left) : left
             }
         }
@@ -398,28 +374,16 @@ final class RegionEncoder: FrameEncoder {
     static let yuv420 = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
     static let yuv444 = kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
 
-    /// Captures further apart than this don't flow: none is expected.
-    private static let flowUs: UInt64 = 50_000
-    /// Refinement gives way to captures for this long at most.
-    private static let refineLateUs: UInt64 = 100_000
-    /// ... and for this long when it is what a large motion left: that is what the eye sees then
-    /// (faint lines all over), not a small animation's next step, and it is over in a few pictures.
-    private static let refineLateRoughUs: UInt64 = 25_000
+    /// A picture's time at `fps` (µs), as the engine's pacing counts it: for how long a capture
+    /// held back on purpose is expected to be replaced.
+    private static func frameUs(_ fps: Int) -> UInt64 {
+        max(4_000, 1_000_000 / UInt64(max(1, fps)))
+    }
 
-    /// How long refinement should wait (µs) so as not to be in a capture's way: one is waiting, or
-    /// expected before the refinement would be done. 0: now.
-    private func captureDueUs(_ now: UInt64, _ cost: UInt64) -> UInt64 {
-        // Read outside our locks. A new capture wakes the loop immediately.
-        // Leave the engine timer armed so a final repair needs no new capture.
-        let after = refineAfterUs()
-        if after > now { return after - now }
+    /// A capture is waiting to be planned.
+    private var isPending: Bool {
         lock.lock(); defer { lock.unlock() }
-        if pending != nil { return 1_000 }
-        let late = refineRough ? Self.refineLateRoughUs : Self.refineLateUs
-        guard periodUs > 0, now < refineAtUs + late else { return 0 }
-        // Half a period late: they have stopped.
-        let next = lastArrivalUs + periodUs, stopped = next + periodUs / 2
-        return now + cost <= next || now >= stopped ? 0 : stopped - now
+        return pending != nil
     }
 
     /// `refine`: not a capture but the capture sent last (`pb`), for the blurred blocks to send
@@ -460,9 +424,6 @@ final class RegionEncoder: FrameEncoder {
         if refine && !lockPictures() { return }
 
         var plan = [UInt32](repeating: 0, count: 14)
-        // Counted by the engine once, on the call that gets past its first checks (not on a
-        // wait, and not again on the retry with the pictures locked).
-        let interacting = !refine && refineAfterUs() > Clock.nowUs()
         var unnoted = offered
         func ask() -> UInt8 {
             if refine {
@@ -475,11 +436,11 @@ final class RegionEncoder: FrameEncoder {
                 let targetFps = UInt32(max(1, fps))
                 if var o = old {
                     return withUnsafePointer(to: &o) { p in
-                        uulan_hs_region_plan(id, p, c, UInt16(width), UInt16(height), force, UInt32(kbps), targetFps, n, interacting,
+                        uulan_hs_region_plan(id, p, c, UInt16(width), UInt16(height), force, UInt32(kbps), targetFps, n,
                                              engineUs(captureUs), fid, &plan)
                     }
                 }
-                return uulan_hs_region_plan(id, nil, c, UInt16(width), UInt16(height), force, UInt32(kbps), targetFps, n, interacting,
+                return uulan_hs_region_plan(id, nil, c, UInt16(width), UInt16(height), force, UInt32(kbps), targetFps, n,
                                             engineUs(captureUs), fid, &plan)
             }
             if step != 3 { unnoted = 0 }
@@ -521,7 +482,7 @@ final class RegionEncoder: FrameEncoder {
                 pendingOffered &+= unnoted
                 if running && pending == nil {
                     pending = (pb, pts, captureUs, enqueuedUs)
-                    paceHoldUntilUs = Clock.nowUs() + max(12_000, AtlasPacer.budget(fps) * 2)
+                    paceHoldUntilUs = Clock.nowUs() + max(12_000, Self.frameUs(fps) * 2)
                 } else {
                     statCoalesced += 1
                 }
@@ -715,18 +676,16 @@ final class RegionEncoder: FrameEncoder {
                 lock.lock()
                 let target = fps
                 lock.unlock()
-                busyUs = pacer.observe(pixels: first.atlas ? first.atlasPixels : width * height,
-                                       pictures: first.dual ? 2 : 1, prepareUs: first.prepareUs,
-                                       submitUs: first.submitUs, doneUs: doneUs, key: au.key || extra.key,
-                                       region: (first.atlas || chroma444) && !first.refine, fps: target)
-                let mpps = pacer.estimatedBandwidthMpps
+                var mpps: UInt32 = 0
+                busyUs = uulan_hs_region_observe(id, UInt64(first.atlas ? first.atlasPixels : width * height), first.dual ? 2 : 1,
+                                                 first.prepareUs, first.submitUs, doneUs, au.key || extra.key,
+                                                 (first.atlas || chroma444) && !first.refine, UInt32(max(1, target)), &mpps)
                 lock.lock()
-                statAsicMpps = mpps
+                statAsicMpps = Int(mpps)
                 lock.unlock()
             }
             if first.refine {
-                let took = first.prepareUs + (doneUs > first.submitUs ? doneUs - first.submitUs : 0)
-                refineCostUs = (refineCostUs * 3 + min(took, 20_000)) / 4
+                uulan_hs_region_refined(id, first.prepareUs + (doneUs > first.submitUs ? doneUs - first.submitUs : 0))
             }
             sent(first.source, key: fullSize && au.key, captureUs: first.captureUs, refine: first.refine,
                  encodeUs: busyUs)
@@ -761,9 +720,7 @@ final class RegionEncoder: FrameEncoder {
         flight.removeAll()
         waitForBase = false
         previous = nil
-        refineAtUs = 0
-        // The ASIC's pixel bandwidth hasn't changed: forget only the pictures in flight.
-        pacer.resetPipeline()
+        // The engine forgets the pictures in flight too, not what the encoders can do.
         uulan_hs_region_failed(id)
         broken = false
         // Failing again and again: no new set each time, they open as they are needed.
