@@ -23,7 +23,9 @@ enum VTSession {
         var s: VTCompressionSession?
         var status: OSStatus = -1
         var lowLatencyMode = false
-        if lowLatency {
+        // Main444 must only use the regular full-size real-time session.
+        // Low-latency HEVC with 444v input has triggered a dart-ave kernel panic.
+        if lowLatency && !chroma444 {
             status = VTCompressionSessionCreate(
                 allocator: nil, width: Int32(width), height: Int32(height), codecType: codec,
                 encoderSpecification: [

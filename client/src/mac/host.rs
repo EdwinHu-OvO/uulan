@@ -83,6 +83,7 @@ struct Ctx {
 struct Regions {
     tiered: bool,
     dual: bool,
+    chroma_444: bool,
     coder: Option<RegionCoder>,
     /// At most two. The tail may be a ready move/inline packet waiting on its base.
     jobs: VecDeque<Job>,
@@ -244,7 +245,8 @@ impl HostSession for MacSession {
         if spec.regions != 0 {
             let tiered = spec.regions & uulan_core::regions::CAP_TIERS != 0;
             let dual = spec.regions & uulan_core::regions::CAP_DUAL_ATLAS != 0;
-            *c.regions.lock().unwrap() = Some(Regions { tiered, dual, coder: None, jobs: VecDeque::new(), planned: 0, whole: 0, ready: false, logged_us: 0 });
+            let chroma_444 = spec.regions & uulan_core::regions::CAP_444 != 0;
+            *c.regions.lock().unwrap() = Some(Regions { tiered, dual, chroma_444, coder: None, jobs: VecDeque::new(), planned: 0, whole: 0, ready: false, logged_us: 0 });
         }
         let v = json_of(unsafe {
             ls_hs_video_start(self.id, spec.hevc, spec.chroma_444, spec.cursor_in_video, spec.audio, spec.regions)
@@ -619,31 +621,43 @@ pub unsafe extern "C" fn uulan_hs_frame(id: u64, data: *const u8, len: usize, ke
 
 // ---- HEVC region updates (RegionEncoder.swift) ----
 
-/// An NV12 picture's planes (a locked CVPixelBuffer).
+/// An NV12 or 444v picture's planes (a locked CVPixelBuffer).
 #[repr(C)]
-pub struct UulanNv12 {
+pub struct UulanBiPlanar {
     y: *mut u8,
     y_stride: usize,
     uv: *mut u8,
     uv_stride: usize,
+    chroma_444: bool,
 }
 
-impl UulanNv12 {
-    /// The planes' bytes for a `w`×`h` picture.
-    unsafe fn planes<'a>(p: *const UulanNv12, w: u16, h: u16) -> Option<(&'a mut [u8], usize, &'a mut [u8], usize)> {
-        let p = p.as_ref()?;
+impl UulanBiPlanar {
+    /// The lengths of the planes' bytes for a `w`×`h` picture.
+    unsafe fn spans(&self, w: u16, h: u16) -> Option<(usize, usize)> {
+        use uulan_core::regions::{span, BiPlanar};
         let (w, h) = (w as usize, h as usize);
-        let ylen = uulan_core::regions::span(w, h, p.y_stride)?;
-        let uvlen = uulan_core::regions::span(w, h / 2, p.uv_stride)?;
-        if p.y.is_null() || p.uv.is_null() {
-            return None;
-        }
-        Some((std::slice::from_raw_parts_mut(p.y, ylen), p.y_stride, std::slice::from_raw_parts_mut(p.uv, uvlen), p.uv_stride))
+        let (bytes, rows) = BiPlanar::chroma_size(w, h, self.chroma_444);
+        let lens = (span(w, h, self.y_stride)?, span(bytes, rows, self.uv_stride)?);
+        (!self.y.is_null() && !self.uv.is_null()).then_some(lens)
     }
 
-    unsafe fn view<'a>(p: *const UulanNv12, w: u16, h: u16) -> Option<uulan_core::regions::Nv12<'a>> {
-        let (y, ys, uv, uvs) = Self::planes(p, w, h)?;
-        uulan_core::regions::Nv12::new(y, ys, uv, uvs, w, h)
+    /// A `w`×`h` NV12 picture to write.
+    unsafe fn planes<'a>(p: *const UulanBiPlanar, w: u16, h: u16) -> Option<uulan_core::regions::Planes<'a>> {
+        let p = p.as_ref().filter(|p| !p.chroma_444)?;
+        let (y, uv) = p.spans(w, h)?;
+        Some(uulan_core::regions::Planes {
+            y: std::slice::from_raw_parts_mut(p.y, y),
+            ys: p.y_stride,
+            uv: std::slice::from_raw_parts_mut(p.uv, uv),
+            uvs: p.uv_stride,
+        })
+    }
+
+    unsafe fn view<'a>(p: *const UulanBiPlanar, w: u16, h: u16) -> Option<uulan_core::regions::BiPlanar<'a>> {
+        let p = p.as_ref()?;
+        let (y, uv) = p.spans(w, h)?;
+        let (y, uv) = (std::slice::from_raw_parts(p.y, y), std::slice::from_raw_parts(p.uv, uv));
+        uulan_core::regions::BiPlanar::new(y, p.y_stride, uv, p.uv_stride, w, h, p.chroma_444)
     }
 }
 
@@ -667,8 +681,8 @@ fn region_log(r: &mut Regions, now: u64) {
 #[no_mangle]
 pub unsafe extern "C" fn uulan_hs_region_plan(
     id: u64,
-    prev: *const UulanNv12,
-    cur: *const UulanNv12,
+    prev: *const UulanBiPlanar,
+    cur: *const UulanBiPlanar,
     w: u16,
     h: u16,
     force_key: bool,
@@ -682,11 +696,11 @@ pub unsafe extern "C" fn uulan_hs_region_plan(
 ) -> u8 {
     let Some(c) = ctx(id) else { return 0 };
     let has_prev = !prev.is_null();
-    let pictures = UulanNv12::view(prev, w, h).zip(UulanNv12::view(cur, w, h));
+    let pictures = UulanBiPlanar::view(prev, w, h).zip(UulanBiPlanar::view(cur, w, h));
     let mut g = c.regions.lock().unwrap();
     let Some(r) = g.as_mut() else { return 0 };
     if r.coder.as_ref().is_none_or(|c| c.size() != (w, h)) {
-        let mut coder = RegionCoder::new(w, h, r.tiered).with_dual_atlas(r.dual);
+        let mut coder = RegionCoder::new(w, h, r.tiered).with_dual_atlas(r.dual).with_chroma_444(r.chroma_444);
         coder.atlases_ready(r.ready);
         r.coder = Some(coder);
         r.jobs.clear();
@@ -713,7 +727,7 @@ pub unsafe extern "C" fn uulan_hs_region_plan(
     };
     if let Some(r) = g.as_mut().filter(|_| !matches!(step, Step::Wait)) {
         r.planned += 1;
-        r.whole += matches!(&step, Step::Encode(job) if !job.region()) as u32;
+        r.whole += matches!(&step, Step::Encode(job) if job.atlas.is_none() && !job.ready()) as u32;
     }
     region_step(&c, g, step, capture_us, frame_id, out)
 }
@@ -752,7 +766,7 @@ unsafe fn region_step(
                 o[5 + 2 * i] = ch as u32;
             }
             o[8] = job.qp as u32;
-            o[9] = job.estimate as u32;
+            o[9] = job.estimate as u32 | (job.video as u32) << 1;
             if let Some(extra) = &job.second {
                 o[10..14].copy_from_slice(&[extra.size.0 as u32, extra.size.1 as u32, extra.kbps, extra.key as u32]);
             }
@@ -828,9 +842,9 @@ fn region_sent(c: &Ctx) {
 /// Blocks the viewer got blurred, sent again sharp from `cur` (the capture sent last), as
 /// `RegionCoder::refine`: returns and does as `uulan_hs_region_plan`.
 #[no_mangle]
-pub unsafe extern "C" fn uulan_hs_region_refine(id: u64, cur: *const UulanNv12, w: u16, h: u16, kbps: u32, frame_id: u32, out: *mut u32) -> u8 {
+pub unsafe extern "C" fn uulan_hs_region_refine(id: u64, cur: *const UulanBiPlanar, w: u16, h: u16, kbps: u32, frame_id: u32, out: *mut u32) -> u8 {
     let Some(c) = ctx(id) else { return 0 };
-    let Some(cur) = UulanNv12::view(cur, w, h) else { return 0 };
+    let Some(cur) = UulanBiPlanar::view(cur, w, h) else { return 0 };
     let mut g = c.regions.lock().unwrap();
     let Some(r) = g.as_mut() else { return 0 };
     let Some(coder) = r.coder.as_mut().filter(|c| c.size() == (w, h)) else { return 0 };
@@ -850,9 +864,9 @@ pub extern "C" fn uulan_hs_region_refine_due(id: u64) -> u64 {
 /// A plain picture handed to the encoder (out[9] of the plan): `cur` compared with `prev`, for
 /// what region updates would have sent.
 #[no_mangle]
-pub unsafe extern "C" fn uulan_hs_region_estimate(id: u64, prev: *const UulanNv12, cur: *const UulanNv12, w: u16, h: u16) {
+pub unsafe extern "C" fn uulan_hs_region_estimate(id: u64, prev: *const UulanBiPlanar, cur: *const UulanBiPlanar, w: u16, h: u16) {
     let Some(c) = ctx(id) else { return };
-    let (Some(prev), Some(cur)) = (UulanNv12::view(prev, w, h), UulanNv12::view(cur, w, h)) else { return };
+    let (Some(prev), Some(cur)) = (UulanBiPlanar::view(prev, w, h), UulanBiPlanar::view(cur, w, h)) else { return };
     let Some(tiered) = c.regions.lock().unwrap().as_ref().map(|r| r.tiered) else { return };
     let plan = host_regions::analyze(tiered, true, prev, cur);
     let mut g = c.regions.lock().unwrap();
@@ -863,17 +877,32 @@ pub unsafe extern "C" fn uulan_hs_region_estimate(id: u64, prev: *const UulanNv1
     }
 }
 
-/// Copies the changed blocks of `cur` into `atlas` (the planned atlas size).
+/// What the newest job sends of `cur`, as the NV12 picture its encoder takes: the changed blocks in an
+/// atlas (the `second`) of the planned size, or all of a 4:4:4 capture.
 #[no_mangle]
-pub unsafe extern "C" fn uulan_hs_region_pack(id: u64, cur: *const UulanNv12, w: u16, h: u16, atlas: *const UulanNv12, second: bool) -> bool {
+pub unsafe extern "C" fn uulan_hs_region_pack(id: u64, cur: *const UulanBiPlanar, w: u16, h: u16, out: *const UulanBiPlanar, second: bool) -> bool {
+    use uulan_core::regions::{halve, pack};
     let Some(c) = ctx(id) else { return false };
-    let g = c.regions.lock().unwrap();
-    let Some(Regions { coder: Some(coder), jobs, .. }) = g.as_ref() else { return false };
-    let Some(job) = jobs.back() else { return false };
-    let size = if second { job.second.as_ref().map(|p| p.size) } else { job.atlas };
-    let Some((aw, ah)) = size else { return false };
-    let (Some(cur), Some((y, ys, uv, uvs))) = (UulanNv12::view(cur, w, h), UulanNv12::planes(atlas, aw, ah)) else { return false };
-    coder.pack_part(job, second, cur, y, ys, uv, uvs)
+    let Some(cur) = UulanBiPlanar::view(cur, w, h) else { return false };
+    // Without the lock: the encoders' outputs need it too.
+    let plan = {
+        let g = c.regions.lock().unwrap();
+        let Some(Regions { coder: Some(coder), jobs, .. }) = g.as_ref() else { return false };
+        let Some(job) = jobs.back() else { return false };
+        if job.atlas.is_none() {
+            None
+        } else {
+            let Some(plan) = coder.part(job, second) else { return false };
+            Some(plan)
+        }
+    };
+    let Some((aw, ah)) = plan.as_ref().map_or(Some((w, h)), |p| p.dimensions(w, h)) else { return false };
+    let Some(out) = UulanBiPlanar::planes(out, aw, ah) else { return false };
+    match plan {
+        Some(plan) => pack(&plan, cur, out),
+        None => halve(cur, out),
+    }
+    .is_some()
 }
 
 /// The atlas encoder couldn't be opened (or packed): the picture goes to the full-size encoder

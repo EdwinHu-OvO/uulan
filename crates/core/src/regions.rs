@@ -1,7 +1,7 @@
 //! HEVC region updates (HEVC 局部更新, UHR2): the host sends only the parts of the screen that
 //! changed, and the viewer keeps the whole picture (its canvas) and pastes them in.
 //!
-//! The host compares each capture with the one before (the original NV12, never the lossy HEVC
+//! The host compares each capture with the one before (the original pixels, never the lossy HEVC
 //! reference pictures) in 32 px blocks, then refines the changed ones to 8 or 16 px. Blocks that
 //! moved (a scroll, a dragged window) are copied on the viewer's canvas (`moves`), also where the
 //! system's dithering came out another way at the new place ([`analyze_near`]); the rest are
@@ -9,9 +9,18 @@
 //! A caret or a few glyphs go uncompressed in the packet (LZ4, `Inline`); too many changes go as
 //! a full-size HEVC picture of which only the changed blocks are pasted (`Masked`).
 //!
+//! 4:4:4 (`CAP_444`) is a matter of the two ends only: how the host puts pixels into a picture
+//! ([`put`]), and how the viewer pastes them. Every picture in between is the NV12 one it is in 4:2:0,
+//! from the same encoders to the same decoders, so routes, atlas sizes and rate control know nothing
+//! of it. Such an atlas (or inline row) has one of two layouts (`Plan::packed_444`): full chroma
+//! while there is room for it, twice as tall (the luma plane has Y in its upper half and Cr in its
+//! lower, the chroma plane a byte of Cb per pixel), or plain 4:2:0. Whole pictures are 4:2:0. What went
+//! without its full chroma is sent again with it like any other blurred block (the host's refinement).
+//!
 //! Wire format of a region packet (a video frame with `VIDEO_F_REGION`), little endian:
 //! `"UHR2"`, base frame id u32, canvas w u16, h u16, moves u16, copies u16, route u8,
-//! flags u8 (bit 0: the atlas picture is an IDR, bits 1-3: atlas tier 1..=7), then
+//! flags u8 (bit 0: the atlas picture is an IDR, bits 1-3: atlas tier 1..=7, bit 4: the atlas or
+//! inline row is packed 4:4:4; the places in it are in its upper half), then
 //! moves + copies × (src x u16, src y u16, dst x, y, w, h u16), then the payload: one HEVC access
 //! unit (atlas, masked) or the LZ4 block (inline). The frame id is always base + 1.
 //! UHR3 adds a second, smaller atlas to a single atomic update. After the flags: number of
@@ -22,7 +31,6 @@ use crate::proto::{Reader, Writer};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_vendor = "apple")]
 use std::sync::Mutex;
 
 /// Hello stream-capability bits (see `net::hello`): region updates, and in seven atlas sizes.
@@ -30,6 +38,9 @@ pub const CAP_REGIONS: u32 = 8;
 pub const CAP_TIERS: u32 = 16;
 /// Two independent HEVC atlas streams in a single frame. Requires both bits above.
 pub const CAP_DUAL_ATLAS: u32 = 32;
+/// A 4:4:4 canvas, and atlases with full chroma (`Plan::packed_444`). Requires the first two bits.
+/// (Bits 6 to 8 were other layouts, never released.)
+pub const CAP_444: u32 = 1 << 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
@@ -117,6 +128,8 @@ pub struct Plan {
     pub copies: Vec<Move>,
     /// Some of the moves are not exact ([`analyze_near`]).
     pub near: bool,
+    /// The atlas picture (or inline row) has full chroma: see the module's docs.
+    pub packed_444: bool,
 }
 
 impl Plan {
@@ -127,15 +140,27 @@ impl Plan {
             moves: vec![],
             copies: vec![],
             near: false,
+            packed_444: false,
         }
     }
 
+    /// A whole picture of a `w`×`h` canvas, as an update of all of it.
+    pub fn all(w: u16, h: u16) -> Self {
+        let dst = Rect { x: 0, y: 0, w, h };
+        Self { tier: Some(0), copies: vec![Move { src_x: 0, src_y: 0, dst }], ..Self::plain(Route::Masked) }
+    }
+
+    /// The atlas picture's size.
     pub fn dimensions(&self, w: u16, h: u16) -> Option<(u16, u16)> {
         match self.tier {
             None => Some(atlas_size(w, h)),
             Some(0) => None,
             Some(n) => TIERS.get(n as usize - 1).copied(),
         }
+    }
+
+    fn flags(&self) -> u8 {
+        self.tier.unwrap_or(0) << 1 | (self.packed_444 as u8) << 4
     }
 
     /// The packet's header. The encoder's side sets bit 0 of byte 17 for an IDR atlas picture
@@ -166,10 +191,10 @@ impl Plan {
         .u16(self.moves.len() as u16)
         .u16(nc as u16)
         .u8(self.route as u8)
-        .u8(self.tier.unwrap_or(0) << 1);
+        .u8(self.flags());
         if let Some(p) = other {
             out.u16(self.copies.len() as u16)
-                .u8(p.tier.unwrap_or(0) << 1)
+                .u8(p.flags())
                 .u8(0)
                 .u32(0);
         }
@@ -181,11 +206,21 @@ impl Plan {
     }
 }
 
+/// The part of a `size` picture the copies' places are in.
+fn room((w, h): (u16, u16), packed_444: bool) -> (u16, u16) {
+    (w, if packed_444 { h / 2 } else { h })
+}
+
 /// Each side of a paired update must start with an Annex B NAL and its two-byte HEVC header.
 pub fn has_nal_header(au: &[u8]) -> bool {
     au.strip_prefix(&[0, 0, 0, 1])
         .or_else(|| au.strip_prefix(&[0, 0, 1]))
         .is_some_and(|nal| nal.len() >= 2)
+}
+
+/// `packet` carries a picture of the whole canvas' size: it takes as long to decode as a plain one.
+pub fn masked(packet: &[u8]) -> bool {
+    packet.get(16) == Some(&(Route::Masked as u8))
 }
 
 pub struct SecondAtlas<'a> {
@@ -252,16 +287,18 @@ impl<'a> Update<'a> {
             5 if nc != 0 && bytes.len() <= 4096 => Route::Inline,
             _ => return None,
         };
-        let flags = r.u8()?;
-        let intra = flags & 1 != 0;
-        let tier = flags >> 1;
+        // IDR, tier, packed 4:4:4.
+        let flags = |f: u8| (f < 32).then_some((f & 1 != 0, f >> 1 & 7, f & 16 != 0));
+        let (intra, tier, packed_444) = flags(r.u8()?)?;
         if (intra && !matches!(route, Route::Atlas | Route::Masked))
             || ((tier != 0) != (tiered && route == Route::Atlas))
+            || (packed_444 && !(tiered && matches!(route, Route::Atlas | Route::Inline)))
         {
             return None;
         }
         let mut plan = Plan::plain(route);
         plan.tier = tiered.then_some(tier);
+        plan.packed_444 = packed_444;
         let (aw, ah) = if route == Route::Atlas {
             let dims = plan.dimensions(w, h)?;
             if tiered && dims.0 as u32 * dims.1 as u32 >= w as u32 * h as u32 {
@@ -274,13 +311,13 @@ impl<'a> Update<'a> {
         let mut first_len = 0;
         let mut second = if dual {
             let first_copies = r.u16()? as usize;
-            let flags = r.u8()?;
-            let t = flags >> 1;
+            let (intra, t, packed) = flags(r.u8()?)?;
             if route != Route::Atlas
                 || first_copies == 0
                 || first_copies >= nc
                 || t == 0
                 || t >= tier
+                || packed != packed_444
                 || r.u8()? != 0
             {
                 return None;
@@ -294,7 +331,7 @@ impl<'a> Update<'a> {
                 first_copies,
                 tier: t,
                 size,
-                intra: flags & 1 != 0,
+                intra,
                 data: &[],
             })
         } else {
@@ -310,9 +347,9 @@ impl<'a> Update<'a> {
             let atlas = i >= nm && matches!(route, Route::Atlas | Route::Inline);
             let (sw, sh) = if let Some(extra) = second.as_ref().filter(|s| i >= nm + s.first_copies)
             {
-                extra.size
+                room(extra.size, packed_444)
             } else if atlas {
-                (aw, if route == Route::Inline { 32 } else { ah })
+                if route == Route::Inline { (aw, 32) } else { room((aw, ah), packed_444) }
             } else {
                 (w, h)
             };
@@ -390,24 +427,30 @@ enum Match {
     Near,
 }
 
-/// How the samples of a block differ from those it came from: sum of the differences, and of those
-/// upwards.
+/// How the samples of a block differ from those it came from.
 ///
 /// macOS dithers what it puts together for the display, by the place on the screen: a window's
 /// pixels come out another way wherever it is moved (about one in 15 by 1, few by 2 or 3), and
 /// hardly a block would be found to have moved. Nobody sees that; but a fade adds up over
 /// many moves, so each difference is small, not all of the block differs, and as much of it up as
 /// down.
-#[derive(Default)]
 struct Noise {
+    most: u8,
     sum: u32,
     up: u32,
 }
 
 /// The most one sample differs by.
 const NOISE_MOST: u8 = 3;
+/// The chroma of a single pixel (4:2:0 has the mean of four): a strong colour's R, G or B is next to
+/// nothing, where a step on the display is several in the picture.
+const NOISE_MOST_444: u8 = 6;
 
 impl Noise {
+    fn new(most: u8) -> Self {
+        Self { most, sum: 0, up: 0 }
+    }
+
     /// A row's. False: more than dithering.
     #[inline(always)]
     fn add(&mut self, a: &[u8], b: &[u8]) -> bool {
@@ -420,7 +463,7 @@ impl Noise {
         }
         self.sum += sum;
         self.up += up;
-        most <= NOISE_MOST
+        most <= self.most
     }
 
     /// Whether that of `n` samples is dithering.
@@ -430,8 +473,10 @@ impl Noise {
     }
 }
 
+/// A captured picture: 8-bit luma, and interleaved CbCr for every 2×2 pixels (NV12) or every one (444v).
 #[derive(Clone, Copy)]
-pub struct Nv12<'a> {
+pub struct BiPlanar<'a> {
+    chroma_444: bool,
     y: &'a [u8],
     uv: &'a [u8],
     ys: usize,
@@ -448,16 +493,18 @@ pub fn span(w: usize, rows: usize, stride: usize) -> Option<usize> {
     (size <= isize::MAX as usize).then_some(size)
 }
 
-impl<'a> Nv12<'a> {
-    pub fn new(y: &'a [u8], ys: usize, uv: &'a [u8], uvs: usize, w: u16, h: u16) -> Option<Self> {
+impl<'a> BiPlanar<'a> {
+    pub fn new(y: &'a [u8], ys: usize, uv: &'a [u8], uvs: usize, w: u16, h: u16, chroma_444: bool) -> Option<Self> {
         let (width, height) = (w as usize, h as usize);
+        let (bytes, rows) = Self::chroma_size(width, height, chroma_444);
         if !valid_size(w, h)
             || y.len() < span(width, height, ys)?
-            || uv.len() < span(width, height / 2, uvs)?
+            || uv.len() < span(bytes, rows, uvs)?
         {
             return None;
         }
         Some(Self {
+            chroma_444,
             y,
             uv,
             ys,
@@ -465,6 +512,11 @@ impl<'a> Nv12<'a> {
             width,
             height,
         })
+    }
+
+    /// The bytes of a row of the chroma plane, and its rows.
+    pub fn chroma_size(width: usize, height: usize, chroma_444: bool) -> (usize, usize) {
+        if chroma_444 { (2 * width, height) } else { (width, height / 2) }
     }
 
     /// Whether `dst` came from (`sx`, `sy`) of `prev`: exactly, or (`near`) but for dithering.
@@ -478,17 +530,18 @@ impl<'a> Nv12<'a> {
         );
         // For odd displacements only reuse pixels with invariant chroma across
         // the shifted sample boundary. Otherwise send new chroma in the atlas.
-        if sx + w + (sx & 1) > self.width || sy + h + (sy & 1) > self.height {
+        let shared = !self.chroma_444 as usize;
+        if sx + w + (sx & shared) > self.width || sy + h + (sy & shared) > self.height {
             return None;
         }
-        let (mut luma, mut chroma) = (Noise::default(), Noise::default());
+        let most = if self.chroma_444 { NOISE_MOST_444 } else { NOISE_MOST };
+        let (mut luma, mut chroma) = (Noise::new(NOISE_MOST), Noise::new(most));
         let equal = |a: &[u8], b: &[u8], noise: &mut Noise| {
-            let same = if w == BLOCK { a[..BLOCK] == b[..BLOCK] } else { a[..w] == b[..w] };
-            same || near
-                && match (a.first_chunk::<BLOCK>(), b.first_chunk::<BLOCK>()) {
-                    (Some(a), Some(b)) if w == BLOCK => noise.add(a, b),
-                    _ => noise.add(&a[..w], &b[..w]),
-                }
+            // (What was dithered hardly has two equal rows.)
+            match (a.first_chunk::<BLOCK>(), b.first_chunk::<BLOCK>()) {
+                (Some(a), Some(b)) if w == BLOCK => if near { noise.add(a, b) } else { a == b },
+                _ => if near { noise.add(&a[..w], &b[..w]) } else { a[..w] == b[..w] },
+            }
         };
         for row in 0..h {
             if !equal(
@@ -502,11 +555,21 @@ impl<'a> Nv12<'a> {
         if !luma.dithering(w * h) {
             return None;
         }
-        for row in 0..h / 2 {
+        let (bytes, rows) = Self::chroma_size(w, h, self.chroma_444);
+        for row in 0..rows {
+            if self.chroma_444 {
+                // As wide as two rows of luma.
+                let cur = &self.uv[(y + row) * self.uvs + 2 * x..];
+                let from = &prev.uv[(sy + row) * prev.uvs + 2 * sx..];
+                if !equal(cur, from, &mut chroma) || !equal(&cur[w..], &from[w..], &mut chroma) {
+                    return None;
+                }
+                continue;
+            }
             let cur = &self.uv[(y / 2 + row) * self.uvs + x..];
             let start = (sy / 2 + row) * prev.uvs + (sx & !1);
             // (The sample next to the one taken counts for the limit on each pixel only.)
-            let mut other = Noise::default();
+            let mut other = Noise::new(NOISE_MOST);
             if !equal(cur, &prev.uv[start..], &mut chroma) {
                 return None;
             }
@@ -520,7 +583,7 @@ impl<'a> Nv12<'a> {
                 }
             }
         }
-        chroma.dithering(w * h / 2).then_some(match luma.sum + chroma.sum {
+        chroma.dithering(bytes * rows).then_some(match luma.sum + chroma.sum {
             0 => Match::Exact,
             _ => Match::Near,
         })
@@ -597,9 +660,10 @@ fn edges(p: &[u8; 9]) -> u64 {
 /// The 32 px blocks that changed, in raster order. Compared a row of the picture at a time, as it
 /// lies in memory, without the blocks already known to differ: most of the time is reading the
 /// pictures.
-fn changed(prev: Nv12, cur: Nv12) -> Vec<Rect> {
+fn changed(prev: BiPlanar, cur: BiPlanar) -> Vec<Rect> {
     let (w, h) = (cur.width, cur.height);
-    let mark = |a: &[u8], b: &[u8], differ: &mut [bool]| {
+    // `block` bytes of a row are a block's.
+    let mark = |a: &[u8], b: &[u8], block: usize, differ: &mut [bool]| {
         let mut i = 0;
         while i < differ.len() {
             if differ[i] {
@@ -607,10 +671,10 @@ fn changed(prev: Nv12, cur: Nv12) -> Vec<Rect> {
                 continue;
             }
             let end = differ[i..].iter().position(|&d| d).map_or(differ.len(), |n| i + n);
-            let bytes = i * BLOCK..(end * BLOCK).min(w);
+            let bytes = i * block..(end * block).min(a.len());
             let (a, b) = (&a[bytes.clone()], &b[bytes]);
             if a != b {
-                for ((a, b), d) in a.chunks(BLOCK).zip(b.chunks(BLOCK)).zip(&mut differ[i..end]) {
+                for ((a, b), d) in a.chunks(block).zip(b.chunks(block)).zip(&mut differ[i..end]) {
                     *d = a != b;
                 }
             }
@@ -627,13 +691,17 @@ fn changed(prev: Nv12, cur: Nv12) -> Vec<Rect> {
                 mark(
                     &cur.y[row * cur.ys..][..w],
                     &prev.y[row * prev.ys..][..w],
+                    BLOCK,
                     &mut differ,
                 );
             }
-            for row in y / 2..end / 2 {
+            let chroma = |rows| BiPlanar::chroma_size(w, rows, cur.chroma_444);
+            let (bytes, below) = chroma(end);
+            for row in chroma(y).1..below {
                 mark(
-                    &cur.uv[row * cur.uvs..][..w],
-                    &prev.uv[row * prev.uvs..][..w],
+                    &cur.uv[row * cur.uvs..][..bytes],
+                    &prev.uv[row * prev.uvs..][..bytes],
+                    bytes / w * BLOCK,
                     &mut differ,
                 );
             }
@@ -680,11 +748,11 @@ const NEAR_SAMPLES: usize = 1024;
 // they move.
 //
 // `near`: a sample's content is where it gets lighter or darker, which dithering leaves alone.
-fn motion(prev: Nv12, cur: Nv12, dirty: &[Rect], near: bool) -> Vec<(i32, i32)> {
+fn motion(prev: BiPlanar, cur: BiPlanar, dirty: &[Rect], near: bool) -> Vec<(i32, i32)> {
     if dirty.len() < 48 {
         return Vec::new();
     }
-    let hash = |image: Nv12, x: usize, y: usize| {
+    let hash = |image: BiPlanar, x: usize, y: usize| {
         if near {
             let at = |dy: usize, dx: usize| {
                 let start = (y + dy) * image.ys + x + dx;
@@ -721,7 +789,7 @@ fn motion(prev: Nv12, cur: Nv12, dirty: &[Rect], near: bool) -> Vec<(i32, i32)> 
         let b = py * prev.ys + px;
         let same = |row: usize| {
             let (a, b) = (&cur.y[a + row * cur.ys..][..16], &prev.y[b + row * prev.ys..][..16]);
-            a == b || near && Noise::default().add(a, b)
+            a == b || near && Noise::new(NOISE_MOST).add(a, b)
         };
         (same(0) && same(1) && same(7)).then_some(d)
     };
@@ -1085,22 +1153,22 @@ fn place(mut pending: Vec<Rect>, slots: &[(u16, u16)]) -> Option<Vec<(usize, Mov
     Some(out)
 }
 
-pub fn analyze(prev: Nv12, cur: Nv12) -> Option<Plan> {
+pub fn analyze(prev: BiPlanar, cur: BiPlanar) -> Option<Plan> {
     plan_regions(prev, cur, false, false)
 }
 
-pub fn analyze_tiered(prev: Nv12, cur: Nv12) -> Option<Plan> {
+pub fn analyze_tiered(prev: BiPlanar, cur: BiPlanar) -> Option<Plan> {
     plan_regions(prev, cur, true, false)
 }
 
 /// [`analyze_tiered`], but what moved may differ by the system's dithering (`Plan::near`): the
 /// viewer gets the pixels as they were, for the caller to send again some time.
-pub fn analyze_near(prev: Nv12, cur: Nv12) -> Option<Plan> {
+pub fn analyze_near(prev: BiPlanar, cur: BiPlanar) -> Option<Plan> {
     plan_regions(prev, cur, true, true)
 }
 
-fn plan_regions(prev: Nv12, cur: Nv12, tiered: bool, near: bool) -> Option<Plan> {
-    if (prev.width, prev.height) != (cur.width, cur.height) {
+fn plan_regions(prev: BiPlanar, cur: BiPlanar, tiered: bool, near: bool) -> Option<Plan> {
+    if (prev.width, prev.height, prev.chroma_444) != (cur.width, cur.height, cur.chroma_444) {
         return None;
     }
     let (w, h) = (cur.width, cur.height);
@@ -1147,6 +1215,10 @@ fn plan_regions(prev: Nv12, cur: Nv12, tiered: bool, near: bool) -> Option<Plan>
     if dirty.is_empty() {
         return Some(bounded(plan));
     }
+
+    // Full chroma takes twice the pixels: while that is a small part of what a whole picture would
+    // take the encoder.
+    let full_chroma = if cur.chroma_444 && tiered { w * h / FULL_CHROMA_SHARE } else { 0 };
 
     // Scan the screen once at 32px. Refine only the unaccounted fringe,
     // including stationary edits. Keep a coarse plan if fine-grained masks
@@ -1223,7 +1295,7 @@ fn plan_regions(prev: Nv12, cur: Nv12, tiered: bool, near: bool) -> Option<Plan>
         let original = plan.moves.len();
         plan.moves.extend(extra);
         plan.near = inexact.load(Ordering::Relaxed);
-        let refined = layout(&fringe, grid, w, h, plan);
+        let refined = layout(&fringe, grid, w, h, plan, full_chroma);
         if !tiered || refined.copies.len() + refined.moves.len() <= 768 {
             return Some(bounded(refined));
         }
@@ -1231,16 +1303,29 @@ fn plan_regions(prev: Nv12, cur: Nv12, tiered: bool, near: bool) -> Option<Plan>
         plan.moves.truncate(original);
         plan.copies.clear();
     }
-    Some(bounded(layout(&dirty, BLOCK, w, h, plan)))
+    Some(bounded(layout(&dirty, BLOCK, w, h, plan, full_chroma)))
 }
+
+/// Changes go in atlases with full chroma if those take at most this part of the canvas' pixels
+/// (the blocks fill half an atlas at most).
+const FULL_CHROMA_SHARE: usize = 4;
 
 /// An atlas picture's plan (UHR2) sending `blocks` again as they are now: 8 px blocks of the
 /// canvas, in raster order, that the viewer got blurred and that have stopped changing (the
-/// host's refinement). Not an atlas route if they don't fit one.
-pub fn refinement(blocks: &[Rect], w: u16, h: u16) -> Plan {
+/// host's refinement). Not an atlas route if they don't fit one ([`refinement_blocks`]).
+pub fn refinement(blocks: &[Rect], w: u16, h: u16, chroma_444: bool) -> Plan {
     let mut plan = Plan::plain(Route::Moves);
     plan.tier = Some(0);
-    bounded(layout(blocks, 8, w as usize, h as usize, plan))
+    let canvas = w as usize * h as usize;
+    let plan = layout(blocks, 8, w as usize, h as usize, plan, if chroma_444 { canvas - 1 } else { 0 });
+    bounded(plan)
+}
+
+/// So many blocks fit any [`refinement`] of a `w`×`h` canvas.
+pub fn refinement_blocks(w: u16, h: u16, chroma_444: bool) -> usize {
+    let area = |&(w, h): &(u16, u16)| w as usize * h as usize;
+    let most = TIERS.iter().map(area).filter(|&a| a < w as usize * h as usize).max().unwrap_or(0);
+    most / if chroma_444 { 128 } else { 64 }
 }
 
 fn bounded(plan: Plan) -> Plan {
@@ -1251,25 +1336,32 @@ fn bounded(plan: Plan) -> Plan {
     }
 }
 
-fn layout(dirty: &[Rect], block: usize, w: usize, h: usize, mut plan: Plan) -> Plan {
+/// The copies of `plan`, in the smallest atlas they fit: one with full chroma of at most `full_chroma`
+/// pixels, or else one without.
+fn layout(dirty: &[Rect], block: usize, w: usize, h: usize, mut plan: Plan, full_chroma: usize) -> Plan {
     if dirty.is_empty() {
         return plan;
     }
     if dirty.len() == w.div_ceil(block) * h.div_ceil(block) {
         return Plan::plain(Route::Full);
     }
-    let fits = |(aw, ah): (u16, u16)| {
+    let fits = |(aw, ah): (u16, u16), packed: bool| {
         let pixels = aw as usize * ah as usize;
-        pixels < w * h && dirty.len() <= pixels / (block * block)
+        pixels < w * h
+            && (!packed || pixels <= full_chroma)
+            && dirty.len() <= pixels / (block * block) >> packed as u32
     };
     let tiered = plan.tier.is_some();
     let size = if tiered {
-        let choice = TIERS.iter().position(|&s| fits(s));
-        plan.tier = Some(choice.map_or(0, |i| i as u8 + 1));
-        choice.map(|i| TIERS[i])
+        let choice = [true, false]
+            .into_iter()
+            .find_map(|packed| Some((packed, TIERS.iter().position(|&s| fits(s, packed))?)));
+        plan.tier = Some(choice.map_or(0, |(_, i)| i as u8 + 1));
+        plan.packed_444 = choice.is_some_and(|(packed, _)| packed);
+        choice.map(|(packed, i)| room(TIERS[i], packed))
     } else {
         let legacy = atlas_size(w as u16, h as u16);
-        fits(legacy).then_some(legacy)
+        fits(legacy, false).then_some(legacy)
     };
     plan.route = if size.is_some() {
         Route::Atlas
@@ -1313,6 +1405,7 @@ pub fn paired_atlases(plan: &Plan, w: u16, h: u16) -> Option<[Plan; 2]> {
         return None;
     }
     let area = |(w, h): (u16, u16)| w as usize * h as usize;
+    let packed_444 = plan.packed_444;
     let single = area(plan.dimensions(w, h).unwrap_or((w, h)));
     // On small updates the cost of an extra encoder and decoder dominates the padding.
     if single < area(TIERS[3]) {
@@ -1322,7 +1415,8 @@ pub fn paired_atlases(plan: &Plan, w: u16, h: u16) -> Option<[Plan; 2]> {
         .copies
         .iter()
         .map(|m| m.dst.w.div_ceil(8) as usize * m.dst.h.div_ceil(8) as usize * 64)
-        .sum();
+        .sum::<usize>()
+        << packed_444 as u32;
     let mut best = None;
     for (i, &large) in TIERS.iter().enumerate() {
         if area(large) >= needed {
@@ -1345,12 +1439,13 @@ pub fn paired_atlases(plan: &Plan, w: u16, h: u16) -> Option<[Plan; 2]> {
         moves: vec![],
         copies: vec![],
         near: false,
+        packed_444,
     };
     let mut pair = [atlas(i), atlas(j)];
     // Undo the single atlas's wrapping. No pixels are read here.
     let mut dirty: Vec<_> = plan.copies.iter().map(|m| m.dst).collect();
     dirty.sort_unstable_by_key(|r| (r.y, r.x));
-    for (part, copy) in place(joined(dirty.into_iter()), &[TIERS[i], TIERS[j]])? {
+    for (part, copy) in place(joined(dirty.into_iter()), &[room(TIERS[i], packed_444), room(TIERS[j], packed_444)])? {
         pair[part].copies.push(copy);
     }
     let count = pair[0].copies.len() + pair[1].copies.len();
@@ -1361,56 +1456,122 @@ pub fn paired_atlases(plan: &Plan, w: u16, h: u16) -> Option<[Plan; 2]> {
     Some(pair)
 }
 
-/// Scatter the changed input blocks into a single tightly budgeted HEVC picture.
-/// Neutral padding avoids exposing stale IOSurface contents, including on an IDR.
-pub fn pack(
-    plan: &Plan,
-    image: Nv12,
-    y: &mut [u8],
-    ys: usize,
-    uv: &mut [u8],
-    uvs: usize,
-) -> Option<()> {
-    let (aw, ah) = plan.dimensions(image.width as u16, image.height as u16)?;
-    if plan.route != Route::Atlas
-        || y.len() < span(aw as usize, ah as usize, ys)?
-        || uv.len() < span(aw as usize, ah as usize / 2, uvs)?
+/// The planes of an NV12 picture to be encoded, and their strides.
+pub struct Planes<'a> {
+    pub y: &'a mut [u8],
+    pub ys: usize,
+    pub uv: &'a mut [u8],
+    pub uvs: usize,
+}
+
+/// The pixels `m.dst` of `image` at (`m.src_x`, `m.src_y`) of the picture `out`: as 4:2:0, or with full
+/// chroma if `cr` is where the Cr half of the luma plane starts (a row). The only place where the
+/// two formats differ for the host.
+fn put(image: BiPlanar, m: &Move, out: &mut Planes, cr: Option<usize>) {
+    let (w, h) = (m.dst.w as usize, m.dst.h as usize);
+    let (x, y) = (m.dst.x as usize, m.dst.y as usize);
+    let (to_x, to_y) = (m.src_x as usize, m.src_y as usize);
+    for row in 0..h {
+        let to = (to_y + row) * out.ys + to_x;
+        out.y[to..to + w].copy_from_slice(&image.y[(y + row) * image.ys + x..][..w]);
+    }
+    let (bytes, rows) = BiPlanar::chroma_size(w, h, image.chroma_444);
+    let chroma = |row: usize| {
+        let (x, y) = BiPlanar::chroma_size(x, y, image.chroma_444);
+        &image.uv[(y + row) * image.uvs + x..][..bytes]
+    };
+    match cr {
+        Some(cr) => {
+            for row in 0..rows {
+                let (cb, cr) = (
+                    &mut out.uv[(to_y + row) * out.uvs + to_x..][..w],
+                    &mut out.y[(cr + to_y + row) * out.ys + to_x..][..w],
+                );
+                for ((pair, cb), cr) in chroma(row).chunks_exact(2).zip(cb).zip(cr) {
+                    (*cb, *cr) = (pair[0], pair[1]);
+                }
+            }
+        }
+        None => {
+            for row in 0..h / 2 {
+                let to = &mut out.uv[(to_y / 2 + row) * out.uvs + to_x..][..w];
+                if !image.chroma_444 {
+                    to.copy_from_slice(chroma(row));
+                    continue;
+                }
+                let (a, b) = (chroma(2 * row), chroma(2 * row + 1));
+                for ((to, a), b) in to.chunks_exact_mut(2).zip(a.chunks_exact(4)).zip(b.chunks_exact(4)) {
+                    let mean = |i: usize| ((a[i] as u16 + a[i + 2] as u16 + b[i] as u16 + b[i + 2] as u16 + 2) / 4) as u8;
+                    (to[0], to[1]) = (mean(0), mean(1));
+                }
+            }
+        }
+    }
+}
+
+/// Every copy of `plan` in the `size` picture `out`. Neutral padding avoids exposing stale IOSurface
+/// contents, including on an IDR.
+fn scatter(plan: &Plan, image: BiPlanar, (aw, ah): (u16, u16), out: &mut Planes) -> Option<()> {
+    if plan.packed_444 && !image.chroma_444
+        || out.y.len() < span(aw as usize, ah as usize, out.ys)?
+        || out.uv.len() < span(aw as usize, ah as usize / 2, out.uvs)?
     {
         return None;
     }
-    y.fill(16);
-    uv.fill(128);
+    let (aw, rows) = room((aw, ah), plan.packed_444);
+    let cr = plan.packed_444.then_some(rows as usize);
+    let (luma, rest) = out.y.split_at_mut(cr.map_or(out.y.len(), |row| row * out.ys));
+    luma.fill(16);
+    rest.fill(128);
+    out.uv.fill(128);
     for m in &plan.copies {
-        let r = m.dst;
-        if !r.valid(image.width as u16, image.height as u16)
-            || !(Rect {
-                x: m.src_x,
-                y: m.src_y,
-                ..r
-            })
-            .valid(aw, ah)
-        {
+        let src = Rect { x: m.src_x, y: m.src_y, ..m.dst };
+        if !m.dst.valid(image.width as u16, image.height as u16) || !src.valid(aw, rows) {
             return None;
         }
-        let w = r.w as usize;
-        for row in 0..r.h as usize {
-            let from = (r.y as usize + row) * image.ys + r.x as usize;
-            let to = (m.src_y as usize + row) * ys + m.src_x as usize;
-            y[to..to + w].copy_from_slice(&image.y[from..from + w]);
-        }
-        for row in 0..r.h as usize / 2 {
-            let from = (r.y as usize / 2 + row) * image.uvs + r.x as usize;
-            let to = (m.src_y as usize / 2 + row) * uvs + m.src_x as usize;
-            uv[to..to + w].copy_from_slice(&image.uv[from..from + w]);
-        }
+        put(image, m, out, cr);
     }
     Some(())
 }
 
+/// Scatter the changed input blocks into a single tightly budgeted HEVC picture.
+pub fn pack(plan: &Plan, image: BiPlanar, mut out: Planes) -> Option<()> {
+    let size = plan.dimensions(image.width as u16, image.height as u16)?;
+    (plan.route == Route::Atlas).then_some(())?;
+    scatter(plan, image, size, &mut out)
+}
+
+/// The whole of a 4:4:4 picture as 4:2:0, for the full-size encoder.
+pub fn halve(image: BiPlanar, out: Planes) -> Option<()> {
+    let (w, h) = (image.width, image.height);
+    if out.y.len() < span(w, h, out.ys)? || out.uv.len() < span(w, h / 2, out.uvs)? {
+        return None;
+    }
+    let (ys, uvs) = (out.ys, out.uvs);
+    let bands = out.y.chunks_mut(BLOCK * ys).zip(out.uv.chunks_mut(BLOCK / 2 * uvs)).take(h.div_ceil(BLOCK));
+    let bands: Vec<_> = bands.map(|b| Mutex::new(Some(b))).collect();
+    split(bands.len(), |part| {
+        for i in part {
+            let (y, uv) = bands[i].lock().unwrap().take().unwrap();
+            let top = i * BLOCK;
+            let dst = Rect { x: 0, y: top as u16, w: w as u16, h: BLOCK.min(h - top) as u16 };
+            put(image, &Move { src_x: 0, src_y: 0, dst }, &mut Planes { y, ys, uv, uvs }, None);
+        }
+    });
+    Some(())
+}
+
+/// An inline row as an NV12 picture: `w` × this.
+fn inline_rows(packed_444: bool) -> u16 {
+    if packed_444 { 64 } else { 32 }
+}
+
 /// A caret or a few text glyphs need no hardware encode. Try exactly one atlas
-/// row, bounded to 4 KiB on the wire. Never queue a series of raw rectangles.
-pub fn inline(plan: &Plan, image: Nv12, base: u32) -> Option<Vec<u8>> {
+/// row, bounded to 4 KiB on the wire. Never queue a series of raw rectangles. These are exact: not
+/// for blocks whose chroma the atlas would halve.
+pub fn inline(plan: &Plan, image: BiPlanar, base: u32) -> Option<Vec<u8>> {
     if plan.route != Route::Atlas
+        || plan.packed_444 != image.chroma_444
         || plan
             .copies
             .iter()
@@ -1423,42 +1584,30 @@ pub fn inline(plan: &Plan, image: Nv12, base: u32) -> Option<Vec<u8>> {
     if header.len() >= 4096 {
         return None;
     }
-    let stride = atlas_size(w, h).0 as usize;
-    let mut row = vec![128; stride * 48];
-    row[..stride * 32].fill(16);
-    for m in &plan.copies {
-        let d = m.dst;
-        if !d.valid(w, h) || m.src_x as usize + d.w as usize > stride {
-            return None;
-        }
-        for (plane, pitch, offset, div) in [
-            (image.y, image.ys, 0, 1),
-            (image.uv, image.uvs, stride * 32, 2),
-        ] {
-            for i in 0..d.h as usize / div {
-                let start = (d.y as usize / div + i) * pitch + d.x as usize;
-                let dst = offset + (m.src_y as usize / div + i) * stride + m.src_x as usize;
-                row[dst..dst + d.w as usize].copy_from_slice(&plane[start..start + d.w as usize]);
-            }
-        }
-    }
+    let size = (atlas_size(w, h).0, inline_rows(plan.packed_444));
+    let (stride, rows) = (size.0 as usize, size.1 as usize);
+    let mut row = vec![0; stride * rows * 3 / 2];
+    let (y, uv) = row.split_at_mut(stride * rows);
+    scatter(plan, image, size, &mut Planes { y, ys: stride, uv, uvs: stride })?;
     let compressed = lz4_flex::block::compress(&row);
     if header.len() + compressed.len() > 4096 {
         return None;
     }
     header[16] = Route::Inline as u8;
-    header[17] = 0;
+    header[17] &= 16;
     header.extend_from_slice(&compressed);
     Some(header)
 }
 
-pub fn unpack_inline(bytes: &[u8], w: u16, h: u16) -> Option<Vec<u8>> {
+/// An inline packet's NV12 picture, and its size.
+pub fn unpack_inline(bytes: &[u8], w: u16, h: u16, packed_444: bool) -> Option<(Vec<u8>, (u16, u16))> {
     if bytes.len() > 4096 {
         return None;
     }
-    let mut row = vec![0; atlas_size(w, h).0 as usize * 48];
+    let size = (atlas_size(w, h).0, inline_rows(packed_444));
+    let mut row = vec![0; size.0 as usize * size.1 as usize * 3 / 2];
     let n = lz4_flex::block::decompress_into(bytes, &mut row).ok()?;
-    (n == row.len()).then_some(row)
+    (n == row.len()).then_some((row, size))
 }
 
 #[cfg(test)]

@@ -25,8 +25,8 @@ impl Image {
         }
     }
 
-    fn view(&self) -> Nv12<'_> {
-        Nv12::new(&self.y, W, &self.uv, W, W as u16, H as u16).unwrap()
+    fn view(&self) -> BiPlanar<'_> {
+        BiPlanar::new(&self.y, W, &self.uv, W, W as u16, H as u16, false).unwrap()
     }
 }
 
@@ -38,6 +38,11 @@ fn regions_coder() -> RegionCoder {
     c.chooser.plain = Some(Plain { rate: 1 << 32, then: 0, cost: ATLAS_COST_START, every: 1000 });
     c.chooser.next[Mode::Plain as usize] = u64::MAX;
     c
+}
+
+/// What the platform does for a job with an atlas.
+fn pack(c: &RegionCoder, job: &Job, cur: BiPlanar, y: &mut [u8], ys: usize, uv: &mut [u8], uvs: usize) -> bool {
+    c.part(job, false).and_then(|plan| regions::pack(&plan, cur, regions::Planes { y, ys, uv, uvs })).is_some()
 }
 
 fn encode(step: Step) -> Job {
@@ -70,7 +75,7 @@ fn starts_with_a_full_idr_and_then_sends_only_changes() {
     assert!(job.kbps >= ATLAS_MIN_KBPS && job.kbps < 80_000);
     let (aw, ah) = (size.0 as usize, size.1 as usize);
     let (mut y, mut uv) = (vec![0; aw * ah], vec![0; aw * ah / 2]);
-    assert!(c.pack(&job, b.view(), &mut y, aw, &mut uv, aw));
+    assert!(pack(&c, &job, b.view(), &mut y, aw, &mut uv, aw));
     // The changed pixels are in the atlas.
     assert!(y.windows(16).any(|w| w == &b.y[200 * W + 300..200 * W + 316]));
     let Packet { data, key, region } = c.finish(job, &[0, 0, 0, 1, 9], true).unwrap();
@@ -364,7 +369,7 @@ fn an_open_atlas_one_size_up_takes_a_smaller_picture() {
     assert_eq!((job.atlas, job.key), (Some(ms), false));
     let (aw, ah) = (ms.0 as usize, ms.1 as usize);
     let (mut y, mut uv) = (vec![0; aw * ah], vec![0; aw * ah / 2]);
-    assert!(c.pack(&job, small.view(), &mut y, aw, &mut uv, aw));
+    assert!(pack(&c, &job, small.view(), &mut y, aw, &mut uv, aw));
     let p = c.finish(job, &[0, 0, 0, 1, 9], false).unwrap();
     let update = regions::Update::decode(&p.data, (W as u32, H as u32), 2).unwrap();
     assert_eq!(update.plan.dimensions(W as u16, H as u16), Some(ms));
@@ -375,7 +380,7 @@ fn an_open_atlas_one_size_up_takes_a_smaller_picture() {
 fn apply(canvas: &mut Image, data: &[u8], id: u32, atlas: Option<(&[u8], &[u8], usize)>, full: &Image) {
     let u = regions::Update::decode(data, (W as u32, H as u32), id).unwrap_or_else(|| panic!("a valid packet: id {id} header {:?} len {}", &data[..18.min(data.len())], data.len()));
     let before = Image { y: canvas.y.clone(), uv: canvas.uv.clone() };
-    let inline = (u.plan.route == Route::Inline).then(|| regions::unpack_inline(u.data, W as u16, H as u16).unwrap());
+    let inline = (u.plan.route == Route::Inline).then(|| regions::unpack_inline(u.data, W as u16, H as u16, false).unwrap().0);
     let stride = regions::atlas_size(W as u16, H as u16).0 as usize;
     for (i, m) in u.plan.moves.iter().chain(&u.plan.copies).enumerate() {
         let (sy_plane, suv_plane, ss): (&[u8], &[u8], usize) = if i < u.plan.moves.len() {
@@ -466,7 +471,7 @@ fn a_moving_window_keeps_the_canvas_exact() {
                 Some((aw, ah)) => {
                     let (aw, ah) = (aw as usize, ah as usize);
                     let (mut y, mut uv) = (vec![0; aw * ah], vec![0; aw * ah / 2]);
-                    assert!(c.pack(&job, cur.view(), &mut y, aw, &mut uv, aw));
+                    assert!(pack(&c, &job, cur.view(), &mut y, aw, &mut uv, aw));
                     let key = job.key;
                     let p = c.finish(job, &[0, 0, 0, 1, 2], key).unwrap();
                     routes[p.data[16] as usize] += 1;
@@ -646,7 +651,7 @@ impl Sim {
                     assert!(self.flight.is_empty(), "a region update with pictures in flight");
                     let (aw, ah) = job.atlas.map(|(w, h)| (w as usize, h as usize)).unwrap();
                     let (mut y, mut uv) = (vec![0; aw * ah], vec![0; aw * ah / 2]);
-                    assert!(self.c.pack(&job, cur.view(), &mut y, aw, &mut uv, aw));
+                    assert!(pack(&self.c, &job, cur.view(), &mut y, aw, &mut uv, aw));
                     let size = ((job.pixels * atlas / 1000) as f64 * at_qp(job.qp)) as usize;
                     let key = job.key;
                     let p = self.c.finish(job, &au(size), key).unwrap();
@@ -855,7 +860,7 @@ fn lossy(c: &mut RegionCoder, step: Step, canvas: &mut Image, cur: &Image, id: &
                 Some((aw, ah)) => {
                     let (aw, ah) = (aw as usize, ah as usize);
                     let (mut y, mut uv) = (vec![0; aw * ah], vec![0; aw * ah / 2]);
-                    assert!(c.pack(&job, cur.view(), &mut y, aw, &mut uv, aw));
+                    assert!(pack(&c, &job, cur.view(), &mut y, aw, &mut uv, aw));
                     if !refine {
                         y.iter_mut().for_each(|v| *v = v.saturating_add(blur));
                     }
@@ -951,7 +956,7 @@ fn a_short_drag_from_a_settled_canvas_repairs_both_planes() {
     c.full_key = false;
     c.commit(id);
     let plan = Plan {
-        route: Route::Moves, tier: Some(0), near: true, copies: vec![],
+        route: Route::Moves, tier: Some(0), near: true, packed_444: false, copies: vec![],
         moves: vec![regions::Move { src_x: 64, src_y: 32, dst: Rect { x: 96, y: 64, w: 256, h: 128 } }],
     };
     let mut canvas = a;
@@ -972,7 +977,7 @@ fn overlapping_plans_keep_their_own_motion_accuracy() {
     let mut c = started(&a);
     c.canvas.clear();
     let plan = |near, x| Plan {
-        route: Route::Moves, tier: Some(0), near, copies: vec![],
+        route: Route::Moves, tier: Some(0), near, packed_444: false, copies: vec![],
         moves: vec![regions::Move { src_x: 0, src_y: 0, dst: Rect { x, y: 0, w: 32, h: 32 } }],
     };
     // A ready packet can wait behind an atlas job. Its inexact move must
@@ -1564,7 +1569,7 @@ impl Sparse {
                 let atlas = job.atlas.map(|(w, h)| {
                     let (w, h) = (w as usize, h as usize);
                     let (mut y, mut uv) = (vec![0; w * h], vec![0; w * h / 2]);
-                    assert!(self.c.pack(&job, cur.view(), &mut y, w, &mut uv, w));
+                    assert!(pack(&self.c, &job, cur.view(), &mut y, w, &mut uv, w));
                     (y, uv, w)
                 });
                 let size = if atlas.is_some() { job.pixels as usize * 3 / 10 } else { plain };
@@ -1822,3 +1827,241 @@ fn far_cheaper_region_updates_are_not_checked_again() {
     // As dear as plain pictures may be by now: that is worth a look.
     assert!(run(6_000) > 0);
 }
+
+/// A 4:4:4 screen: a wallpaper whose colour changes with every pixel, and noise boxes in all three
+/// samples.
+struct Full(Image);
+
+impl Full {
+    fn new() -> Self {
+        let uv = (0..W * H).flat_map(|i| [(i % W * 3 + i / W) as u8, (i % W + i / W * 5) as u8]).collect();
+        Full(Image { uv, ..Image::new() })
+    }
+
+    fn noise(&mut self, x: usize, y: usize, w: usize, h: usize, seed: u32) {
+        self.0.noise(x, y, w, h, seed);
+        let mut s = !seed;
+        for row in y..y + h {
+            for v in &mut self.0.uv[2 * (row * W + x)..][..2 * w] {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *v = (s >> 24) as u8;
+            }
+        }
+    }
+
+    fn view(&self) -> BiPlanar<'_> {
+        BiPlanar::new(&self.0.y, W, &self.0.uv, 2 * W, W as u16, H as u16, true).unwrap()
+    }
+
+    /// The pixels of `r` that differ from `other`'s.
+    fn wrong(&self, other: &Full, r: Rect) -> usize {
+        let row = |y: usize| (r.x as usize..(r.x + r.w) as usize).map(move |x| y * W + x);
+        let differs = |i: &usize| self.0.y[*i] != other.0.y[*i] || self.0.uv[2 * i..2 * i + 2] != other.0.uv[2 * i..2 * i + 2];
+        (r.y as usize..(r.y + r.h) as usize).flat_map(row).filter(differs).count()
+    }
+}
+
+/// An NV12 picture: luma, chroma, width, height.
+type Nv12 = (Vec<u8>, Vec<u8>, usize, usize);
+
+/// What goes out for `step` and what it makes of the viewer's 4:4:4 canvas: every encoder is a
+/// 4:2:0 one, lossless here. The route, and whether the atlases had full chroma.
+fn deliver(c: &mut RegionCoder, step: Step, canvas: &mut Full, cur: &Full, id: &mut u32) -> Option<(Route, bool)> {
+    const AU: &[u8] = &[0, 0, 0, 1, 38, 1, 2];
+    let nv12 = |(w, h): (u16, u16), fill: &dyn Fn(regions::Planes) -> Option<()>| -> Nv12 {
+        let (w, h) = (w as usize, h as usize);
+        let (mut y, mut uv) = (vec![0; w * h], vec![0; w * h / 2]);
+        fill(regions::Planes { y: &mut y, ys: w, uv: &mut uv, uvs: w }).unwrap();
+        (y, uv, w, h)
+    };
+    let mut pictures = vec![];
+    let packet = match step {
+        Step::Still => return None,
+        Step::Wait => unreachable!("nothing in flight"),
+        Step::Packet(data) => Packet { data, key: false, region: true },
+        Step::Encode(job) => {
+            let atlases = [(job.atlas, false), (job.second.as_ref().map(|p| p.size), true)];
+            for (size, second) in atlases.into_iter().filter_map(|(size, second)| Some((size?, second))) {
+                pictures.push(nv12(size, &|out| regions::pack(&c.part(&job, second).unwrap(), cur.view(), out)));
+            }
+            if pictures.is_empty() {
+                pictures.push(nv12((W as u16, H as u16), &|out| regions::halve(cur.view(), out)));
+            }
+            let (key, second) = (job.key, job.second.as_ref().map(|p| (AU, p.key)));
+            c.finish_parts(job, AU, key, second).unwrap()
+        }
+    };
+    *id += 1;
+    let (plan, first) = if packet.region {
+        let u = regions::Update::decode(&packet.data, (W as u32, H as u32), *id).unwrap();
+        if u.plan.route == Route::Inline {
+            let (mut y, (w, h)) = regions::unpack_inline(u.data, W as u16, H as u16, u.plan.packed_444).unwrap();
+            let uv = y.split_off(w as usize * h as usize);
+            pictures.push((y, uv, w as usize, h as usize));
+        }
+        let first = u.second.map_or(u.plan.copies.len(), |s| s.first_copies);
+        (u.plan, first)
+    } else {
+        let copies = vec![regions::Move { src_x: 0, src_y: 0, dst: SCREEN }];
+        (Plan { route: Route::Full, tier: None, moves: vec![], copies, near: false, packed_444: false }, 1)
+    };
+    let before = Full(Image { y: canvas.0.y.clone(), uv: canvas.0.uv.clone() });
+    let each = |m: &regions::Move| {
+        let (d, sx, sy) = (m.dst, m.src_x as usize, m.src_y as usize);
+        (0..d.h as usize).flat_map(move |r| (0..d.w as usize).map(move |x| ((d.y as usize + r) * W + d.x as usize + x, sx + x, sy + r)))
+    };
+    for (to, x, y) in plan.moves.iter().flat_map(each) {
+        let from = y * W + x;
+        canvas.0.y[to] = before.0.y[from];
+        canvas.0.uv[2 * to..2 * to + 2].copy_from_slice(&before.0.uv[2 * from..2 * from + 2]);
+    }
+    for (i, m) in plan.copies.iter().enumerate() {
+        let (y, uv, w, h) = &pictures[(i >= first) as usize];
+        for (to, sx, sy) in each(m) {
+            canvas.0.y[to] = y[sy * w + sx];
+            let c = if plan.packed_444 { [uv[sy * w + sx], y[(h / 2 + sy) * w + sx]] } else { [0, 1].map(|i| uv[sy / 2 * w + (sx & !1) + i]) };
+            canvas.0.uv[2 * to..2 * to + 2].copy_from_slice(&c);
+        }
+    }
+    c.commit(*id);
+    Some((plan.route, plan.packed_444))
+}
+
+const SCREEN: Rect = Rect { x: 0, y: 0, w: W as u16, h: H as u16 };
+
+/// Refines until nothing is blurred: how many packets that took, all with full chroma.
+fn settle(c: &mut RegionCoder, canvas: &mut Full, cur: &Full, id: &mut u32, now: &mut u64) -> usize {
+    let mut sent = 0;
+    while let Some(due) = c.refine_due(*now) {
+        *now += due;
+        let step = c.refine(cur.view(), 80_000, *now, false);
+        if let Some((route, full)) = deliver(c, step, canvas, cur, id) {
+            assert!(full && matches!(route, Route::Atlas | Route::Inline), "{route:?}");
+            sent += 1;
+        }
+        assert!(sent < 2000);
+    }
+    sent
+}
+
+#[test]
+fn full_chroma_takes_the_same_way_and_ends_exact() {
+    // Its whole pictures are 4:2:0 ones: refinement makes up for that. In between a window moves by
+    // an odd number of pixels, with something changing in it.
+    let frame = |t: usize| {
+        let mut img = Full::new();
+        img.noise(101 + 7 * t, 200 + 3 * t, 500, 400, 7);
+        img.noise(121 + 7 * t, 220 + 3 * t, 160, 100, 100 + t as u32);
+        img
+    };
+    let mut c = regions_coder().with_dual_atlas(true).with_chroma_444(true);
+    let mut canvas = Full(Image { y: vec![0; W * H], uv: vec![0; 2 * W * H] });
+    let (mut id, mut now) = (0, 0);
+    let mut prev = frame(0);
+    let step = c.plan(None, prev.view(), false, 80_000, now, false);
+    assert_eq!(deliver(&mut c, step, &mut canvas, &prev, &mut id), Some((Route::Full, false)));
+    assert!(canvas.0.y == prev.0.y && canvas.wrong(&prev, SCREEN) > W * H / 2);
+    assert!(settle(&mut c, &mut canvas, &prev, &mut id, &mut now) > 0);
+    assert_eq!(canvas.wrong(&prev, SCREEN), 0);
+    for t in 1..30 {
+        let cur = frame(t);
+        now += 8_333;
+        let step = c.plan(Some(prev.view()), cur.view(), false, 80_000, now, false);
+        assert!(!matches!(&step, Step::Encode(job) if job.atlas.is_none()));
+        assert_eq!(deliver(&mut c, step, &mut canvas, &cur, &mut id), Some((Route::Atlas, true)));
+        // Lossless encoders here: full chroma is all there, at once.
+        assert_eq!(canvas.wrong(&cur, SCREEN), 0);
+        prev = cur;
+    }
+    // Too much for full chroma at once: without it, and then with it.
+    let mut cur = frame(29);
+    cur.noise(64, 64, 1200, 900, 9);
+    now += 8_333;
+    let step = c.plan(Some(prev.view()), cur.view(), false, 80_000, now, false);
+    assert!(matches!(deliver(&mut c, step, &mut canvas, &cur, &mut id), Some((Route::Atlas | Route::Masked, false))));
+    assert!(canvas.0.y == cur.0.y && canvas.wrong(&cur, SCREEN) > 900_000);
+    settle(&mut c, &mut canvas, &cur, &mut id, &mut now);
+    assert_eq!(canvas.wrong(&cur, SCREEN), 0);
+}
+
+#[test]
+fn a_full_chroma_canvas_changed_all_over_does_not_hold_up_the_next_capture() {
+    for mode in [Mode::Plain, Mode::Regions] {
+        let mut c = regions_coder().with_chroma_444(true);
+        let pictures: Vec<Full> = (0..3)
+            .map(|seed| {
+                let mut p = Full::new();
+                p.noise(0, 0, W, H, seed + 1);
+                p
+            })
+            .collect();
+        let view = |i: usize| pictures[i].view();
+        let job = encode(c.plan(None, view(0), false, 80_000, 0, false));
+        c.finish(job, &[0, 0, 1], true).unwrap();
+        c.commit(1);
+        c.chooser.mode = mode;
+        let first = encode(c.plan(Some(view(0)), view(1), false, 80_000, 8_333, false));
+        assert!(first.atlas.is_none() && first.region());
+        // Compared while the encoder has the one before.
+        let plan = analyze(true, c.near(), view(1), view(2));
+        let second = encode(c.decide_after(plan, view(2), 80_000, 16_666, Some(&first)));
+        for (id, job) in [(2, first), (3, second)] {
+            let packet = c.finish(job, &[0, 0, 0, 1, 2, 1, 0], false).unwrap();
+            assert!(packet.region && regions::masked(&packet.data));
+            let update = regions::Update::decode(&packet.data, (W as u32, H as u32), id).unwrap();
+            assert_eq!(pixels(&update.plan), (W * H) as u64);
+            c.commit(id);
+        }
+    }
+}
+
+#[test]
+fn a_small_change_of_a_full_chroma_canvas_goes_with_full_chroma() {
+    // As a whole picture it costs less at first, but all of it is sent again for the chroma.
+    let a = Full::new();
+    let mut b = Full::new();
+    b.noise(320, 320, 256, 256, 1);
+    for full in [false, true] {
+        let mut c = RegionCoder::new(W as u16, H as u16, true).with_chroma_444(full);
+        (c.ready, c.quick.whole, c.quick.per_pixel, c.canvas.cost) = (true, 5_000, Some(9_830), 39_321);
+        let plan = analyze(true, true, a.view(), b.view()).unwrap();
+        let cost = c.cost(&plan, None, 0).unwrap();
+        assert_eq!(c.fits(&plan, None, cost).is_some(), full);
+    }
+}
+
+#[test]
+fn plain_pictures_leave_the_rest_of_a_full_chroma_canvas_alone() {
+    let a = Full::new();
+    let mut c = RegionCoder::new(W as u16, H as u16, true).with_chroma_444(true);
+    assert_eq!(c.chooser.mode, Mode::Plain);
+    let mut canvas = Full(Image { y: vec![0; W * H], uv: vec![0; 2 * W * H] });
+    let (mut id, mut now) = (0, 0);
+    let step = c.plan(None, a.view(), false, 80_000, now, false);
+    deliver(&mut c, step, &mut canvas, &a, &mut id);
+    settle(&mut c, &mut canvas, &a, &mut id, &mut now);
+    assert_eq!(canvas.wrong(&a, SCREEN), 0);
+    // A video: whole pictures, of which the viewer takes the video.
+    let film = Rect { x: 320, y: 64, w: 1280, h: 704 };
+    let mut prev = a;
+    let mut whole = 0;
+    for t in 0..20 {
+        let mut cur = Full::new();
+        cur.noise(film.x as usize, film.y as usize, film.w as usize, film.h as usize, 50 + t);
+        now += 8_333;
+        c.chooser.mode = Mode::Plain;
+        assert_eq!(c.plan(Some(prev.view()), cur.view(), false, 80_000, now, true), Step::Wait);
+        let step = c.plan(Some(prev.view()), cur.view(), false, 80_000, now, false);
+        if let Step::Encode(job) = &step {
+            assert!(job.atlas.is_some() || job.video && !job.estimate);
+        }
+        let (route, full) = deliver(&mut c, step, &mut canvas, &cur, &mut id).unwrap();
+        whole += (route == Route::Masked) as u32;
+        assert!(!full && canvas.wrong(&cur, SCREEN) == canvas.wrong(&cur, film));
+        prev = cur;
+    }
+    assert!(whole >= 15, "{whole}");
+    settle(&mut c, &mut canvas, &prev, &mut id, &mut now);
+    assert_eq!(canvas.wrong(&prev, SCREEN), 0);
+}
+

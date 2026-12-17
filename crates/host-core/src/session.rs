@@ -567,6 +567,7 @@ pub(crate) fn refuse_off(mut stream: TcpStream, why: &str) {
 
 fn codec_name(info: &VideoInfo) -> &'static str {
     match (info.hevc, info.chroma_444, info.regions) {
+        (true, true, true) => "HEVC 4:4:4 regions",
         (true, _, true) => "HEVC regions",
         (true, true, _) => "HEVC 4:4:4",
         (true, false, _) => "HEVC",
@@ -576,6 +577,7 @@ fn codec_name(info: &VideoInfo) -> &'static str {
 
 fn codec_id(info: &VideoInfo) -> &'static str {
     match (info.hevc, info.chroma_444, info.regions) {
+        (true, true, true) => "HEVC_444_REGIONS",
         (true, _, true) => "HEVC_REGIONS",
         (true, true, _) => "HEVC_444",
         (true, false, _) => "HEVC",

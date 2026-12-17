@@ -160,7 +160,7 @@ pub struct Settings {
     pub codec: CodecPref,
     pub chroma_444: bool,
     /// HEVC region updates (HEVC 局部更新, experimental): a Windows viewer of a Mac host gets
-    /// only the changed parts of the screen. HEVC 4:2:0 (it turns 4:4:4 off).
+    /// only the changed parts of the screen. HEVC, also with 4:4:4.
     pub hevc_regions: bool,
     pub audio: bool,
     pub clipboard: bool,
@@ -238,7 +238,7 @@ impl Settings {
             fps: self.fps,
             bitrate_kbps: self.bitrate_kbps(size),
             hevc,
-            chroma_444: self.chroma_444 && hevc && !self.regions(),
+            chroma_444: self.chroma_444 && hevc,
             cursor_in_video: self.cursor_in_video,
             audio: self.audio,
             clipboard: self.clipboard,
@@ -578,6 +578,10 @@ mod tests {
         // to_params forwards chroma_444 when HEVC is used.
         let p = s.to_params("123456", 0, Some((1920, 1080)), true);
         assert!(p.chroma_444 && p.hevc);
+        s.hevc_regions = true;
+        let p = s.to_params("", 0, Some((1920, 1080)), true);
+        assert!(p.chroma_444 && p.hevc);
+        assert_eq!(p.regions, cfg!(windows));
     }
 
     #[test]

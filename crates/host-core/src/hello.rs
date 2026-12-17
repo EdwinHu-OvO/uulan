@@ -17,7 +17,7 @@ pub struct Hello {
     pub viewport: Option<(u32, u32)>,
     /// Trailer: the screen the viewer shows the session on (pixels, scale in percent).
     pub screen: Option<(u16, u16, u16)>,
-    /// Trailer: stream extensions the viewer can take (`regions::CAP_REGIONS`, `CAP_TIERS`, `CAP_DUAL_ATLAS`).
+    /// Trailer: stream extensions the viewer can take (`regions::CAP_REGIONS`, `CAP_TIERS`, `CAP_DUAL_ATLAS`, `CAP_444`).
     /// The HelloAck then ends with the ones granted.
     pub stream: Option<u32>,
 }
@@ -65,17 +65,19 @@ impl Hello {
         })
     }
 
-    /// The stream extensions granted: region updates to an HEVC 4:2:0 viewer of a host that
+    /// The stream extensions granted: region updates to an HEVC viewer of a host that
     /// can send them (`caps`: the host's CAP_* bits).
     pub fn grant_stream(&self, caps: u32) -> u32 {
-        use uulan_core::regions::{CAP_DUAL_ATLAS, CAP_REGIONS, CAP_TIERS};
+        use uulan_core::regions::{CAP_444, CAP_DUAL_ATLAS, CAP_REGIONS, CAP_TIERS};
         let asked = self.stream.unwrap_or(0);
-        if asked & CAP_REGIONS != 0 && self.hevc && self.flags & F_CHROMA_444 == 0 && caps & CAP_HEVC_REGIONS != 0 {
-            let dual = if asked & CAP_TIERS != 0 { CAP_DUAL_ATLAS } else { 0 };
-            asked & (CAP_REGIONS | CAP_TIERS | dual)
-        } else {
-            0
+        // Full chroma comes in tiered atlases: an older viewer can't take them.
+        let full = if self.flags & F_CHROMA_444 != 0 { CAP_TIERS | CAP_444 } else { 0 };
+        let needed = CAP_REGIONS | full;
+        if asked & needed != needed || !self.hevc || caps & CAP_HEVC_REGIONS == 0 {
+            return 0;
         }
+        let dual = if asked & CAP_TIERS != 0 { CAP_DUAL_ATLAS } else { 0 };
+        asked & (needed | CAP_TIERS | dual)
     }
 
     /// For tests and tools: the bytes a viewer sends.
@@ -202,7 +204,7 @@ mod tests {
         };
         assert_eq!(Hello::parse(&h.encode()), Ok(h.clone()));
         // The stream trailer, with and without a screen.
-        use uulan_core::regions::{CAP_DUAL_ATLAS, CAP_REGIONS, CAP_TIERS};
+        use uulan_core::regions::{CAP_444, CAP_DUAL_ATLAS, CAP_REGIONS, CAP_TIERS};
         for screen in [None, Some((2560, 1440, 200))] {
             let s = Hello { screen, stream: Some(CAP_REGIONS | CAP_TIERS), ..h.clone() };
             assert_eq!(Hello::parse(&s.encode()), Ok(s.clone()));
@@ -211,10 +213,18 @@ mod tests {
             assert_eq!(Hello { stream: Some(dual), ..s.clone() }.grant_stream(CAP_HEVC_REGIONS), dual);
             assert_eq!(Hello { stream: Some(CAP_REGIONS | CAP_DUAL_ATLAS), ..s.clone() }.grant_stream(CAP_HEVC_REGIONS), CAP_REGIONS);
             assert_eq!(Hello { stream: Some(CAP_DUAL_ATLAS), ..s.clone() }.grant_stream(CAP_HEVC_REGIONS), 0);
-            // Not from a host without it, not for H.264 or 4:4:4.
+            // Not from a host without it, not for H.264, nor 4:4:4 without full chroma.
             assert_eq!(s.grant_stream(CAP_SMALL_PACKETS), 0);
             assert_eq!(Hello { hevc: false, ..s.clone() }.grant_stream(CAP_HEVC_REGIONS), 0);
-            assert_eq!(Hello { flags: F_CHROMA_444, ..s.clone() }.grant_stream(CAP_HEVC_REGIONS), 0);
+            let c = Hello { flags: F_CHROMA_444, ..s.clone() };
+            assert_eq!(c.grant_stream(CAP_HEVC_REGIONS), 0);
+            assert_eq!(Hello { stream: Some(CAP_REGIONS | CAP_444), ..c.clone() }.grant_stream(CAP_HEVC_REGIONS), 0);
+            let full = Hello { stream: Some(dual | CAP_444), ..c.clone() };
+            assert_eq!(full.grant_stream(CAP_HEVC_REGIONS), dual | CAP_444);
+            assert_eq!(full.grant_stream(0), 0);
+            assert_eq!(Hello { flags: 0, ..full }.grant_stream(CAP_HEVC_REGIONS), dual);
+            let single = Hello { stream: Some(CAP_REGIONS | CAP_TIERS | CAP_444), ..c };
+            assert_eq!(single.grant_stream(CAP_HEVC_REGIONS), CAP_REGIONS | CAP_TIERS | CAP_444);
         }
         assert_eq!(h.grant_stream(CAP_HEVC_REGIONS), 0);
         let mut old = h.encode();

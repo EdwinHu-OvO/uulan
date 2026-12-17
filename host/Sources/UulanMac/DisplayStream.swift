@@ -3,7 +3,7 @@ import CoreVideo
 import Foundation
 import IOSurface
 
-/// Whole-display NV12 capture. New SDKs mark these CoreGraphics entry points obsolete.
+/// Whole-display capture as NV12 or 444v. New SDKs mark these CoreGraphics entry points obsolete.
 /// Resolve the three as a unit so a missing implementation just selects ScreenCaptureKit.
 final class DisplayStream {
     enum Interruption { case stopped, blank, conversionFailed }
@@ -35,12 +35,14 @@ final class DisplayStream {
     private var started = false
     let usesRGB10: Bool
 
-    init?(display: CGDirectDisplayID, width: Int, height: Int, cursor: Bool, queue: DispatchQueue,
+    /// `format`: 420v or 444v.
+    init?(display: CGDirectDisplayID, width: Int, height: Int, format: OSType, cursor: Bool, queue: DispatchQueue,
           frame: @escaping (CVPixelBuffer, UInt64) -> Void, interrupted: @escaping (Interruption) -> Void) {
         guard let api = Self.api, let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        // Direct NV12 keeps a full-screen GPU pass and its fence off the capture
+        // Direct YCbCr keeps a full-screen GPU pass and its fence off the capture
         // queue. RGB10 remains opt-in for smooth gradients on a quiet desktop.
-        let converter = ProcessInfo.processInfo.environment["UULAN_CAPTURE"] == "rgb10"
+        let converter = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            && ProcessInfo.processInfo.environment["UULAN_CAPTURE"] == "rgb10"
             ? DisplayConverter(width: width, height: height) : nil
         usesRGB10 = converter != nil
         var properties: [String: Any] = [
@@ -49,15 +51,12 @@ final class DisplayStream {
             "kCGDisplayStreamMinimumFrameTime": 0.0,
             "kCGDisplayStreamColorSpace": space,
         ]
-        let format: OSType
-        if usesRGB10 {
-            format = kCVPixelFormatType_ARGB2101010LEPacked
-        } else {
-            format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        if !usesRGB10 {
             properties["kCGDisplayStreamYCbCrMatrix"] = kCVImageBufferYCbCrMatrix_ITU_R_709_2
         }
         let stopped = self.stopped
-        guard let handle = api.create(display, width, height, Int32(bitPattern: format),
+        let delivered = usesRGB10 ? kCVPixelFormatType_ARGB2101010LEPacked : format
+        guard let handle = api.create(display, width, height, Int32(bitPattern: delivered),
                                       properties as CFDictionary, queue, { status, time, surface, _ in
             if status == .stopped {
                 stopped.leave()

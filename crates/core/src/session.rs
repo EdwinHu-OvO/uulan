@@ -258,7 +258,7 @@ impl SessionRequest {
                     && (self.settings.chroma_444 || self.settings.regions() || w as u64 * h as u64 > 2560 * 1600);
             }
             p.regions = self.settings.regions() && p.hevc;
-            p.chroma_444 = self.settings.chroma_444 && p.hevc && !p.regions;
+            p.chroma_444 = self.settings.chroma_444 && p.hevc;
         }
         if let Some(b) = self.bitrate_override {
             p.bitrate_kbps = b;

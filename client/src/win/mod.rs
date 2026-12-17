@@ -619,6 +619,8 @@ pub struct Stream {
     pub hevc: bool,
     /// HEVC region updates: the pictures are composed on a canvas (regions.rs).
     pub regions: bool,
+    /// Region updates: the canvas has full chroma.
+    pub chroma_444: bool,
     pub dual_atlas: bool,
     pub fps: u32,
     pub stats: Arc<Stats>,
@@ -678,6 +680,18 @@ pub fn post(hwnd: isize, msg: u32, wparam: usize) {
     }
 }
 
+/// Connects. Without a 4:4:4 decoder only region updates bring 4:4:4: once more in 4:2:0 where the
+/// host granted it without them (a Windows host, a Mac host without region updates).
+pub(super) fn connect(addr: &str, port: u16, params: &crate::net::Params) -> Result<Client> {
+    let client = crate::net::connect(addr, port, params)?;
+    if !client.info.chroma_444 || client.info.regions || decoder::hevc_444_available() {
+        return Ok(client);
+    }
+    log_crumb("4:4:4 granted without region updates, this GPU can't decode it: again in 4:2:0");
+    drop(client);
+    crate::net::connect(addr, port, &crate::net::Params { chroma_444: false, ..params.clone() })
+}
+
 /// Connects, then runs the viewer window until the user disconnects.
 pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     log_reset();
@@ -694,7 +708,8 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     if req.screen.is_none() {
         req.screen = window::session_screen(&req);
     }
-    let can_444 = decoder::hevc_444_available();
+    // (Region updates need no 4:4:4 decoder.)
+    let can_444 = req.settings.regions() || decoder::hevc_444_available();
     let mut params = if req.settings.chroma_444 && !can_444 {
         let mut r = req.clone();
         r.settings.chroma_444 = false;
@@ -708,7 +723,7 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
         params.regions = false;
     }
     log_crumb(&format!("connect_start {}:{} screen {:?}", req.addr, req.port, req.screen));
-    let client = match crate::net::connect(&req.addr, req.port, &params) {
+    let client = match connect(&req.addr, req.port, &params) {
         Ok(c) => c,
         Err(e) => {
             let msg = format!("{e:#}");
@@ -887,22 +902,20 @@ impl Current {
     }
 }
 
-/// The stream's decoder; for region updates D3D11VA (pictures out in order, one per frame) and
-/// the canvas they are composed on.
+/// The stream's decoder at `w`×`h`; for region updates D3D11VA (pictures out in order, one per
+/// frame) and the canvas they are composed on.
 fn open_decoder(
     renderer: &renderer::Renderer,
-    hevc: bool,
-    regions: bool,
+    s: &Stream,
     (w, h): (u32, u32),
-    fps: u32,
 ) -> Result<(decoder::Decoder, Option<(regions::Canvas, regions::Regions)>)> {
-    if !regions {
-        return Ok((decoder::Decoder::new(&renderer.device, hevc, w, h, fps)?, None));
+    if !s.regions {
+        return Ok((decoder::Decoder::new(&renderer.device, s.hevc, w, h, s.fps)?, None));
     }
-    let d = decoder::Decoder::open(&renderer.device, true, w, h, fps, decoder::Backend::D3d11va)
+    let d = decoder::Decoder::open(&renderer.device, true, w, h, s.fps, decoder::Backend::D3d11va)
         .context("HEVC 局部更新需要 D3D11VA 硬件解码")?;
-    let canvas = regions::Canvas::new(&renderer.device)?;
-    let r = regions::Regions::new(&renderer.device, (w, h), fps)?;
+    let canvas = regions::Canvas::new(&renderer.device, s.chroma_444)?;
+    let r = regions::Regions::new(&renderer.device, (w, h), s.fps)?;
     Ok((d, Some((canvas, r))))
 }
 
@@ -934,7 +947,7 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
             drop(cur.take());
             renderer.invalidate_inputs();
             log_crumb(&format!("decoder_new_start {}x{}@{} hevc={} regions={}", s.video.0, s.video.1, s.fps, s.hevc, s.regions));
-            let (decoder, canvas) = open_decoder(&renderer, s.hevc, s.regions, s.video, s.fps).map_err(|e| decoder_error(e, s.hevc))?;
+            let (decoder, canvas) = open_decoder(&renderer, &s, s.video).map_err(|e| decoder_error(e, s.hevc))?;
             log_crumb(&format!("decoder_new_ok {}", decoder.name));
             *shared.decoder_name.lock().unwrap() = decoder.name.to_string();
             s.stats.flag_vsync.store(shared.vsync.load(Relaxed), Relaxed);
@@ -1009,7 +1022,7 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                         // Already waiting for keyframe: do not re-flush, only retry throttled request.
                         c.s.input.request_keyframe_throttled();
                     }
-                } else if c.canvas.is_some() && batch.iter().filter(|f| !f.region).count() <= 6 {
+                } else if c.canvas.is_some() && batch.iter().filter(|f| !f.region || uulan_core::regions::masked(&f.data)).count() <= 6 {
                     // Region updates are small and composed on one canvas, shown once at the end of
                     // the batch: a repaired loss lets go of many at once, and they are decoded
                     // sooner than a new keyframe comes. (Whole pictures are not: below.)
@@ -1063,7 +1076,7 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                     }
                     let (w, h) = ((ps >> 48) as u32, ((ps >> 32) & 0xFFFF) as u32);
                     log_crumb(&format!("stream_resize {}x{} -> {}x{} at frame {}", c.s.video.0, c.s.video.1, w, h, f.id));
-                    let (d, canvas) = open_decoder(&renderer, c.s.hevc, c.s.regions, (w, h), c.s.fps)?;
+                    let (d, canvas) = open_decoder(&renderer, &c.s, (w, h))?;
                     *shared.decoder_name.lock().unwrap() = d.name.to_string();
                     c.decoder = d;
                     c.canvas = canvas;
@@ -1126,6 +1139,10 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                             c.flush_decoder();
                             c.skip_until_key = true;
                             newest = None;
+                            if c.s.chroma_444 && c.errors == 3 {
+                                log_crumb("4:4:4 canvas keeps failing: reconnecting in 4:2:0");
+                                post(hwnd, WM_APP_NO_444, 0);
+                            }
                             c.s.input.request_keyframe_throttled();
                             if c.errors > 30 {
                                 return Err(e.context("decoder keeps failing"));
@@ -1197,9 +1214,9 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
         if let Some((d, out_timing)) = newest {
             let draw_start = now_us();
             if let Err(e) = renderer.draw(&d, video) {
-                // AYUV pictures the video processor won't take: drop this stream and let the
-                // window reconnect in 4:2:0 instead of closing.
-                if !cur.as_ref().is_some_and(|c| c.decoder.is_444()) {
+                // AYUV (or BGRA) pictures the video processor won't take: drop this stream and let
+                // the window reconnect in 4:2:0 instead of closing.
+                if !cur.as_ref().is_some_and(|c| c.decoder.is_444() || c.canvas.is_some() && c.s.chroma_444) {
                     return Err(e);
                 }
                 log_crumb(&format!("4:4:4 picture can't be shown ({e:#}): reconnecting in 4:2:0"));

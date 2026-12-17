@@ -4,6 +4,8 @@ struct Image {
     w: usize,
     h: usize,
     stride: usize,
+    /// 4:4:4: the chroma plane's rows are twice as wide, and as many as the luma's.
+    chroma_444: bool,
     y: Vec<u8>,
     uv: Vec<u8>,
 }
@@ -14,9 +16,27 @@ impl Image {
             w,
             h,
             stride,
+            chroma_444: false,
             y: vec![40; stride * h],
             uv: vec![128; stride * h / 2],
         }
+    }
+    fn new_444(w: usize, h: usize, pad: usize) -> Self {
+        Self { chroma_444: true, uv: vec![128; (w + pad) * 2 * h], ..Self::new(w, h, pad) }
+    }
+    /// Noise in all three samples of a 4:4:4 picture.
+    fn coloured(&mut self, x: usize, y: usize, w: usize, h: usize, seed: u32) {
+        self.window(x, y, w, h, seed);
+        let mut s = !seed;
+        for row in y..y + h {
+            for p in &mut self.uv[2 * (row * self.stride + x)..][..2 * w] {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                *p = (s >> 24) as u8;
+            }
+        }
+    }
+    fn planes(&mut self) -> Planes<'_> {
+        Planes { y: &mut self.y, ys: self.stride, uv: &mut self.uv, uvs: self.stride }
     }
     fn window(&mut self, x: usize, y: usize, w: usize, h: usize, seed: u32) {
         let mut s = seed;
@@ -27,14 +47,15 @@ impl Image {
             }
         }
     }
-    fn view(&self) -> Nv12<'_> {
-        Nv12::new(
+    fn view(&self) -> BiPlanar<'_> {
+        BiPlanar::new(
             &self.y,
             self.stride,
             &self.uv,
-            self.stride,
+            if self.chroma_444 { 2 * self.stride } else { self.stride },
             self.w as u16,
             self.h as u16,
+            self.chroma_444,
         )
         .unwrap()
     }
@@ -52,21 +73,14 @@ fn check_plan(prev: &Image, cur: &Image, route: Route, plan: Plan) {
     let (aw, ah) = plan.dimensions(w, h).unwrap_or((2, 2));
     let mut atlas = Image::new(aw as usize, ah as usize, 24);
     if route == Route::Atlas {
-        pack(
-            &plan,
-            cur.view(),
-            &mut atlas.y,
-            atlas.stride,
-            &mut atlas.uv,
-            atlas.stride,
-        )
-        .unwrap();
+        pack(&plan, cur.view(), atlas.planes()).unwrap();
     }
     if route != Route::Moves {
         wire.extend_from_slice(&[0, 0, 0, 1, 0x26, 1, 2]);
     }
     let size = (w as u32, h as u32);
     let update = Update::decode(&wire, size, 42).unwrap();
+    assert_eq!(masked(&wire), route == Route::Masked);
     assert!(Update::decode(&wire, size, 43).is_none());
     assert!(Update::decode(&wire, (size.0 + 2, size.1), 42).is_none());
     let mut bad = wire.clone();
@@ -79,6 +93,7 @@ fn check_plan(prev: &Image, cur: &Image, route: Route, plan: Plan) {
         w: prev.w,
         h: prev.h,
         stride: prev.stride,
+        chroma_444: false,
         y: prev.y.clone(),
         uv: prev.uv.clone(),
     };
@@ -127,7 +142,7 @@ fn nv12_edges_chroma_moves_and_overflow() {
     check(&old, &new, Route::Masked);
     new.window(0, 0, 1282, 722, 31);
     check(&old, &new, Route::Full);
-    assert!(Nv12::new(&old.y, 100, &old.uv, 1296, 1282, 722).is_none());
+    assert!(BiPlanar::new(&old.y, 100, &old.uv, 1296, 1282, 722, false).is_none());
 }
 
 /// Dark "text" on light ground, `dy` px further down the same page, dithered by the place on the
@@ -218,10 +233,11 @@ fn inline_updates_are_bounded_and_preserve_chroma() {
     assert!(bytes.len() <= 4096);
     let update = Update::decode(&bytes, (3840, 2160), 42).unwrap();
     assert_eq!(update.plan.route, Route::Inline);
-    let pixels = unpack_inline(update.data, 3840, 2160).unwrap();
+    let (pixels, size) = unpack_inline(update.data, 3840, 2160, false).unwrap();
+    assert_eq!(size, (1024, 32));
     assert_eq!(pixels[18 * 1024 + 31], 224);
     assert_eq!(pixels[32 * 1024 + 7 * 1024 + 63], 65);
-    assert!(unpack_inline(&update.data[..update.data.len() / 2], 3840, 2160).is_none());
+    assert!(unpack_inline(&update.data[..update.data.len() / 2], 3840, 2160, false).is_none());
     let mut corrupt = bytes;
     corrupt[17] = 1;
     assert!(Update::decode(&corrupt, (3840, 2160), 42).is_none());
@@ -303,7 +319,7 @@ fn tiered_inline_multiple_rows_and_legacy_rejection() {
     let bytes = inline(&plan, new.view(), 12).unwrap();
     let update = Update::decode(&bytes, (1920, 1080), 13).unwrap();
     assert_eq!(update.plan.tier, Some(0));
-    let row = unpack_inline(update.data, 1920, 1080).unwrap();
+    let (row, _) = unpack_inline(update.data, 1920, 1080, false).unwrap();
     assert!(update.plan.copies.iter().any(|m| m.src_y > 0));
     for m in update.plan.copies {
         assert_eq!(
@@ -527,14 +543,7 @@ fn nvenc_drag_payload_comparison() {
                         Route::Atlas => {
                             let (aw, ah) = p.dimensions(3840, 2160).unwrap();
                             let mut atlas = Image::new(aw as usize, ah as usize, 0);
-                            pack(
-                                &p,
-                                cur.view(),
-                                &mut atlas.y,
-                                atlas.stride,
-                                &mut atlas.uv,
-                                atlas.stride,
-                            )
+                            pack(&p, cur.view(), atlas.planes())
                             .unwrap();
                             submitted += atlas.w * atlas.h;
                             small
@@ -611,15 +620,7 @@ fn uhd_region_benchmark() {
             pixels = match route {
                 Route::Still | Route::Moves | Route::Inline => 0,
                 Route::Atlas => {
-                    pack(
-                        &plan,
-                        cur.view(),
-                        &mut atlas.y,
-                        atlas.stride,
-                        &mut atlas.uv,
-                        atlas.stride,
-                    )
-                    .unwrap();
+                    pack(&plan, cur.view(), atlas.planes()).unwrap();
                     std::hint::black_box(&atlas);
                     atlas.w * atlas.h
                 }
@@ -656,7 +657,7 @@ fn paired_atlases_round_trip_edges_and_validate_both_sources() {
         assert_eq!(plan.copies, expected.copies);
         let (aw, ah) = plan.dimensions(w, h).unwrap();
         let mut atlas = Image::new(aw as usize, ah as usize, 32);
-        pack(&plan, cur.view(), &mut atlas.y, atlas.stride, &mut atlas.uv, atlas.stride).unwrap();
+        pack(&plan, cur.view(), atlas.planes()).unwrap();
         for m in &plan.copies {
             for (from, to, scale) in [(&atlas.y, &mut prev.y, 1), (&atlas.uv, &mut prev.uv, 2)] {
                 for row in 0..m.dst.h as usize / scale {
@@ -700,6 +701,7 @@ fn paired_atlases_keep_moves_and_skip_small_or_tightly_packed_regions() {
         moves: vec![rect(0, 2048, 512, 64)],
         copies: vec![rect(0, 0, 512, 480)],
         near: false,
+        packed_444: false,
     };
     assert!(paired_atlases(&plan, 3840, 2160).is_none());
     plan.tier = Some(5);
@@ -714,4 +716,229 @@ fn paired_atlases_keep_moves_and_skip_small_or_tightly_packed_regions() {
     let header = a.paired_header(&b, 1, 3840, 2160);
     assert!(Update::atlas_part(&header, 3840, 2160, 1, false).is_some());
     assert!(Update::atlas_part(&header, 3840, 2160, 1, true).is_some());
+}
+
+/// A 4:4:4 canvas after `plan` took it from `prev` to `cur`, by way of the wire and (lossless) atlases,
+/// as the viewer pastes it: and that it is `cur`, where an atlas with full chroma carried it.
+fn check_444(prev: &Image, cur: &Image, plan: &Plan) {
+    let (w, h) = (cur.w as u16, cur.h as u16);
+    let inlined = inline(plan, cur.view(), 41);
+    let mut wire = inlined.clone().unwrap_or_else(|| plan.header(41, w, h));
+    if inlined.is_none() && plan.route != Route::Moves {
+        wire.extend_from_slice(&[0, 0, 0, 1, 0x26, 1, 2]);
+    }
+    let update = Update::decode(&wire, (w as u32, h as u32), 42).unwrap();
+    assert_eq!(update.plan.packed_444, plan.packed_444);
+    let (atlas, (aw, ah)) = match update.plan.route {
+        Route::Inline => unpack_inline(update.data, w, h, plan.packed_444).unwrap(),
+        Route::Atlas => {
+            let size = plan.dimensions(w, h).unwrap();
+            let (aw, ah) = (size.0 as usize, size.1 as usize);
+            let mut out = vec![7; aw * ah * 3 / 2];
+            let (y, uv) = out.split_at_mut(aw * ah);
+            pack(plan, cur.view(), Planes { y, ys: aw, uv, uvs: aw }).unwrap();
+            (out, size)
+        }
+        _ => (vec![], (0, 0)),
+    };
+    let (aw, ah) = (aw as usize, ah as usize);
+    // Y, Cb and Cr of a pixel.
+    let of = |image: &Image, x: usize, y: usize| {
+        let at = y * image.stride + x;
+        [image.y[at], image.uv[2 * at], image.uv[2 * at + 1]]
+    };
+    let mut canvas: Vec<[u8; 3]> = (0..cur.w * cur.h).map(|i| of(prev, i % cur.w, i / cur.w)).collect();
+    let pixels = |m: &Move| {
+        let (d, sx, sy) = (m.dst, m.src_x as usize, m.src_y as usize);
+        (0..d.h as usize).flat_map(move |r| (0..d.w as usize).map(move |c| (d.x as usize + c, d.y as usize + r, sx + c, sy + r)))
+    };
+    for (x, y, sx, sy) in update.plan.moves.iter().flat_map(pixels) {
+        canvas[y * cur.w + x] = of(prev, sx, sy);
+    }
+    for (x, y, sx, sy) in update.plan.copies.iter().flat_map(pixels) {
+        canvas[y * cur.w + x] = if plan.packed_444 {
+            assert!(sy < ah / 2);
+            [atlas[sy * aw + sx], atlas[(ah + sy) * aw + sx], atlas[(ah / 2 + sy) * aw + sx]]
+        } else {
+            let (x, y) = (x & !1, y & !1);
+            let mean = |c: usize| ([(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| of(cur, x + i, y + j)[c] as u32).iter().sum::<u32>() + 2) / 4;
+            let uv = (ah + sy / 2) * aw + (sx & !1);
+            assert_eq!([atlas[uv], atlas[uv + 1]], [mean(1) as u8, mean(2) as u8]);
+            [atlas[sy * aw + sx], 0, 0]
+        };
+    }
+    for y in 0..cur.h {
+        for x in 0..cur.w {
+            let (got, want) = (canvas[y * cur.w + x], of(cur, x, y));
+            assert!(got == want || got == [want[0], 0, 0] && !plan.packed_444, "({x}, {y}): {got:?} {want:?}");
+        }
+    }
+}
+
+#[test]
+fn full_chroma_survives_every_small_route() {
+    let mut old = Image::new_444(1922, 1082, 14);
+    let mut new = Image::new_444(1922, 1082, 46);
+    let plan = |a: &Image, b: &Image| analyze_tiered(a.view(), b.view()).unwrap();
+    assert_eq!(plan(&old, &new).route, Route::Still);
+    assert!(analyze_tiered(Image::new(1922, 1082, 14).view(), new.view()).is_none());
+    // One sample of the last pixel, and one of an odd pixel: inline.
+    new.uv[2 * (1081 * new.stride + 1921) + 1] = 60;
+    new.uv[2 * (501 * new.stride + 333)] = 200;
+    let p = plan(&old, &new);
+    assert!(p.packed_444 && inline(&p, new.view(), 41).is_some());
+    check_444(&old, &new, &p);
+    // Too much for that: an atlas.
+    new.coloured(1700, 900, 222, 182, 5);
+    let p = plan(&old, &new);
+    assert!(p.packed_444 && inline(&p, new.view(), 41).is_none());
+    check_444(&old, &new, &p);
+    // A window moved by an odd offset: no chroma shared with the next pixel keeps it from moving.
+    old.coloured(128, 96, 800, 512, 7);
+    new.coloured(153, 109, 800, 512, 7);
+    let p = plan(&old, &new);
+    let area = |list: &[Move]| list.iter().map(|m| m.dst.w as usize * m.dst.h as usize).sum::<usize>();
+    assert!(area(&p.moves) > 800 * 512 * 9 / 10, "{}", area(&p.moves));
+    check_444(&old, &new, &p);
+    // Flags no packet may have: unknown ones, and full chroma of what has none.
+    let wire = p.header(41, 1922, 1082);
+    assert!(Update::atlas_header(&wire, 1922, 1082, 41).unwrap().packed_444);
+    for (at, value) in [(17, wire[17] | 32), (16, Route::Masked as u8), (3, b'1')] {
+        let mut bad = wire.clone();
+        bad[at] = value;
+        assert!(Update::atlas_header(&bad, 1922, 1082, 41).is_none());
+    }
+    let mut low = wire.clone();
+    let (_, ah) = p.dimensions(1922, 1082).unwrap();
+    low[18 + 12 * p.moves.len() + 2..][..2].copy_from_slice(&(ah / 2).to_le_bytes());
+    assert!(Update::atlas_header(&low, 1922, 1082, 41).is_none());
+}
+
+#[test]
+fn large_changes_go_without_full_chroma() {
+    let old = Image::new_444(3840, 2160, 0);
+    let mut new = Image::new_444(3840, 2160, 0);
+    new.coloured(160, 64, 960, 640, 3);
+    let p = analyze_tiered(old.view(), new.view()).unwrap();
+    assert_eq!((p.packed_444, p.dimensions(3840, 2160)), (true, Some((1536, 1024))));
+    check_444(&old, &new, &p);
+    new.coloured(160, 64, 1600, 1200, 4);
+    let p = analyze_tiered(old.view(), new.view()).unwrap();
+    assert_eq!((p.route, p.packed_444), (Route::Atlas, false));
+    check_444(&old, &new, &p);
+    let whole = {
+        let mut out = Image::new(3840, 2160, 64);
+        halve(new.view(), out.planes()).unwrap();
+        assert!(halve(new.view(), Planes { uvs: 3838, ..out.planes() }).is_none());
+        out
+    };
+    let one = Rect { x: 0, y: 0, w: 3840, h: 2160 };
+    let mut alone = Image::new(3840, 2160, 64);
+    put(new.view(), &Move { src_x: 0, src_y: 0, dst: one }, &mut alone.planes(), None);
+    assert!(whole.y == alone.y && whole.uv == alone.uv);
+}
+
+#[test]
+fn refinement_always_has_full_chroma() {
+    let mut image = Image::new_444(1280, 720, 0);
+    image.coloured(0, 0, 1280, 720, 9);
+    let blocks: Vec<Rect> = (0..90).flat_map(|y| (0..160).map(move |x| Rect { x: x * 8, y: y * 8, w: 8, h: 8 })).collect();
+    let most = refinement_blocks(1280, 720, true);
+    assert_eq!((most, refinement_blocks(1280, 720, false)), (1024 * 768 / 128, 1024 * 768 / 64));
+    for n in [1, 60, 700, most] {
+        let plan = refinement(&blocks[..n], 1280, 720, true);
+        assert!(plan.route == Route::Atlas && plan.packed_444, "{n}");
+        let mut before = Image::new_444(1280, 720, 0);
+        for (i, r) in blocks.iter().enumerate().skip(n) {
+            assert!(i >= n);
+            for row in r.y as usize..(r.y + 8) as usize {
+                let at = row * 1280 + r.x as usize;
+                before.y[at..at + 8].copy_from_slice(&image.y[at..at + 8]);
+                before.uv[2 * at..2 * at + 16].copy_from_slice(&image.uv[2 * at..2 * at + 16]);
+            }
+        }
+        check_444(&before, &image, &plan);
+    }
+    assert!(refinement_blocks(256, 192, true) == 0 && refinement(&blocks[..1], 256, 192, true).route != Route::Atlas);
+}
+
+#[test]
+fn paired_atlases_with_full_chroma_share_the_flag() {
+    let (w, h) = (3840u16, 2160u16);
+    let old = Image::new_444(3840, 2160, 0);
+    let mut new = Image::new_444(3840, 2160, 0);
+    new.coloured(64, 64, 800, 560, 3);
+    let single = analyze_tiered(old.view(), new.view()).unwrap();
+    assert_eq!(single.dimensions(w, h), Some((1536, 1024)));
+    let [a, b] = paired_atlases(&single, w, h).unwrap();
+    let wire = a.paired_header(&b, 41, w, h);
+    for (second, expected) in [(false, &a), (true, &b)] {
+        let plan = Update::atlas_part(&wire, w, h, 41, second).unwrap();
+        assert!(plan.packed_444 && plan.copies == expected.copies);
+        let (aw, ah) = plan.dimensions(w, h).unwrap();
+        assert!(pack(&plan, new.view(), Image::new(aw as usize, ah as usize, 0).planes()).is_some());
+    }
+    let mut mixed = wire.clone();
+    mixed[20] &= !16;
+    assert!(Update::atlas_part(&mixed, w, h, 41, true).is_none());
+}
+
+#[test]
+fn a_strong_colours_dithering_is_no_change() {
+    // One pixel in 200 of a moved window has its chroma off by up to `most`, as many up as down.
+    let shot = |dx: usize, most: usize| {
+        let mut image = Image::new_444(1920, 1080, 0);
+        image.coloured(200 + dx, 160, 960, 640, 11);
+        for (i, v) in image.uv.iter_mut().enumerate() {
+            let k = i.wrapping_mul(2654435761) >> 7;
+            *v = (*v).clamp(16, 240);
+            if most > 0 && k % 400 == 0 {
+                let by = (k / 400 % most + 1) as u8;
+                *v = if k / 4000 % 2 == 0 { *v + by } else { *v - by };
+            }
+        }
+        image
+    };
+    let area = |list: &[Move]| list.iter().map(|m| m.dst.w as usize * m.dst.h as usize).sum::<usize>();
+    let prev = shot(0, 0);
+    let plan = analyze_near(prev.view(), shot(37, 6).view()).unwrap();
+    assert!(plan.near && area(&plan.moves) > 960 * 640 * 9 / 10, "{} moved", area(&plan.moves));
+    // Any more is one.
+    let plan = analyze_near(prev.view(), shot(37, 12).view()).unwrap();
+    assert!(area(&plan.moves) < 960 * 640 / 2, "{} moved", area(&plan.moves));
+}
+
+#[test]
+#[ignore = "release-mode 4:4:4 planning benchmark"]
+fn uhd_444_benchmark() {
+    let (w, h) = (3840, 2160);
+    for full in [false, true] {
+        for (name, a, b, rect) in [
+            ("still", (0, 0), (0, 0), (1920, 1080)),
+            ("drag", (440, 310), (478, 332), (1920, 1080)),
+            ("pane", (0, 0), (900, 700), (900, 560)),
+            ("large", (0, 0), (700, 100), (1800, 1400)),
+        ] {
+            let image = |at: (usize, usize)| {
+                let mut i = if full { Image::new_444(w, h, 0) } else { Image::new(w, h, 0) };
+                shadowed(&mut i, at.0 + 8, at.1 + 8, rect.0, rect.1);
+                i
+            };
+            let (prev, cur) = (image(a), image(b));
+            let time = |f: &mut dyn FnMut()| {
+                let mut t: Vec<_> = (0..48).map(|_| { let s = std::time::Instant::now(); f(); s.elapsed().as_micros() }).collect();
+                t.sort();
+                (t[24], t[45])
+            };
+            let plan = analyze_near(prev.view(), cur.view()).unwrap();
+            let (aw, ah) = plan.dimensions(w as u16, h as u16).unwrap_or((2, 2));
+            let mut atlas = Image::new(aw as usize, ah as usize, 0);
+            let analysis = time(&mut || { std::hint::black_box(analyze_near(prev.view(), cur.view())); });
+            let packing = time(&mut || { std::hint::black_box(pack(&plan, cur.view(), atlas.planes())); });
+            let mut whole = Image::new(w, h, 0);
+            let halving = if full { time(&mut || { halve(cur.view(), whole.planes()); }) } else { (0, 0) };
+            println!("444={full} {name}: {:?} {aw}x{ah} packed={} moves {} copies {}, us p50/p95: analyze {analysis:?} pack {packing:?} halve {halving:?}",
+                     plan.route, plan.packed_444, plan.moves.len(), plan.copies.len());
+        }
+    }
 }

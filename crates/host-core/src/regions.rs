@@ -4,13 +4,18 @@
 //!
 //! 1. [`RegionCoder::plan`] with the capture sent last and this one,
 //! 2. for [`Step::Encode`]: close the encoders in `close`, open the atlas encoder if it has none
-//!    of that size ([`RegionCoder::unavailable`] if that fails), [`RegionCoder::pack`] the atlas,
+//!    of that size ([`RegionCoder::unavailable`] if that fails), [`RegionCoder::part`] the atlas,
 //!    encode, then [`RegionCoder::finish`] ([`RegionCoder::failed`] if encoding failed),
 //! 3. send the packet and [`RegionCoder::commit`] its frame id: this capture is the next base.
 //!
 //! The full-size encoder is one long stream: plain frames (the viewer decodes them and replaces its
 //! canvas) and masked ones (it pastes only the changed blocks). Each atlas size has its own
 //! stream; at most [`MAX_ATLAS`] are open, least recently used closed first, as the viewer does.
+//!
+//! 4:4:4 ([`RegionCoder::with_chroma_444`]) takes the same encoders and the same way through them: only
+//! [`regions::pack`] and [`regions::halve`] read the pixels. Two things follow from its whole pictures
+//! being 4:2:0: they are always compared first and go masked, so that what stands still on the viewer's
+//! canvas keeps its full chroma, and what they do replace is blurred, to be refined like the rest.
 //!
 //! The platform may keep two jobs in flight. After a region job, compare against its capture
 //! and use [`RegionCoder::decide_after`] with that job. Only the second header uses a provisional
@@ -40,7 +45,7 @@
 //! A move can carry the previous picture's compression error or a different dithering pattern
 //! ([`regions::analyze_near`]).
 
-use uulan_core::regions::{self, Nv12, Plan, Rect, Route};
+use uulan_core::regions::{self, BiPlanar, Plan, Rect, Route};
 
 /// Atlas encoders open at once (the viewer keeps as many decoders).
 pub const MAX_ATLAS: usize = 3;
@@ -118,6 +123,8 @@ const REFINE_AFTER_US: u64 = 200_000;
 /// to carry it before the next.
 const REFINE_SHARE: u64 = 25;
 const REFINE_MAX_BLOCKS: usize = 4096;
+/// With full chroma an atlas of that size takes no more.
+const REFINE_MAX_BLOCKS_444: usize = 3072;
 /// Small refinements go no more often than this: while the screen changes, some block stops
 /// changing with nearly every capture, and each picture is in the next capture's way.
 const REFINE_EVERY_US: u64 = 100_000;
@@ -213,7 +220,7 @@ pub struct Job {
     /// that was compared first ([`Quick`]).
     pixels: u64,
     /// A picture of plain video: the ones after it sharpen what it left blurred.
-    video: bool,
+    pub video: bool,
     /// Once the picture is with the encoder, [`analyze`] the capture against the one before and
     /// give the coder the result ([`RegionCoder::estimate`]): what region updates would send.
     pub estimate: bool,
@@ -289,6 +296,7 @@ pub struct RegionCoder {
     h: u16,
     tiered: bool,
     dual: bool,
+    chroma_444: bool,
     /// The frame id the viewer's canvas is at (None: send a full IDR).
     base: Option<u32>,
     full_key: bool,
@@ -419,6 +427,7 @@ impl RegionCoder {
             h,
             tiered,
             dual: false,
+            chroma_444: false,
             base: None,
             full_key: true,
             tracks: Vec::new(),
@@ -437,6 +446,12 @@ impl RegionCoder {
     /// Enabled only when both peers negotiated UHR3.
     pub fn with_dual_atlas(mut self, enabled: bool) -> Self {
         self.dual = self.tiered && enabled;
+        self
+    }
+
+    /// The captures are 4:4:4 and so is the viewer's canvas (CAP_444).
+    pub fn with_chroma_444(mut self, enabled: bool) -> Self {
+        self.chroma_444 = self.tiered && enabled;
         self
     }
 
@@ -459,7 +474,7 @@ impl RegionCoder {
 
     /// `prev`: the capture sent last (None after a keyframe request or a failure: a full IDR);
     /// `busy`: pictures of the full-size encoder are in flight.
-    pub fn plan(&mut self, prev: Option<Nv12>, cur: Nv12, force_key: bool, kbps: u32, now_us: u64, busy: bool) -> Step {
+    pub fn plan(&mut self, prev: Option<BiPlanar>, cur: BiPlanar, force_key: bool, kbps: u32, now_us: u64, busy: bool) -> Step {
         let Some(step) = self.begin(prev.is_some(), force_key, kbps, now_us, busy) else {
             let plan = analyze(self.tiered, self.near(), prev.unwrap(), cur);
             return self.decide(plan, cur, kbps, now_us);
@@ -532,49 +547,53 @@ impl RegionCoder {
             // Plain pictures after them sharpen first.
             self.quick.unsettle();
         }
-        match self.chooser.mode {
-            Mode::Regions if busy => Some(Step::Wait),
-            mode => {
-                if offered > 0 {
-                    self.chooser.note_offered(offered);
-                }
-                if mode == Mode::Regions || self.tiered && self.quick.ready() && !busy {
-                    return None;
-                }
-                (self.quick.alone, self.quick.seen) = (!busy, 0);
-                Some(Step::Encode(Job { estimate: true, video: true, ..self.full(kbps, now_us) }))
-            }
+        // Region packets, and the masked pictures 4:4:4 has for plain ones, need the canvas before.
+        let compare = self.chooser.mode == Mode::Regions || self.chroma_444;
+        if compare && busy {
+            return Some(Step::Wait);
         }
+        if offered > 0 {
+            self.chooser.note_offered(offered);
+        }
+        if compare || self.tiered && self.quick.ready() && !busy {
+            return None;
+        }
+        (self.quick.alone, self.quick.seen) = (!busy, 0);
+        Some(Step::Encode(Job { estimate: true, video: true, ..self.full(kbps, now_us) }))
     }
 
     /// For a plain picture ([`Job::estimate`]): the capture compared with the one before.
-    pub fn estimate(&mut self, plan: Option<Plan>, cur: Nv12, now_us: u64) {
+    pub fn estimate(&mut self, plan: Option<Plan>, cur: BiPlanar, now_us: u64) {
         if self.chooser.mode != Mode::Plain {
             return;
         }
-        self.guess(plan.as_ref(), cur, self.base.unwrap_or(0));
-        self.seen(plan.as_ref());
+        self.compared(plan.as_ref(), cur, now_us);
+    }
+
+    fn compared(&mut self, plan: Option<&Plan>, cur: BiPlanar, now_us: u64) {
+        self.guess(plan, cur, self.base.unwrap_or(0));
+        self.seen(plan);
         let Some(plan) = plan.filter(|p| p.route != Route::Still) else { return };
         if self.quick.quiet {
             let base = self.base.unwrap_or(0);
             let packet = match plan.route {
                 Route::Full => None,
                 Route::Moves => Some(plan.header(base, self.w, self.h).len()),
-                _ => regions::inline(&plan, cur, base).map(|b| b.len()),
+                _ => regions::inline(plan, cur, base).map(|b| b.len()),
             };
-            let cost = self.cost(&plan, packet, now_us);
-            let fits = cost.is_some_and(|c| self.quick.spend(c) | self.fits(&plan, packet, c).is_some());
+            let cost = self.cost(plan, packet, now_us);
+            let fits = cost.is_some_and(|c| self.quick.spend(c) | self.fits(plan, packet, c).is_some());
             self.quick.light &= cost.is_some();
             self.quick.misses = if fits { 0 } else { self.quick.misses.saturating_add(1) };
             if self.quick.alone {
-                self.quick.seen = pixels(&plan);
+                self.quick.seen = pixels(plan);
             }
         }
     }
 
     /// What region updates would send for the change a plain picture carries: counted for
     /// [`Chooser`].
-    fn guess(&mut self, plan: Option<&Plan>, cur: Nv12, base: u32) {
+    fn guess(&mut self, plan: Option<&Plan>, cur: BiPlanar, base: u32) {
         let canvas_px = self.w as u64 * self.h as u64;
         let (bytes, whole, region_px) = plan.map_or((0, true, canvas_px), |p| self.shadow(p, cur, base));
         // A local change: region updates encode half the canvas at most (nothing for moves and
@@ -595,13 +614,13 @@ impl RegionCoder {
     }
 
     /// The step for a capture compared with the last committed picture.
-    pub fn decide(&mut self, plan: Option<Plan>, cur: Nv12, kbps: u32, now_us: u64) -> Step {
+    pub fn decide(&mut self, plan: Option<Plan>, cur: BiPlanar, kbps: u32, now_us: u64) -> Step {
         self.decide_after(plan, cur, kbps, now_us, None)
     }
 
     /// At most one older region picture may be pending. Its source is the comparison input.
     /// Predict its id only for the header, never advance the committed canvas here.
-    pub fn decide_after(&mut self, plan: Option<Plan>, cur: Nv12, kbps: u32, now_us: u64, prior: Option<&Job>) -> Step {
+    pub fn decide_after(&mut self, plan: Option<Plan>, cur: BiPlanar, kbps: u32, now_us: u64, prior: Option<&Job>) -> Step {
         let video = self.chooser.mode == Mode::Plain;
         let (Some(base), false, Some(plan)) = (self.base, self.full_key, plan) else {
             return Step::Encode(Job { video, ..self.full(kbps, now_us) });
@@ -627,12 +646,21 @@ impl RegionCoder {
         if plan.route == Route::Full || (moved(&plan) + pixels(&plan)) * REFINE_LARGE as u64 > self.w as u64 * self.h as u64 {
             self.canvas.moved = now_us;
         }
-        if video && !self.worth(&plan, packet.as_ref().map(Vec::len), kbps, now_us) {
-            self.guess(Some(&plan), cur, base);
-            self.seen(Some(&plan));
-            self.quick.quiet = false;
-            self.quick.misses += 1;
-            return Step::Encode(Job { video, pixels: pixels(&plan), ..self.full(kbps, now_us) });
+        // (A 4:4:4 packet is as sharp as it gets: no whole picture is worth more. And 4:4:4 compares
+        // first even while quick updates have no chance.)
+        if video && !(self.chroma_444 && packet.is_some()) {
+            let quick = self.quick.ready() || !self.chroma_444;
+            if !quick || !self.worth(&plan, packet.as_ref().map(Vec::len), kbps, now_us) {
+                if quick {
+                    self.guess(Some(&plan), cur, base);
+                    self.seen(Some(&plan));
+                    self.quick.quiet = false;
+                    self.quick.misses += 1;
+                } else {
+                    self.compared(Some(&plan), cur, now_us);
+                }
+                return Step::Encode(Job { video, pixels: pixels(&plan), ..self.whole(&plan, base, kbps, now_us) });
+            }
         }
         if let Some(bytes) = packet {
             if prior.is_some() {
@@ -643,7 +671,7 @@ impl RegionCoder {
             return Step::Packet(bytes);
         }
         if plan.route == Route::Full {
-            return Step::Encode(self.full(kbps, now_us));
+            return Step::Encode(self.whole(&plan, base, kbps, now_us));
         }
         let mut step = self.job(plan, base, kbps, now_us, false);
         if let (Some(p), Step::Encode(j)) = (prior, &mut step) {
@@ -703,7 +731,9 @@ impl RegionCoder {
     /// What a plain picture of `plan` would cost. None: less than `cost`, that of a region update.
     fn fits(&self, plan: &Plan, packet: Option<usize>, cost: u64) -> Option<u64> {
         let q = &self.quick;
-        let plain = q.whole + q.per_pixel.unwrap_or(0) * pixels(plan) / 65536;
+        // (Of a 4:4:4 canvas a plain picture leaves all it changes to be sent again sharp.)
+        let again = if self.chroma_444 { self.canvas.cost } else { 0 };
+        let plain = q.whole + (q.per_pixel.unwrap_or(0) + again) * pixels(plan) / 65536;
         // What is owed is paid back by packets that cost less: those of a known size always may.
         // An atlas picture's is a guess: the next ones wait until the last ones' are made up for.
         let spare = if packet.is_some() { q.credit.max(0) } else { q.credit };
@@ -793,7 +823,7 @@ impl RegionCoder {
     /// picture at [`REFINE_QP`] (a masked one would be no sharper: they wait instead). `busy`, the
     /// result and the steps after it are as [`plan`](Self::plan)'s; the platform asks again after
     /// [`refine_due`](Self::refine_due).
-    pub fn refine(&mut self, cur: Nv12, kbps: u32, now_us: u64, busy: bool) -> Step {
+    pub fn refine(&mut self, cur: BiPlanar, kbps: u32, now_us: u64, busy: bool) -> Step {
         self.sent();
         let (Some(base), false) = (self.base, self.full_key) else { return Step::Still };
         if !self.tiered || self.canvas.blurred == 0 || now_us < self.canvas.next.max(self.canvas.due) {
@@ -808,12 +838,14 @@ impl RegionCoder {
             return Step::Still;
         }
         self.canvas.look(now_us);
-        let most = (refine_budget(kbps) * 1024 / self.canvas.cost.max(1)).clamp(64, REFINE_MAX_BLOCKS as u64) as usize;
+        let most = if self.chroma_444 { REFINE_MAX_BLOCKS_444 } else { REFINE_MAX_BLOCKS };
+        let most = (refine_budget(kbps) * 1024 / self.canvas.cost.max(1)).clamp(64, most as u64) as usize;
+        let most = most.min(regions::refinement_blocks(self.w, self.h, self.chroma_444).max(1));
         let blocks = self.canvas.settled(most, self.w, self.h, now_us);
         if blocks.is_empty() {
             return Step::Still;
         }
-        let plan = regions::refinement(&blocks, self.w, self.h);
+        let plan = regions::refinement(&blocks, self.w, self.h, self.chroma_444);
         if plan.route == Route::Atlas {
             if let Some(bytes) = regions::inline(&plan, cur, base) {
                 self.stats.add(Route::Inline as u8, bytes.len());
@@ -858,9 +890,24 @@ impl RegionCoder {
         Job::new(kbps, std::mem::take(&mut self.full_key), now_us, None)
     }
 
+    /// A plain picture for the change `plan`: of a 4:4:4 canvas it replaces only that (all of it at
+    /// most: the next capture can be compared while this one is encoded).
+    fn whole(&mut self, plan: &Plan, base: u32, kbps: u32, now_us: u64) -> Job {
+        let mut job = self.full(kbps, now_us);
+        if self.chroma_444 {
+            let header = match plan.route {
+                Route::Full => Plan::all(self.w, self.h).header(base, self.w, self.h),
+                _ => plan.header(base, self.w, self.h),
+            };
+            job.plan = Some(PlanBytes { header, near: plan.near });
+            masked(&mut job);
+        }
+        job
+    }
+
     /// What region updates would send for `plan` (sent as a plain picture instead): bytes,
     /// whether a whole capture is part of it, and the encoded ASIC picture area in pixels.
-    fn shadow(&self, plan: &Plan, cur: Nv12, base: u32) -> (u64, bool, u64) {
+    fn shadow(&self, plan: &Plan, cur: BiPlanar, base: u32) -> (u64, bool, u64) {
         let canvas_px = self.w as u64 * self.h as u64;
         let header = 18 + 12 * (plan.moves.len() + plan.copies.len()) as u64;
         match plan.route {
@@ -980,16 +1027,11 @@ impl RegionCoder {
         self.chooser.summary()
     }
 
-    /// Copies the changed blocks of `cur` into the atlas planes (`Job::atlas` sized).
-    pub fn pack(&self, job: &Job, cur: Nv12, y: &mut [u8], ys: usize, uv: &mut [u8], uvs: usize) -> bool {
-        self.pack_part(job, false, cur, y, ys, uv, uvs)
-    }
-
-    pub fn pack_part(&self, job: &Job, second: bool, cur: Nv12, y: &mut [u8], ys: usize, uv: &mut [u8], uvs: usize) -> bool {
-        let (Some(plan), Some(_)) = (&job.plan, job.atlas) else { return false };
+    /// What to [`regions::pack`] into the atlas (the `second`) of `job`, sized as the job says.
+    pub fn part(&self, job: &Job, second: bool) -> Option<Plan> {
+        let (Some(plan), Some(_)) = (&job.plan, job.atlas) else { return None };
         let base = u32::from_le_bytes(plan.header[4..8].try_into().unwrap());
-        let Some(plan) = regions::Update::atlas_part(&plan.header, self.w, self.h, base, second) else { return false };
-        regions::pack(&plan, cur, y, ys, uv, uvs).is_some()
+        regions::Update::atlas_part(&plan.header, self.w, self.h, base, second)
     }
 
     /// The atlas encoder for `job` couldn't be opened (or packed): the picture goes to the
@@ -1089,7 +1131,7 @@ impl RegionCoder {
         let total = payload + header_len;
         if job.refine {
             self.count_refined(total);
-        } else if job.plan.is_none() || key && job.atlas.is_none() {
+        } else if job.plan.is_none() || job.video || key && job.atlas.is_none() {
             self.count(total, key, job.planned_us);
         } else {
             let (expected, sharp) = match job.atlas {
@@ -1106,7 +1148,7 @@ impl RegionCoder {
                 self.stats.add(Route::Full as u8, au.len());
                 // Plain video's pictures: as sharp as plain video gets (the next ones sharpen what
                 // stays). An IDR, or a whole picture among region updates: the rate spent once.
-                if job.video && !key {
+                if job.video && !key && !self.chroma_444 {
                     self.canvas.clear();
                 } else {
                     self.canvas.blur(job.planned_us);
@@ -1130,6 +1172,9 @@ impl RegionCoder {
                 if job.refine {
                     self.stats.refined.0 += 1;
                     self.stats.refined.1 += header.len() as u64;
+                }
+                if job.video {
+                    self.settle(&job, au.len() as u64, key);
                 }
                 // A refinement that went masked is no sharper than what the viewer has.
                 let qp = if job.atlas.is_some() { job.qp } else { RATE_CONTROLLED };
@@ -1435,7 +1480,7 @@ fn refine_budget(kbps: u32) -> u64 {
 
 /// The changes from `prev` to `cur` (`tiered`: as [`RegionCoder::new`]'s; `near`:
 /// [`RegionCoder::near`]).
-pub fn analyze(tiered: bool, near: bool, prev: Nv12, cur: Nv12) -> Option<Plan> {
+pub fn analyze(tiered: bool, near: bool, prev: BiPlanar, cur: BiPlanar) -> Option<Plan> {
     match (tiered, near) {
         (true, true) => regions::analyze_near(prev, cur),
         (true, false) => regions::analyze_tiered(prev, cur),

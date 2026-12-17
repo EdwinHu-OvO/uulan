@@ -47,7 +47,7 @@ usage: uulan                      open the main window
                       exact stream size (the host keeps the aspect ratio, never upscales)
   --fps N             frame rate cap
   --bitrate KBPS      video bitrate (default: from the quality preset)
-  --codec auto|h264|hevc|hevc-regions
+  --codec auto|h264|hevc|hevc-regions|hevc-regions-444
   --display ID        host display id (default: main display)
   --screen WxH[@PCT]  the screen to tell the host about (pixels, scale in percent; default: the
                       one the window opens on): a host with no monitor of its own makes a
@@ -150,9 +150,9 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
                     "h264" | "avc" => CodecPref::H264,
                     "hevc" | "h265" => CodecPref::Hevc,
                     // HEVC region updates (a Windows viewer of a Mac host).
-                    "hevc-regions" => {
+                    name @ ("hevc-regions" | "hevc-regions-444") => {
                         s.hevc_regions = true;
-                        s.chroma_444 = false;
+                        s.chroma_444 = name == "hevc-regions-444";
                         CodecPref::Hevc
                     }
                     c => bail!("unknown codec {c}"),
@@ -505,7 +505,13 @@ fn run_cli(cli: Cli) -> Result<()> {
         eprintln!(
             "connected to {}: {} {}x{}@{} {} kbps, audio {}, clipboard {}",
             i.host_name,
-            if i.regions { "HEVC regions" } else if i.hevc { "HEVC" } else { "H.264" },
+            match (i.hevc, i.chroma_444, i.regions) {
+                (true, true, true) => "HEVC 4:4:4 regions",
+                (true, false, true) => "HEVC regions",
+                (true, true, false) => "HEVC 4:4:4",
+                (true, false, false) => "HEVC",
+                _ => "H.264",
+            },
             i.width,
             i.height,
             i.fps,

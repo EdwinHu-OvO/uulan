@@ -22,8 +22,11 @@ struct Seen {
     stopped: bool,
 }
 
+#[derive(Default)]
 struct FakeHost {
     seen: Arc<Mutex<Seen>>,
+    /// More than the ones below.
+    caps: u32,
 }
 
 impl Host for FakeHost {
@@ -31,7 +34,7 @@ impl Host for FakeHost {
         OS_MAC
     }
     fn caps(&self) -> u32 {
-        CAP_PRIVACY_COVER | CAP_SMALL_PACKETS | CAP_STREAM_RESIZE
+        self.caps | CAP_PRIVACY_COVER | CAP_SMALL_PACKETS | CAP_STREAM_RESIZE
     }
     fn name(&self) -> String {
         "fake".into()
@@ -51,7 +54,7 @@ struct FakeSession {
 
 impl HostSession for FakeSession {
     fn displays(&self) -> Vec<DisplayInfo> {
-        FakeHost { seen: self.seen.clone() }.displays()
+        FakeHost::default().displays()
     }
     fn display(&self) -> (u32, String) {
         (1, "Fake".into())
@@ -61,7 +64,16 @@ impl HostSession for FakeSession {
         let size = window_size(NATIVE, base, spec.viewport, 0);
         let (fps, _) = (spec.rates)(base, size);
         let v = Arc::new(FakeVideo {
-            info: Mutex::new(VideoInfo { native: NATIVE, base, size, hevc: spec.hevc, encoder: "fake".into(), ..Default::default() }),
+            info: Mutex::new(VideoInfo {
+                native: NATIVE,
+                base,
+                size,
+                hevc: spec.hevc,
+                chroma_444: spec.chroma_444,
+                regions: spec.regions != 0,
+                encoder: "fake".into(),
+                ..Default::default()
+            }),
             fps: AtomicU32::new(fps),
             next_id: AtomicU32::new(1),
             key: AtomicBool::new(true),
@@ -216,7 +228,7 @@ fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
 #[test]
 fn viewer_and_engine_over_loopback() {
     let seen = Arc::new(Mutex::new(Seen::default()));
-    let host = Arc::new(FakeHost { seen: seen.clone() });
+    let host = Arc::new(FakeHost { seen: seen.clone(), caps: 0 });
     let tlog = std::env::temp_dir().join(format!("uulan-loopback-{}.jsonl", std::process::id()));
     let _ = std::fs::remove_file(&tlog);
     let opts = Options { port: 0, password: "pw".into(), discovery: false, telemetry_log: Some(tlog.clone()), ..Default::default() };
@@ -320,4 +332,18 @@ fn viewer_and_engine_over_loopback() {
     assert!(events.iter().any(|e| e == "interval"), "{events:?}");
     assert!(events.iter().any(|e| e == "stream_resize"), "{events:?}");
     let _ = std::fs::remove_file(&tlog);
+}
+
+#[test]
+fn region_updates_and_full_chroma_are_agreed_on_together() {
+    for caps in [0, CAP_HEVC_REGIONS] {
+        let opts = Options { port: 0, password: "pw".into(), discovery: false, ..Default::default() };
+        let server = Server::start(Arc::new(FakeHost { caps, ..Default::default() }), opts).unwrap();
+        for (regions, chroma_444) in [(false, true), (true, false), (true, true)] {
+            let client = net::connect("127.0.0.1", server.port(), &Params { regions, chroma_444, ..params("pw") }).unwrap();
+            let granted = regions && caps != 0;
+            let i = &client.info;
+            assert_eq!((i.hevc, i.regions, i.dual_atlas, i.chroma_444), (true, granted, granted, chroma_444), "{caps} {regions}");
+        }
+    }
 }

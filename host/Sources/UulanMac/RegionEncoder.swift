@@ -11,6 +11,9 @@ import VideoToolbox
 /// IDR. This keeps the capture sent last and the VideoToolbox encoders, the full-size one and one per
 /// atlas size (all opened ahead), and does as told, a capture at a time on its own thread.
 ///
+/// Every encoder is a 4:2:0 one, for 4:4:4 captures too: the engine packs those into the NV12 pictures
+/// (the changed blocks with full chroma, or the whole of one without).
+///
 /// Two tickets at most, including full-size pictures, atlas pictures and ready packets. Compare
 /// with the newest submitted source. VT callbacks publish in FIFO order under the output lock,
 /// even across sessions and when a callback runs before submit returns.
@@ -21,7 +24,7 @@ import VideoToolbox
 final class RegionEncoder: FrameEncoder {
     let width: Int
     let height: Int
-    let chroma444 = false
+    let chroma444: Bool
     var sendBacklogUs: (() -> UInt64)?
 
     private let id: UInt64
@@ -127,6 +130,8 @@ final class RegionEncoder: FrameEncoder {
     private var warmedUs: UInt64 = 0
     /// The next planned capture is likely a region update (else a plain picture).
     private var lastPlanRegion = false
+    /// The last planned capture went as a picture of plain video.
+    private var lastPlanVideo = false
     private let closer = DispatchQueue(label: "uulan.regions.close", qos: .utility)
     private let estimateQueue = DispatchQueue(label: "uulan.regions.estimate", qos: .userInitiated)
     /// When to send blurred blocks again (Clock µs; 0: nothing blurred).
@@ -137,12 +142,13 @@ final class RegionEncoder: FrameEncoder {
         return nextFrameId
     }
 
-    init(id: UInt64, width: Int, height: Int, fps: Int, bitrateKbps: Int, firstFrameId: UInt32 = 1,
+    init(id: UInt64, width: Int, height: Int, fps: Int, bitrateKbps: Int, chroma444: Bool, firstFrameId: UInt32 = 1,
          engineUs: @escaping (UInt64) -> UInt64, refineAfterUs: @escaping () -> UInt64) throws {
         guard width > 0, height > 0, width <= 8192, height <= 8192, width % 2 == 0, height % 2 == 0 else {
             throw HostError.encoder("HEVC regions: unsupported size \(width)x\(height)")
         }
         self.id = id
+        self.chroma444 = chroma444
         self.width = width
         self.height = height
         self.fps = fps
@@ -152,7 +158,7 @@ final class RegionEncoder: FrameEncoder {
         self.refineAfterUs = refineAfterUs
         // Fail now (the session falls back) rather than on the first picture.
         full = try Track(width: width, height: height, fps: fps, kbps: bitrateKbps, atlas: false)
-        log("encoder: HEVC regions \(width)x\(height)@\(fps) \(bitrateKbps)kbps")
+        log("encoder: HEVC regions\(chroma444 ? " 4:4:4" : "") \(width)x\(height)@\(fps) \(bitrateKbps)kbps")
         let t = Thread { [weak self] in self?.run() }
         t.name = "uulan.regions"
         t.qualityOfService = .userInteractive
@@ -162,7 +168,7 @@ final class RegionEncoder: FrameEncoder {
 
     func submit(_ pixelBuffer: CVPixelBuffer, pts: CMTime, captureUs: UInt64) {
         guard CVPixelBufferGetWidth(pixelBuffer) == width, CVPixelBufferGetHeight(pixelBuffer) == height,
-              CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange else { return }
+              CVPixelBufferGetPixelFormatType(pixelBuffer) == (chroma444 ? Self.yuv444 : Self.yuv420) else { return }
         let enqueuedUs = Clock.nowUs()
         lock.lock()
         guard running else { lock.unlock(); return }
@@ -307,7 +313,7 @@ final class RegionEncoder: FrameEncoder {
                     // Coalescing under ASIC bandwidth pacing is expected in region mode; in plain
                     // mode keep reporting sustained full-screen deficits so the adaptive controller
                     // can step fps when full-frame video cannot reach the target.
-                    paceHoldUntilUs = lastPlanRegion ? (paceReadyUs + 4_000) : 0
+                    paceHoldUntilUs = lastPlanVideo ? 0 : (paceReadyUs + 4_000)
                     if flight.first?.atlas == true { statJitWait += 1 }
                 case .onCompletion:
                     // Queued work past the model, or a stall: the encoder really is behind.
@@ -384,6 +390,9 @@ final class RegionEncoder: FrameEncoder {
     /// How long comparing a capture and packing what changed may take.
     private static let burstUs: UInt64 = 2_500
 
+    static let yuv420 = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    static let yuv444 = kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+
     /// Captures further apart than this don't flow: none is expected.
     private static let flowUs: UInt64 = 50_000
     /// Refinement gives way to captures for this long at most.
@@ -423,7 +432,7 @@ final class RegionEncoder: FrameEncoder {
         // Locked when the engine asks for the pixels: that waits for the GPU to finish the
         // picture, and a whole capture goes to VideoToolbox as it is (it waits itself).
         var curLocked = false, prevLocked = false
-        var cur = UulanNv12(), old = prev.map { _ in UulanNv12() }
+        var cur = UulanBiPlanar(), old = prev.map { _ in UulanBiPlanar() }
         func lockPictures() -> Bool {
             curLocked = CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess
             guard curLocked else { return false }
@@ -476,8 +485,8 @@ final class RegionEncoder: FrameEncoder {
         if !refine {
             // What the next capture will likely be, for how early it starts planning.
             switch step {
-            case 1, 5: lastPlanRegion = true
-            case 2: lastPlanRegion = plan[9] == 0
+            case 1, 5: (lastPlanRegion, lastPlanVideo) = (true, false)
+            case 2: (lastPlanRegion, lastPlanVideo) = (plan[9] & 1 == 0, plan[9] & 2 != 0)
             default: break
             }
         }
@@ -540,13 +549,13 @@ final class RegionEncoder: FrameEncoder {
             // Prepare both inputs first. A failed allocation can still take the masked route
             // without advancing either compression session's reference pictures.
             if let t = atlasTrack(atlasSize, fps: fps, kbps: rate, pair: otherSize),
-               let a = packAtlas(atlasSize, from: &cur, second: false) {
+               let a = pack(atlasSize, from: &cur, second: false) {
                 qp = Int(plan[8])
                 track = t
                 picture = a
                 if otherSize != 0,
                    let t2 = atlasTrack(otherSize, fps: fps, kbps: Int(plan[12]), pair: atlasSize),
-                   let a2 = packAtlas(otherSize, from: &cur, second: true) {
+                   let a2 = pack(otherSize, from: &cur, second: true) {
                     extra = (t2, a2)
                 }
             }
@@ -563,14 +572,21 @@ final class RegionEncoder: FrameEncoder {
                 rate = Int(o[1])
             }
         }
-        // VideoToolbox reads the pictures itself.
-        unlock()
         if track == nil {
             if full == nil {
                 full = try? Track(width: width, height: height, fps: fps, kbps: kbps, atlas: false)
             }
             track = full
+            if chroma444 {
+                if (curLocked || lockPictures()), let whole = pack(UInt32(width) << 16 | UInt32(height), from: &cur, second: false) {
+                    picture = whole
+                } else {
+                    track = nil
+                }
+            }
         }
+        // VideoToolbox reads the pictures itself.
+        unlock()
         let submitUs = Clock.nowUs()
         let pixels = atlasSize == 0 ? 0 : Int(plan[0] * plan[1] + plan[10] * plan[11])
         let ticket = Ticket(pb, captureUs: captureUs, submitUs: submitUs, readyPacket: false, refine: refine,
@@ -601,7 +617,7 @@ final class RegionEncoder: FrameEncoder {
                 self?.completed(ticket, au, second: true)
             }
         }
-        if plan[9] != 0, let prev { scheduleEstimate(prev, pb) }
+        if plan[9] & 1 != 0, let prev { scheduleEstimate(prev, pb) }
     }
 
     /// Runs the plain-mode shadow comparison off the encode thread (at most one in flight so CPU
@@ -693,7 +709,7 @@ final class RegionEncoder: FrameEncoder {
                 busyUs = pacer.observe(pixels: first.atlas ? first.atlasPixels : width * height,
                                        pictures: first.dual ? 2 : 1, prepareUs: first.prepareUs,
                                        submitUs: first.submitUs, doneUs: doneUs, key: au.key || extra.key,
-                                       region: first.atlas && !first.refine, fps: target)
+                                       region: (first.atlas || chroma444) && !first.refine, fps: target)
                 let mpps = pacer.estimatedBandwidthMpps
                 lock.lock()
                 statAsicMpps = mpps
@@ -760,12 +776,13 @@ final class RegionEncoder: FrameEncoder {
         lock.unlock()
     }
 
-    private static func planes(_ pb: CVPixelBuffer) -> UulanNv12 {
-        UulanNv12(
+    private static func planes(_ pb: CVPixelBuffer) -> UulanBiPlanar {
+        UulanBiPlanar(
             y: CVPixelBufferGetBaseAddressOfPlane(pb, 0)?.assumingMemoryBound(to: UInt8.self),
             y_stride: CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
             uv: CVPixelBufferGetBaseAddressOfPlane(pb, 1)?.assumingMemoryBound(to: UInt8.self),
-            uv_stride: CVPixelBufferGetBytesPerRowOfPlane(pb, 1))
+            uv_stride: CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
+            chroma_444: CVPixelBufferGetPixelFormatType(pb) == yuv444)
     }
 
     // MARK: atlases
@@ -858,8 +875,9 @@ final class RegionEncoder: FrameEncoder {
         ] as CFDictionary
     }
 
-    /// An atlas picture with the changed blocks of `cur`.
-    private func packAtlas(_ size: UInt32, from cur: inout UulanNv12, second: Bool) -> CVPixelBuffer? {
+    /// The NV12 picture the engine makes of `cur` for an encoder of this size: an atlas with the
+    /// changed blocks, or (the full-size one's) all of it.
+    private func pack(_ size: UInt32, from cur: inout UulanBiPlanar, second: Bool) -> CVPixelBuffer? {
         if pools[size] == nil {
             var pool: CVPixelBufferPool?
             guard CVPixelBufferPoolCreate(nil, nil, Self.attributes(Int(size >> 16), Int(size & 0xFFFF)), &pool) == kCVReturnSuccess else { return nil }

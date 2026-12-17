@@ -153,7 +153,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             displayID = display.displayID
             activeFps = max(10, fps)
             let hz = displayRefreshRate(displayID)
-            preferDisplayStream = !chroma444 && hz > 60 && activeFps > 60 &&
+            preferDisplayStream = hz > 60 && activeFps > 60 &&
                 ProcessInfo.processInfo.environment["UULAN_CAPTURE"] != "sck"
             func configuration(_ format: OSType) -> SCStreamConfiguration {
                 let cfg = SCStreamConfiguration()
@@ -212,7 +212,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             do {
                 let epoch = sessionEpoch
                 guard let source = DisplayStream(display: displayID, width: cfg.width, height: cfg.height,
-                                                 cursor: cfg.showsCursor, queue: queue, frame: { [weak self] pb, time in
+                                                 format: cfg.pixelFormat, cursor: cfg.showsCursor, queue: queue, frame: { [weak self] pb, time in
                     self?.displayFrame(pb, time: time, epoch: epoch)
                 }, interrupted: { [weak self] reason in
                     self?.configQueue.async { [weak self] in self?.displayInterrupted(epoch: epoch, reason: reason) }
@@ -336,7 +336,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         let format = cfg.pixelFormat == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
             ? "444v" : (cfg.pixelFormat == kCVPixelFormatType_32BGRA ? "BGRA" : "420v")
-        let backend = source.map { $0.usesRGB10 ? "CGDisplayStream (RGB10)" : "CGDisplayStream (NV12)" } ?? "ScreenCaptureKit"
+        let backend = source.map { $0.usesRGB10 ? "CGDisplayStream (RGB10)" : "CGDisplayStream" } ?? "ScreenCaptureKit"
         log("capture: display \(displayID) (\(hz)Hz) -> \(cfg.width)x\(cfg.height) @\(activeFps)fps \(format) " +
             "via \(backend), pacing=\(pace ? "fractional" : "source"), cursor in video=\(cfg.showsCursor), audio=\(cfg.capturesAudio)")
     }

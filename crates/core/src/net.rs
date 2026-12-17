@@ -960,7 +960,8 @@ fn hello(p: &Params) -> Vec<u8> {
     }
     // The stream trailer: the HelloAck then ends with what was granted.
     if p.regions {
-        w.u32(crate::regions::CAP_REGIONS | crate::regions::CAP_TIERS | crate::regions::CAP_DUAL_ATLAS);
+        use crate::regions::{CAP_444, CAP_DUAL_ATLAS, CAP_REGIONS, CAP_TIERS};
+        w.u32(CAP_REGIONS | CAP_TIERS | CAP_DUAL_ATLAS | if p.chroma_444 { CAP_444 } else { 0 });
     }
     w.0
 }
@@ -1027,8 +1028,10 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             info.host_os = r.u8().unwrap_or(OS_MAC);
             info.caps = r.u32().unwrap_or_else(|| legacy_caps(info.host_os));
             let stream = if p.regions { r.u32().unwrap_or(0) } else { 0 };
-            info.regions = stream & crate::regions::CAP_TIERS != 0 && info.hevc && !info.chroma_444;
-            info.dual_atlas = info.regions && stream & crate::regions::CAP_DUAL_ATLAS != 0;
+            use crate::regions::{CAP_444, CAP_DUAL_ATLAS, CAP_REGIONS, CAP_TIERS};
+            let needed = CAP_REGIONS | CAP_TIERS | if info.chroma_444 { CAP_444 } else { 0 };
+            info.regions = info.hevc && stream & needed == needed;
+            info.dual_atlas = info.regions && stream & CAP_DUAL_ATLAS != 0;
             Some(info)
         })
     };
@@ -2405,6 +2408,8 @@ mod tests {
         p.screen = None;
         p.regions = true;
         assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32, 0]);
+        p.chroma_444 = true;
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512, 0]);
     }
 
     fn hello_ack_payload() -> Vec<u8> {

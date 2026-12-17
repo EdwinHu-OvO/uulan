@@ -162,23 +162,24 @@ uint64_t uulan_hs_backlog_us(uint64_t id);
 // HEVC region updates (UulanMac/RegionEncoder.swift): the engine decides what each capture
 // becomes; Swift keeps the captures and the VideoToolbox encoders.
 
-/// An NV12 picture's planes (a locked CVPixelBuffer).
+/// An NV12 or 444v picture's planes (a locked CVPixelBuffer).
 typedef struct {
     uint8_t *y;
     size_t y_stride;
     uint8_t *uv;
     size_t uv_stride;
-} UulanNv12;
+    bool chroma_444;
+} UulanBiPlanar;
 /// Compare cur with the newest submitted source (prev, NULL if none). One thread plans.
 /// Output callbacks may run during comparison. Finish at most two jobs in submission order.
 /// 0: nothing to send; 1: a packet went out as frame_id; 2: encode, out[14] = atlas w, h
 /// (0: full-size encoder), kbps, IDR, two atlas sizes the viewer lets go of (w, h; 0 none;
 /// their encoders may stay open: the next picture of one is an IDR), atlas QP
-/// (0: rate control), call uulan_hs_region_estimate, second atlas w, h, kbps, IDR (w = 0 if absent);
+/// (0: rate control), flags (bit 0: call uulan_hs_region_estimate, bit 1: a picture of plain video), second atlas w, h, kbps, IDR (w = 0 if absent);
 /// 3: wait for the oldest job and retry;
 /// 4: lock the pictures and retry with planes; 5: a queued move/inline packet, finish with
 /// an empty access unit when it reaches the front.
-uint8_t uulan_hs_region_plan(uint64_t id, const UulanNv12 *prev, const UulanNv12 *cur, uint16_t w, uint16_t h,
+uint8_t uulan_hs_region_plan(uint64_t id, const UulanBiPlanar *prev, const UulanBiPlanar *cur, uint16_t w, uint16_t h,
                              bool force_key, uint32_t kbps, uint32_t fps, uint32_t offered, bool interacting,
                              uint64_t capture_us, uint32_t frame_id, uint32_t *out);
 /// The calling thread works in short bursts that the stream waits for: told of each and of when it
@@ -196,15 +197,16 @@ void uulan_hs_region_ready(uint64_t id, bool ready);
 /// Blocks the viewer got blurred (atlas pictures at a high QP, masked pictures) that have stopped
 /// changing, sent again sharp from `cur` (the capture sent last): returns and does as
 /// uulan_hs_region_plan (its packet or picture carries no capture: now is its capture time).
-uint8_t uulan_hs_region_refine(uint64_t id, const UulanNv12 *cur, uint16_t w, uint16_t h, uint32_t kbps,
+uint8_t uulan_hs_region_refine(uint64_t id, const UulanBiPlanar *cur, uint16_t w, uint16_t h, uint32_t kbps,
                                uint32_t frame_id, uint32_t *out);
 /// When to call uulan_hs_region_refine next: µs from now; 0: nothing is blurred.
 uint64_t uulan_hs_region_refine_due(uint64_t id);
 /// A plain picture handed to the encoder (out[9] of the plan): `cur` compared with `prev` (the
 /// capture before it), for what region updates would have sent instead.
-void uulan_hs_region_estimate(uint64_t id, const UulanNv12 *prev, const UulanNv12 *cur, uint16_t w, uint16_t h);
-/// Copies the changed blocks of `cur` into `atlas` (the planned atlas size).
-bool uulan_hs_region_pack(uint64_t id, const UulanNv12 *cur, uint16_t w, uint16_t h, const UulanNv12 *atlas, bool second);
+void uulan_hs_region_estimate(uint64_t id, const UulanBiPlanar *prev, const UulanBiPlanar *cur, uint16_t w, uint16_t h);
+/// What the newest job sends of `cur`, as the NV12 picture its encoder takes: the changed blocks in an
+/// atlas (`second`: the second one's) of the planned size, or all of a 4:4:4 capture.
+bool uulan_hs_region_pack(uint64_t id, const UulanBiPlanar *cur, uint16_t w, uint16_t h, const UulanBiPlanar *out, bool second);
 /// The atlas encoder couldn't be opened or packed: encode the whole capture with the full-size
 /// encoder instead; out[2] = IDR, kbps.
 bool uulan_hs_region_unavailable(uint64_t id, uint32_t *out);

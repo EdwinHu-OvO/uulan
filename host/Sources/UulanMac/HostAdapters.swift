@@ -210,10 +210,10 @@ final class HostSessionAdapter {
                 uulan_hs_frame(id, b.baseAddress, b.count, key, conv(cap), conv(encDone), fid)
             }
         }
-        let enc = try makeEncoder(width: w, height: h, fps: fps, kbps: kbps, hevc: hevc, chroma444: hevc && want444,
+        var enc = try makeEncoder(width: w, height: h, fps: fps, kbps: kbps, hevc: hevc, chroma444: hevc && want444,
                                   regions: hevc && regions != 0, firstFrameId: 1, output: output)
-        let actual444 = enc.chroma444
-        let regionsOn = enc is RegionEncoder
+        var actual444 = enc.chroma444
+        var regionsOn = enc is RegionEncoder
         sink.set(enc)
         let inj = InputInjector(displayID: display.displayID, scrollScale: 0.4)
 
@@ -245,8 +245,21 @@ final class HostSessionAdapter {
         do {
             try cap.start(display: display, width: baseW, height: baseH, fps: fps, showCursor: cursorInVideo,
                           audio: audio, chroma444: actual444)
+            if regionsOn && actual444 && cap.pixelFormat == kCVPixelFormatType_32BGRA {
+                // No planar samples for comparison. Keep the normal BGRA-to-HEVC
+                // path and acknowledge plain video before accepting any frames.
+                sink.set(nil)
+                enc.invalidate()
+                enc = try makeEncoder(width: w, height: h, fps: fps, kbps: kbps, hevc: hevc, chroma444: true,
+                                      regions: false, firstFrameId: 1, output: output)
+                actual444 = enc.chroma444
+                regionsOn = false
+                sink.set(enc)
+                cap.reemitLastFrameIfIdle()
+            }
         } catch {
             sink.set(nil)
+            cap.stop()
             enc.invalidate()
             throw error
         }
@@ -276,7 +289,7 @@ final class HostSessionAdapter {
         if (w, h) != (baseW, baseH) && captureScales(cap) {
             cap.updateSize(width: w, height: h)
         }
-        let codec = hevc ? (regionsOn ? "HEVC regions" : actual444 ? "HEVC 4:4:4" : "HEVC") : "H.264"
+        let codec = (hevc ? (actual444 ? "HEVC 4:4:4" : "HEVC") : "H.264") + (regionsOn ? " regions" : "")
         return [
             "native": [pw, ph], "base": [baseW, baseH], "size": [w, h],
             "hevc": hevc, "chroma_444": actual444, "regions": regionsOn,
@@ -292,10 +305,12 @@ final class HostSessionAdapter {
         var enc: FrameEncoder?
         if regions {
             do {
-                enc = try RegionEncoder(id: id, width: w, height: h, fps: fps, bitrateKbps: kbps, firstFrameId: firstFrameId,
+                enc = try RegionEncoder(id: id, width: w, height: h, fps: fps, bitrateKbps: kbps, chroma444: chroma444,
+                                        firstFrameId: firstFrameId,
                                         engineUs: { $0 > offset ? $0 - offset : 0 },
                                         refineAfterUs: { [weak self] in self?.injector?.refineAfterUs ?? 0 })
-            } catch {
+            } catch where firstFrameId == 1 || !chroma444 {
+                // Later on a 4:4:4 viewer expects these pictures, not plain 4:4:4 ones.
                 log("HEVC regions unavailable (\(error)), plain HEVC instead")
             }
         }
@@ -348,6 +363,8 @@ final class HostSessionAdapter {
         lock.lock()
         if stopped { lock.unlock(); enc.invalidate(); return }
         encoder = enc
+        // (4:2:0 tries region updates again at the next size.)
+        if enc.chroma444 { self.regions = enc is RegionEncoder }
         chroma444 = enc.chroma444
         curW = w; curH = h; curFps = fps
         lock.unlock()
