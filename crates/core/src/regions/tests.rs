@@ -909,6 +909,31 @@ fn a_strong_colours_dithering_is_no_change() {
 }
 
 #[test]
+fn a_fade_of_cb_against_cr_is_a_change() {
+    // Moved, and one Cb in three a step down, one Cr in three a step up: that adds up over a drag.
+    for full in [false, true] {
+        let shot = |dx: usize, fade: bool| {
+            let mut image = if full { Image::new_444(1920, 1080, 0) } else { Image::new(1920, 1080, 0) };
+            if full { image.coloured(200 + dx, 160, 960, 640, 11) } else { image.window(200 + dx, 160, 960, 640, 11) }
+            if fade {
+                for (i, v) in image.uv.iter_mut().enumerate() {
+                    if (i / 2).wrapping_mul(2654435761) >> 7 & 0xff < 85 {
+                        *v = if i % 2 == 0 { v.saturating_sub(1) } else { v.saturating_add(1) };
+                    }
+                }
+            }
+            image
+        };
+        let area = |fade| {
+            let plan = analyze_near(shot(0, false).view(), shot(38, fade).view()).unwrap();
+            plan.moves.iter().map(|m| m.dst.w as usize * m.dst.h as usize).sum::<usize>()
+        };
+        assert!(area(false) > 960 * 640 * 9 / 10, "4:4:4 {full}: {} moved", area(false));
+        assert!(area(true) < 960 * 640 / 20, "4:4:4 {full}: {} moved", area(true));
+    }
+}
+
+#[test]
 #[ignore = "release-mode 4:4:4 planning benchmark"]
 fn uhd_444_benchmark() {
     let (w, h) = (3840, 2160);

@@ -427,7 +427,8 @@ enum Match {
     Near,
 }
 
-/// How the samples of a block differ from those it came from.
+/// How the samples of a block differ from those it came from: the sum of the differences without
+/// their signs, and with them (of the even samples and of the odd ones: Cb and Cr).
 ///
 /// macOS dithers what it puts together for the display, by the place on the screen: a window's
 /// pixels come out another way wherever it is moved (about one in 15 by 1, few by 2 or 3), and
@@ -437,7 +438,7 @@ enum Match {
 struct Noise {
     most: u8,
     sum: u32,
-    up: u32,
+    signed: [i32; 2],
 }
 
 /// The most one sample differs by.
@@ -448,28 +449,33 @@ const NOISE_MOST_444: u8 = 6;
 
 impl Noise {
     fn new(most: u8) -> Self {
-        Self { most, sum: 0, up: 0 }
+        Self { most, sum: 0, signed: [0; 2] }
     }
 
     /// A row's. False: more than dithering.
     #[inline(always)]
     fn add(&mut self, a: &[u8], b: &[u8]) -> bool {
-        let (mut most, mut sum, mut up) = (0, 0u32, 0u32);
-        for (&a, &b) in a.iter().zip(b) {
-            let d = a.abs_diff(b);
-            most = most.max(d);
-            sum += d as u32;
-            up += a.saturating_sub(b) as u32;
+        debug_assert!(a.len() <= BLOCK); // (For 16 bits.)
+        let (mut most, mut sum, mut signed) = (0, 0u16, [0i16; 2]);
+        for (a, b) in a.chunks_exact(2).zip(b.chunks_exact(2)) {
+            for i in 0..2 {
+                let d = a[i].abs_diff(b[i]);
+                most = most.max(d);
+                sum += d as u16;
+                // (Wrong only for what `most` refuses.)
+                signed[i] += a[i].wrapping_sub(b[i]) as i8 as i16;
+            }
         }
-        self.sum += sum;
-        self.up += up;
+        self.sum += sum as u32;
+        self.signed[0] += signed[0] as i32;
+        self.signed[1] += signed[1] as i32;
         most <= self.most
     }
 
     /// Whether that of `n` samples is dithering.
     fn dithering(&self, n: usize) -> bool {
         let n = n as u32;
-        self.sum * 8 <= n * 5 && (self.up * 2).abs_diff(self.sum) <= n / 16 + 8
+        self.sum * 8 <= n * 5 && self.signed.iter().all(|d| d.unsigned_abs() <= n / 32 + 8)
     }
 }
 
