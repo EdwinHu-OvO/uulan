@@ -14,6 +14,8 @@ pub struct SessionRequest {
     pub display_id: u32,
     /// Native pixel size of the chosen display if known (discovery), for the bitrate estimate.
     pub native: Option<(u32, u32)>,
+    /// The host's OS_MAC / OS_WINDOWS if known (discovery): region updates only come from a Mac.
+    pub host_os: Option<u8>,
     pub settings: Settings,
     pub hevc_available: bool,
     /// Command-line overrides; cleared as soon as the user picks a preset in the session menu.
@@ -245,20 +247,26 @@ impl SessionRequest {
         if let Some(f) = crate::discovery::probe(&self.addr, self.port, std::time::Duration::from_millis(500)) {
             let d = f.displays.iter().find(|d| d.id == self.display_id).or_else(|| f.displays.iter().find(|d| d.main));
             self.native = d.map(|d| (d.width as u32, d.height as u32));
+            self.host_os = Some(f.os);
         }
     }
 
+    /// Region updates asked for, of a host that sends them.
+    pub fn regions(&self) -> bool {
+        self.settings.for_host(self.host_os).regions()
+    }
+
     pub fn params(&self, game_mode: bool) -> Params {
-        let mut p = self.settings.to_params(&self.password, self.display_id, self.native, self.hevc_available);
+        let s = self.settings.for_host(self.host_os);
+        let mut p = s.to_params(&self.password, self.display_id, self.native, self.hevc_available);
         if let Some((w, h)) = self.size_override {
             p.width = w;
             p.height = h;
-            if self.settings.codec == crate::config::CodecPref::Auto {
-                p.hevc = self.hevc_available
-                    && (self.settings.chroma_444 || self.settings.regions() || w as u64 * h as u64 > 2560 * 1600);
+            if s.codec == crate::config::CodecPref::Auto {
+                p.hevc = self.hevc_available && (s.chroma_444 || s.regions() || w as u64 * h as u64 > 2560 * 1600);
             }
-            p.regions = self.settings.regions() && p.hevc;
-            p.chroma_444 = self.settings.chroma_444 && p.hevc;
+            p.regions = s.regions() && p.hevc;
+            p.chroma_444 = s.chroma_444 && p.hevc;
         }
         if let Some(b) = self.bitrate_override {
             p.bitrate_kbps = b;

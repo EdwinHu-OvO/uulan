@@ -609,12 +609,14 @@ impl AppState {
             return;
         }
         let native = self.native_size(Some(&(addr.clone(), port)));
+        let host_os = self.found_for(&addr, port).map(|f| f.os);
         let req = SessionRequest {
             addr,
             port,
             password: password.to_string(),
             display_id: self.display_id,
             native,
+            host_os,
             settings: self.cfg.settings.clone(),
             hevc_available: self.hevc.unwrap_or(true),
             size_override: None,

@@ -668,9 +668,11 @@ impl MainView {
         let s = self.state.read(cx);
         let theme = cx.theme().clone();
         let busy = s.running.is_some();
-        let settings = s.cfg.settings.clone();
+        let target = self.target(cx);
+        let os = target.as_ref().and_then(|(a, p)| s.found_for(a, *p)).map(|f| f.os);
+        let settings = s.cfg.settings.for_host(os);
         let hevc_ok = s.hevc;
-        let native = s.native_size(self.target(cx).as_ref());
+        let native = s.native_size(target.as_ref());
         let remember = s.remember;
 
         let size = settings.resolution.estimate(native);

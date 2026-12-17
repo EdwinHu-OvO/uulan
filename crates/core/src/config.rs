@@ -159,8 +159,10 @@ pub struct Settings {
     pub custom_mbps: u32,
     pub codec: CodecPref,
     pub chroma_444: bool,
-    /// HEVC region updates (HEVC 局部更新, experimental): a Windows viewer of a Mac host gets
-    /// only the changed parts of the screen. HEVC, also with 4:4:4.
+    /// HEVC region updates (HEVC 局部更新): a Windows viewer of a Mac host gets only the changed
+    /// parts of the screen. HEVC, also with 4:4:4. Saved under a new name since it is on by
+    /// default: every config saved before has `hevc_regions` off.
+    #[serde(rename = "regions")]
     pub hevc_regions: bool,
     pub audio: bool,
     pub clipboard: bool,
@@ -186,7 +188,7 @@ impl Default for Settings {
             custom_mbps: 80,
             codec: CodecPref::Auto,
             chroma_444: false,
-            hevc_regions: false,
+            hevc_regions: true,
             audio: true,
             clipboard: true,
             cursor_in_video: false,
@@ -226,6 +228,14 @@ impl Settings {
     /// Region updates asked for: only the Windows viewer composes them.
     pub fn regions(&self) -> bool {
         self.hevc_regions && cfg!(windows) && self.codec != CodecPref::H264
+    }
+
+    /// These settings as a host running `os` takes them (None: not known): only a Mac sends region
+    /// updates, a Windows host none (its viewer needn't pick HEVC for them).
+    pub fn for_host(&self, os: Option<u8>) -> Settings {
+        let mut s = self.clone();
+        s.hevc_regions &= os != Some(crate::proto::OS_WINDOWS);
+        s
     }
 
     pub fn to_params(&self, password: &str, display_id: u32, native: Option<(u32, u32)>, hevc_available: bool) -> Params {
@@ -557,7 +567,7 @@ mod tests {
 
     #[test]
     fn chroma_444_prefers_hevc_when_available() {
-        let mut s = Settings::default();
+        let mut s = Settings { hevc_regions: false, ..Settings::default() };
         assert!(!s.chroma_444);
         // 1080p Auto without 4:4:4 uses H.264.
         assert!(!s.use_hevc((1920, 1080), true));
@@ -582,6 +592,24 @@ mod tests {
         let p = s.to_params("", 0, Some((1920, 1080)), true);
         assert!(p.chroma_444 && p.hevc);
         assert_eq!(p.regions, cfg!(windows));
+    }
+
+    #[test]
+    fn region_updates_are_on_by_default_toward_a_mac() {
+        // Saved before under the old name, off: on now.
+        let cfg: Config = serde_json::from_str(r#"{"settings":{"hevc_regions":false}}"#).unwrap();
+        assert!(cfg.settings.hevc_regions);
+        let cfg: Config = serde_json::from_str(r#"{"settings":{"regions":false}}"#).unwrap();
+        assert!(!cfg.settings.hevc_regions);
+        let s = Settings::default();
+        for os in [None, Some(crate::proto::OS_MAC)] {
+            assert_eq!(s.for_host(os).regions(), cfg!(windows));
+            assert_eq!(s.for_host(os).use_hevc((1920, 1080), true), cfg!(windows));
+        }
+        // A Windows host sends none: a small screen stays H.264.
+        let windows = s.for_host(Some(crate::proto::OS_WINDOWS));
+        assert!(!windows.regions() && !windows.use_hevc((1920, 1080), true));
+        assert!(windows.use_hevc((3840, 2160), true));
     }
 
     #[test]

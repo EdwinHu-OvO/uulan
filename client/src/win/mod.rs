@@ -709,7 +709,7 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
         req.screen = window::session_screen(&req);
     }
     // (Region updates need no 4:4:4 decoder.)
-    let can_444 = req.settings.regions() || decoder::hevc_444_available();
+    let can_444 = req.regions() || decoder::hevc_444_available();
     let mut params = if req.settings.chroma_444 && !can_444 {
         let mut r = req.clone();
         r.settings.chroma_444 = false;

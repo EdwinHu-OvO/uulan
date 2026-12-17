@@ -728,6 +728,7 @@ impl Ui {
         {
             let mut r = self.req.borrow_mut();
             r.display_id = info.display_id;
+            r.host_os = Some(info.host_os);
             if let Some(d) = info.display() {
                 r.native = Some((d.width as u32, d.height as u32));
             }

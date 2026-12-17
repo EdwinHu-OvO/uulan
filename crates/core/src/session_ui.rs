@@ -574,7 +574,7 @@ fn chroma_444_entry(st: &State) -> Entry {
 }
 
 fn regions_entry(st: &State) -> Entry {
-    const NAME: &str = "HEVC 局部更新（实验性，4K 高帧率）";
+    const NAME: &str = "HEVC 局部更新（4K 高帧率）";
     if !st.can(proto::CAP_HEVC_REGIONS) {
         Entry::cmd(&format!("{NAME}（需要新版 Mac 被控端）"), Cmd::Regions, false).disabled()
     } else if st.settings.codec == CodecPref::H264 {
@@ -1199,7 +1199,7 @@ mod tests {
 
     #[test]
     fn apply_says_when_to_reconnect() {
-        let mut s = Settings::default();
+        let mut s = Settings { hevc_regions: false, ..Settings::default() };
         assert_eq!(apply(Cmd::Fps(60), &mut s, false), Some(true));
         assert_eq!(s.fps, 60);
         assert_eq!(apply(Cmd::Stats, &mut s, false), Some(false));

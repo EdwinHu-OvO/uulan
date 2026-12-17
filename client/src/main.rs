@@ -211,6 +211,7 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
             password,
             display_id: display.or(saved.map(|h| h.display_id)).unwrap_or(0),
             native: None,
+            host_os: None,
             settings: s,
             hevc_available: hevc_available(),
             size_override,
