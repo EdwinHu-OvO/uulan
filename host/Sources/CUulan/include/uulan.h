@@ -201,6 +201,9 @@ uint8_t uulan_hs_region_refine(uint64_t id, const UulanBiPlanar *cur, uint16_t w
                                uint32_t frame_id, uint32_t *out);
 /// When to call uulan_hs_region_refine next: µs from now; 0: nothing is blurred.
 uint64_t uulan_hs_region_refine_due(uint64_t id);
+/// Whether what is blurred is what a large motion left, sent again first (the eye is on it): it
+/// should give way to captures less long.
+bool uulan_hs_region_refine_rough(uint64_t id);
 /// A plain picture handed to the encoder (out[9] of the plan): `cur` compared with `prev` (the
 /// capture before it), for what region updates would have sent instead.
 void uulan_hs_region_estimate(uint64_t id, const UulanBiPlanar *prev, const UulanBiPlanar *cur, uint16_t w, uint16_t h);

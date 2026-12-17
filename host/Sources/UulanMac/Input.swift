@@ -233,6 +233,11 @@ final class InputInjector {
             ev.post(tap: .cgSessionEventTap)
             activePresses.removeValue(forKey: button)
             lastPos = p
+            // A drag is over once its button is let go: what it left blurred needn't wait any longer.
+            if draggedSinceDown && activePresses.isEmpty {
+                let now = Clock.nowUs()
+                motionUntilUs.withLock { $0 = min($0, now) }
+            }
         }
     }
 

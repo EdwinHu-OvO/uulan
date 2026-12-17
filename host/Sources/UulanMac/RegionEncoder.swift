@@ -136,6 +136,8 @@ final class RegionEncoder: FrameEncoder {
     private let estimateQueue = DispatchQueue(label: "uulan.regions.estimate", qos: .userInitiated)
     /// When to send blurred blocks again (Clock µs; 0: nothing blurred).
     private var refineAtUs: UInt64 = 0
+    /// They are what a large motion left (uulan_hs_region_refine_rough).
+    private var refineRough = false
 
     var nextId: UInt32 {
         lock.lock(); defer { lock.unlock() }
@@ -358,7 +360,10 @@ final class RegionEncoder: FrameEncoder {
             }
             if refineAtUs == 0 {
                 let due = uulan_hs_region_refine_due(id)
-                if due > 0 { refineAtUs = now + due }
+                if due > 0 {
+                    refineAtUs = now + due
+                    refineRough = uulan_hs_region_refine_rough(id)
+                }
             }
             if refineAtUs != 0 {
                 let left = refineAtUs > now ? Int(min(refineAtUs - now, 1_000_000)) : Int(max(refineWait, 1_000))
@@ -397,6 +402,9 @@ final class RegionEncoder: FrameEncoder {
     private static let flowUs: UInt64 = 50_000
     /// Refinement gives way to captures for this long at most.
     private static let refineLateUs: UInt64 = 100_000
+    /// ... and for this long when it is what a large motion left: that is what the eye sees then
+    /// (faint lines all over), not a small animation's next step, and it is over in a few pictures.
+    private static let refineLateRoughUs: UInt64 = 25_000
 
     /// How long refinement should wait (µs) so as not to be in a capture's way: one is waiting, or
     /// expected before the refinement would be done. 0: now.
@@ -407,7 +415,8 @@ final class RegionEncoder: FrameEncoder {
         if after > now { return after - now }
         lock.lock(); defer { lock.unlock() }
         if pending != nil { return 1_000 }
-        guard periodUs > 0, now < refineAtUs + Self.refineLateUs else { return 0 }
+        let late = refineRough ? Self.refineLateRoughUs : Self.refineLateUs
+        guard periodUs > 0, now < refineAtUs + late else { return 0 }
         // Half a period late: they have stopped.
         let next = lastArrivalUs + periodUs, stopped = next + periodUs / 2
         return now + cost <= next || now >= stopped ? 0 : stopped - now

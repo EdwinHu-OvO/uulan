@@ -500,7 +500,9 @@ fn a_moving_window_keeps_the_canvas_exact() {
 }
 
 #[test]
-fn the_atlas_qp_follows_the_stream_rate() {
+fn the_atlas_qp_is_fixed_whatever_the_rate() {
+    // 60 KB every 50 ms (9.6 Mbit/s) against an 8 Mbit/s stream: no blurrier for it. (Raised to fit,
+    // each piece of an atlas came out a level or more off on its own on dark backgrounds: a mosaic.)
     let mut c = regions_coder();
     let a = Image::new();
     let job = encode(c.plan(None, a.view(), false, 8_000, 0, false));
@@ -509,27 +511,21 @@ fn the_atlas_qp_follows_the_stream_rate() {
     let mut b = Image::new();
     b.noise(0, 0, 300, 200, 1);
     let mut now = 0;
-    // 60 KB every 50 ms (9.6 Mbit/s) against an 8 Mbit/s stream: up to the most.
     for _ in 0..50 {
         now += 50_000;
         let job = encode(c.plan(Some(a.view()), b.view(), false, 8_000, now, false));
-        assert_eq!(job.qp, c.qp());
-        assert!(job.atlas.is_some() && job.qp >= ATLAS_QP_MIN);
+        assert!(job.atlas.is_some() && job.qp == ATLAS_QP);
         let key = job.key;
         c.finish(job, &vec![0; 60_000], key).unwrap();
     }
-    assert_eq!(c.qp(), ATLAS_QP_MAX);
-    // Then little: back down to the best.
-    for _ in 0..100 {
-        now += 50_000;
-        let job = encode(c.plan(Some(a.view()), b.view(), false, 8_000, now, false));
-        let key = job.key;
-        c.finish(job, &[0; 100], key).unwrap();
-    }
-    assert_eq!(c.qp(), ATLAS_QP_MIN);
     // The full-size encoder keeps its rate control.
     let job = encode(c.plan(Some(a.view()), b.view(), true, 8_000, now, false));
     assert_eq!((job.atlas, job.qp), (None, 0));
+}
+
+/// What an atlas picture costs at `qp` against [`ATLAS_QP`]: half every 6 steps.
+fn at_qp(qp: u8) -> f64 {
+    2f64.powf((ATLAS_QP as f64 - qp as f64) / 6.0)
 }
 
 /// A textured desktop, a window to drag over it, a box to play noise in.
@@ -577,7 +573,7 @@ impl Scene {
 }
 
 /// A run of pictures through a coder as the encoders would make them (30 a second): an atlas
-/// picture costs `atlas` bytes per 1000 changed pixels at the best QP, a whole capture `plain` bytes, times the
+/// picture costs `atlas` bytes per 1000 changed pixels at ATLAS_QP, a whole capture `plain` bytes, times the
 /// pictures since the full-size encoder's last one (its reference is that old), an IDR 10 times.
 /// The full-size encoder keeps up to two pictures in flight, as the Mac's does.
 struct Sim {
@@ -1047,10 +1043,12 @@ fn c_refine(c: &mut RegionCoder, cur: &Image, now: u64) -> Step {
 
 #[test]
 fn refinement_waits_its_share_of_the_rate() {
-    // A big blurred area on a slow stream: a picture at a time, as far apart as a quarter of the
-    // rate needs to carry them while something large moves; soon, and three quarters of the rate,
-    // once the screen stands still.
-    for (still, first_at, share) in [(false, 210_000, 25), (true, 160_000, 75)] {
+    // A big blurred area on a slow stream: a picture at a time, as far apart as the share of the
+    // rate needs to carry them: three quarters once the screen stands still, and while something
+    // large moves elsewhere what it leaves, keeping twice what it takes (here 15% and 40% of the
+    // rate), but a quarter at least. Soon in any case.
+    for (still, others, share) in [(true, 0, 75), (false, 15, 70), (false, 40, 25)] {
+        let first_at = 160_000;
         let a = Image::new();
         let mut b = Image::new();
         b.noise(0, 0, 1200, 800, 5);
@@ -1069,26 +1067,28 @@ fn refinement_waits_its_share_of_the_rate() {
         assert_eq!(c.refine_due(150_000), Some(10_000));
         let mut now = 150_000;
         let mut sent = Vec::new();
+        let mut qps = Vec::new();
         while let Some(due) = c.refine_due(now) {
             now += due;
             if !still {
                 c.canvas.moved = now;
+                let before = kbps as u64 * others / 100 * RATE_WINDOW_US / 8_000;
+                c.canvas.others = Rate { start: now, bytes: 0, before };
             }
             let Step::Encode(job) = c.refine(b.view(), kbps, now, false) else {
                 assert!(sent.is_empty() && !still, "nothing at {now}");
                 continue;
             };
             let blocks = job.pixels / 64;
-            assert_eq!(job.qp, REFINE_QP);
-            // Each picture's bytes: 0.6 per pixel.
-            let mut au = vec![1u8; (job.pixels * 6 / 10) as usize];
+            qps.push(job.qp);
+            // Each picture's bytes: 0.6 per pixel (as text).
+            let mut au = vec![1u8; (job.pixels * 600 / 1000) as usize];
             au[..4].copy_from_slice(&[0, 0, 0, 1]);
             let key = job.key;
             c.chooser.win = Some(Window::at(now));
             let p = c.finish(job, &au, key).unwrap();
-            // Once the screen stands still it is no reason for whole pictures.
-            let cost = if still { 0 } else { p.data.len() as u64 };
-            assert_eq!(c.chooser.win.as_ref().unwrap().bytes, cost);
+            // What a motion left is no reason for whole pictures.
+            assert_eq!(c.chooser.win.as_ref().unwrap().bytes, 0);
             id += 1;
             c.commit(id);
             sent.push((now, blocks, p.data.len()));
@@ -1105,6 +1105,160 @@ fn refinement_waits_its_share_of_the_rate() {
         assert!((share * 8 / 10..=share * 12 / 10).contains(&part), "{kbit_s} kbit/s: {sent:?}");
         c.sent();
         assert_eq!(c.canvas.blurred, 0);
+        assert!(qps.iter().all(|&qp| qp == REFINE_QP), "{qps:?}");
+    }
+}
+
+#[test]
+fn what_a_motion_left_is_sent_again_at_refine_qp() {
+    // A window dragged over a large part of the screen, then let go: what the atlas pictures left
+    // goes straight to REFINE_QP, all of it within half a second.
+    let (first, sharp, qps) = refined_after(1000, 600);
+    assert!(qps.iter().all(|&qp| qp == REFINE_QP), "{qps:?}");
+    assert!(sharp - first <= 500_000, "{} ms", (sharp - first) / 1000);
+}
+
+#[test]
+fn what_whole_pictures_left_goes_straight_to_refine_qp() {
+    // Too large a change for an atlas: masked pictures, at the rate control's QP. Sent again at a QP
+    // in between first, block by block, it came out a level or two off from one block to the next
+    // (squares all over a dark background) for most of a second. Straight at REFINE_QP, all of it is
+    // sharp sooner (in 0.52 s, not 0.68).
+    let (first, sharp, qps) = refined_after(1600, 1000);
+    assert!(qps.iter().all(|&qp| qp == REFINE_QP), "{qps:?}");
+    assert!(sharp - first <= 550_000, "{} ms", (sharp - first) / 1000);
+}
+
+/// A `w`×`h` change on a still screen at 20 Mbit/s, then refined to the end: when the first
+/// refinement went and when nothing was left above REFINE_QP (µs), and the refinements' QPs.
+fn refined_after(w: usize, h: usize) -> (u64, u64, Vec<u8>) {
+    let a = Image::new();
+    let mut b = Image::new();
+    b.noise(0, 0, w, h, 5);
+    let mut c = regions_coder();
+    let mut canvas = Image { y: vec![0; W * H], uv: vec![0; W * H / 2] };
+    let mut id = 0;
+    let kbps = 20_000;
+    let step = c.plan(None, a.view(), false, kbps, 0, false);
+    lossy(&mut c, step, &mut canvas, &a, &mut id, 3);
+    c.sent();
+    c.canvas.clear();
+    let step = c.plan(Some(a.view()), b.view(), false, kbps, 10_000, false);
+    lossy(&mut c, step, &mut canvas, &b, &mut id, 3);
+    c.sent();
+    assert!(c.canvas.large() && c.refine_rough());
+    let (mut now, mut first, mut qps) = (10_000, None, Vec::new());
+    while let Some(due) = c.refine_due(now) {
+        now += due;
+        match c.refine(b.view(), kbps, now, false) {
+            Step::Encode(job) => {
+                // Bytes per pixel: 0.6 (as text).
+                let mut au = vec![1u8; (job.pixels * 600 / 1000) as usize];
+                au[..4].copy_from_slice(&[0, 0, 0, 1]);
+                let key = job.key;
+                qps.push(job.qp);
+                c.finish(job, &au, key).unwrap();
+            }
+            Step::Packet(_) => {}
+            _ => continue,
+        }
+        first.get_or_insert(now);
+        id += 1;
+        c.commit(id);
+        c.sent();
+        assert!(now < 10_000_000);
+    }
+    assert_eq!(c.canvas.blurred, 0);
+    (first.unwrap(), now, qps)
+}
+
+#[test]
+fn an_animation_holds_back_nothing_a_drag_left() {
+    // A drag let go, while text comes in somewhere and a flat patch blinks elsewhere (144 times a
+    // second, for good): all else is sharp soon all the same. What keeps changing is no part of
+    // the motion: refinement doesn't wait for it.
+    refined_beside(Rect { x: 1600, y: 1008, w: 128, h: 64 }, false, 500);
+}
+
+#[test]
+fn a_window_scrolling_on_holds_back_nothing_a_drag_left() {
+    // The same beside a large change that goes on (a window scrolling, more than a 64th of the
+    // screen with each capture), on a slow stream, the pictures as large as text's: what stands
+    // still is sent again as soon, with what the motion leaves of the rate. (It took 1.4 s while all
+    // waited for the screen to stand still, then went at a quarter of the rate.)
+    let window = Rect { x: 1300, y: 1008, w: 600, h: 64 };
+    refined_beside(window, true, 1000);
+    // Pictures that cost next to nothing (flat blocks): sent again at once, not as small refinements
+    // are.
+    refined_beside(window, false, 300);
+}
+
+/// A drag let go while `text` changes with each capture (and a flat patch blinks): all else is
+/// sharp within `ms`. `text_cost`: refinement's pictures as large as text's (else next to nothing).
+fn refined_beside(text: Rect, text_cost: bool, ms: u64) {
+    let mut a = Image::new();
+    a.noise(0, 0, 1600, 1000, 5);
+    let mut b = Image::new();
+    b.noise(0, 0, 800, 1000, 6);
+    // (Too large to go inline: atlas pictures.)
+    let patch = Rect { x: 900, y: 1008, w: 256, h: 64 };
+    let frame = |n: u32| {
+        let mut img = Image { y: b.y.clone(), uv: b.uv.clone() };
+        img.noise(text.x as usize, text.y as usize, text.w as usize, text.h as usize, 100 + n);
+        // Smooth: a dithered shade, lighter and darker by turns.
+        for row in patch.y as usize..(patch.y + patch.h) as usize {
+            for x in patch.x as usize..(patch.x + patch.w) as usize {
+                img.y[row * W + x] = (if n % 2 == 0 { 100 } else { 120 } + (x + row + n as usize) % 3) as u8;
+            }
+        }
+        img
+    };
+    let mut c = regions_coder();
+    let mut canvas = Image { y: vec![0; W * H], uv: vec![0; W * H / 2] };
+    let mut id = 0;
+    let kbps = 20_000;
+    let step = c.plan(None, a.view(), false, kbps, 0, false);
+    lossy(&mut c, step, &mut canvas, &a, &mut id, 3);
+    c.sent();
+    c.canvas.clear();
+    let step = match c.begin_paced(true, false, kbps, 144, 1, true, 10_000, false) {
+        Some(step) => step,
+        None => c.decide(analyze(true, c.near(), a.view(), b.view()), b.view(), kbps, 10_000),
+    };
+    lossy(&mut c, step, &mut canvas, &b, &mut id, 3);
+    c.sent();
+    // Blocks with nothing of the animation in them still blurred.
+    let near = |r: Rect, x: usize, y: usize| x + 16 > r.x as usize && x < (r.x + r.w) as usize + 8 && y + 16 > r.y as usize && y < (r.y + r.h) as usize + 8;
+    let blurred = |c: &RegionCoder| {
+        let cols = W.div_ceil(8);
+        (0..c.canvas.qp.len())
+            .filter(|&i| c.canvas.qp[i] > REFINE_QP)
+            .filter(|&i| !near(text, i % cols * 8, i / cols * 8) && !near(patch, i % cols * 8, i / cols * 8))
+            .count()
+    };
+    let (mut now, mut n, mut prev) = (10_000, 0, Image { y: b.y.clone(), uv: b.uv.clone() });
+    while blurred(&c) > 0 {
+        assert!(now < ms * 1000, "{} blocks still blurred after {} ms", blurred(&c), now / 1000);
+        let next = now + 7_000;
+        while let Some(due) = c.refine_due(now).filter(|&due| now + due < next) {
+            now += due;
+            let Step::Encode(job) = c.refine(prev.view(), kbps, now, false) else { continue };
+            // 0.6 bytes per pixel (as text), or next to nothing.
+            let per_mille = if text_cost { 600 } else { 20 };
+            let mut au = vec![1u8; (job.pixels * per_mille / 1000) as usize];
+            au[..4].copy_from_slice(&[0, 0, 0, 1]);
+            let key = job.key;
+            c.finish(job, &au, key).unwrap();
+            id += 1;
+            c.commit(id);
+            c.sent();
+        }
+        (now, n) = (next, n + 1);
+        let cur = frame(n);
+        let step = c.plan(Some(prev.view()), cur.view(), false, kbps, now, false);
+        lossy(&mut c, step, &mut canvas, &cur, &mut id, 3);
+        c.sent();
+        prev = cur;
     }
 }
 
@@ -1118,9 +1272,15 @@ fn an_idr_is_refined_plain_video_is_not() {
     let mut id = 0;
     let step = c.plan(None, a.view(), false, 80_000, 0, false);
     lossy(&mut c, step, &mut canvas, &a, &mut id, 3);
+    // All of it blurred: what is sent again first is in a hurry.
+    c.sent();
+    assert!(c.refine_rough());
+    c.canvas.clear();
     let step = c.plan(Some(a.view()), b.view(), false, 80_000, 10_000, false);
     lossy(&mut c, step, &mut canvas, &b, &mut id, 3);
     assert!(c.refine_due(10_000).is_some());
+    // A small change: not.
+    assert!(!c.refine_rough());
     // A keyframe request: the IDR replaces the canvas, all of it blurred.
     let step = c.plan(Some(a.view()), b.view(), true, 80_000, 20_000, false);
     assert_eq!(lossy(&mut c, step, &mut canvas, &b, &mut id, 3), Some((Route::Full as u8, false)));
@@ -1141,16 +1301,16 @@ fn an_idr_is_refined_plain_video_is_not() {
 #[test]
 fn plain_pictures_in_time_give_way_to_region_updates_of_about_the_same_cost() {
     // Plain hits 100 fps (or encodes every frame of slow 25 fps content on a 144 Hz screen). Local
-    // changes are with the viewer sooner as region updates, at twice the cost still at a fair QP; at
-    // four times not, nor if most of the screen changes.
-    for (region, local, mode) in [(40_000, true, Mode::Regions), (80_000, true, Mode::Plain), (40_000, false, Mode::Plain)] {
+    // changes are with the viewer sooner as region updates where they cost about the same; at twice
+    // the cost not (only a blurrier QP made that fit: a mosaic on dark backgrounds), nor if most of
+    // the screen changes.
+    for (region, local, mode) in [(14_000, true, Mode::Regions), (40_000, true, Mode::Plain), (40_000, false, Mode::Plain)] {
         for (target, step, n) in [(100, 10_000, 60), (144, 40_000, 25)] {
             let mut c = Chooser { target_fps: target, ..Chooser::new() };
             for i in 0..n {
                 let now = i * step;
                 c.tick(now, true);
                 if c.mode == Mode::Regions {
-                    assert!((26..=ATLAS_QP_SOONER).contains(&c.start_qp.unwrap()), "{:?}", c.start_qp);
                     break;
                 }
                 c.note_offered(1);
@@ -1170,7 +1330,7 @@ fn drag_can_leave_a_throttled_full_encoder_within_its_share_of_the_rate() {
         (true, true, 60_000, Mode::Regions),
         (false, true, 60_000, Mode::Plain),
         (true, false, 60_000, Mode::Plain),
-        (true, true, 120_000, Mode::Regions),
+        (true, true, 120_000, Mode::Plain),
         (true, true, 600_000, Mode::Plain),
     ] {
         let mut c = Chooser { target_fps: 90, interacting: motion, motion: Some((0, NOTCH_US)), kbps: 80_000, ..Chooser::new() };
@@ -1178,10 +1338,10 @@ fn drag_can_leave_a_throttled_full_encoder_within_its_share_of_the_rate() {
             let now = i * 11_111;
             c.tick(now, true);
             if c.mode == Mode::Regions {
+                // As long as the session's rate should do.
                 assert!(now < 200_000);
-                let qp = c.start_qp.unwrap();
-                let rate = cost as f64 * at_qp(qp) * 90.0 * 8.0 / 1000.0;
-                assert!(qp <= ATLAS_QP_FAIR && rate <= (c.kbps / MOTION_SHARE) as f64, "{rate} kbit/s at QP {qp}");
+                let rate = cost * 90 * 8 / 1000;
+                assert!(rate <= c.kbps, "{rate} kbit/s");
                 break;
             }
             c.note_offered(1);
@@ -1194,17 +1354,17 @@ fn drag_can_leave_a_throttled_full_encoder_within_its_share_of_the_rate() {
 
 #[test]
 fn defer_a_full_size_probe_during_drag_but_still_act_on_overspending() {
-    for (motion, bytes, qp, expected) in [
-        (false, 16_000, 32, Mode::Plain),
-        (true, 16_000, 32, Mode::Regions),
-        // A higher QP first, and whole pictures only instead of far more than the session's rate.
-        (true, 250_000, 32, Mode::Regions),
-        (true, 100_000, ATLAS_QP_FAIR, Mode::Regions),
-        (true, 250_000, ATLAS_QP_FAIR, Mode::Plain),
+    // Far less changes than when plain pictures were measured: at rest that is worth a look.
+    for (motion, bytes, expected) in [
+        (false, 16_000, Mode::Plain),
+        (true, 16_000, Mode::Regions),
+        // Whole pictures only instead of far more than the session's rate.
+        (true, 100_000, Mode::Regions),
+        (true, 250_000, Mode::Plain),
     ] {
         let mut c = Chooser {
-            mode: Mode::Regions, target_fps: 144, interacting: motion, kbps: 80_000, qp,
-            plain: Some(Plain { rate: 20_000, then: 20_000, cost: ATLAS_COST_START, every: 1000 }),
+            mode: Mode::Regions, target_fps: 144, interacting: motion, kbps: 80_000,
+            plain: Some(Plain { rate: 20_000, then: 60_000, cost: ATLAS_COST_START, every: 1000 }),
             ..Chooser::new()
         };
         for i in 0..=50 {
@@ -1212,9 +1372,9 @@ fn defer_a_full_size_probe_during_drag_but_still_act_on_overspending() {
             c.tick(now, true);
             if c.mode == Mode::Plain { break }
             c.count(bytes, false, now);
-            c.expected(bytes, bytes);
+            c.expected(bytes);
         }
-        assert_eq!(c.mode, expected, "motion {motion}, bytes {bytes}, QP {qp}");
+        assert_eq!(c.mode, expected, "motion {motion}, bytes {bytes}");
     }
 }
 
@@ -1226,14 +1386,14 @@ fn a_drag_is_not_held_to_what_slow_whole_pictures_cost() {
         let mut c = Chooser { target_fps: 144, kbps: 80_000, ..Chooser::new() };
         c.interact(motion, 0);
         c.measured(5_000, Some(5_000), 1000);
-        c.start(5_000, ATLAS_QP_MIN, 0);
+        c.start(5_000, 0);
         let mut now = 0;
         let mut send = |c: &mut Chooser, bytes: u64| {
             now += 6_944;
             c.tick(now, true);
             if c.mode == Mode::Regions {
                 c.count(bytes, false, now);
-                c.expected(bytes, bytes);
+                c.expected(bytes);
             }
         };
         for i in 0..300 {
@@ -1263,15 +1423,15 @@ fn what_lost_at_rest_is_tried_in_a_drag() {
             c.tick(now, true);
             c.note_offered(3);
             c.count(20_000, false, now);
-            c.estimated(90_000, false, true);
+            c.estimated(40_000, false, true);
             now += 10_400;
         }
         assert_eq!(c.mode, expected, "motion {motion}");
     }
 }
 
-/// 120 captures a second while `change` gives what one costs (region updates at the best QP, plain
-/// pictures), with remote input while `moving`. How often the mode changed, and what was sent in the
+/// 120 captures a second while `change` gives what one costs (region updates, plain pictures), with
+/// remote input while `moving`. How often the mode changed, and what was sent in the
 /// last second (kbit/s).
 fn session(c: &mut RegionCoder, kbps: u32, until: u64, moving: impl Fn(u64) -> bool, change: impl Fn(u64) -> Option<(u64, u64)>) -> (u32, u64) {
     (c.base, c.full_key) = (Some(1), false);
@@ -1283,9 +1443,8 @@ fn session(c: &mut RegionCoder, kbps: u32, until: u64, moving: impl Fn(u64) -> b
         switches += (c.mode() != mode) as u32;
         let bytes = match c.mode() {
             Mode::Regions => {
-                let bytes = (region as f64 * at_qp(c.qp())) as u64;
-                c.count_update(bytes as usize, bytes as usize, region as usize, now);
-                bytes
+                c.count_update(region as usize, region as usize, now);
+                region
             }
             Mode::Plain => {
                 c.count(plain as usize, false, now);
@@ -1325,10 +1484,7 @@ fn a_drag_gets_region_updates_again_each_time() {
         let region = if drag(now) { 40_000 } else { 20_000 };
         c.begin_paced(true, false, 80_000, 120, 1, drag(now), now, false);
         match c.mode() {
-            Mode::Regions => {
-                let bytes = (region as f64 * at_qp(c.qp())) as usize;
-                c.count_update(bytes, bytes, region, now);
-            }
+            Mode::Regions => c.count_update(region, region, now),
             Mode::Plain => {
                 late += (drag(now) && now % 4_000_000 > 400_000) as u32;
                 c.count(8_000, false, now);
@@ -1341,7 +1497,8 @@ fn a_drag_gets_region_updates_again_each_time() {
 
 #[test]
 fn a_drag_does_not_go_on_over_the_rate() {
-    for (region, mode) in [(60_000, Mode::Regions), (100_000, Mode::Regions), (200_000, Mode::Plain), (240_000, Mode::Plain)] {
+    // (Within the session's rate: 20 KB a picture at most.)
+    for (region, mode) in [(15_000, Mode::Regions), (60_000, Mode::Plain), (240_000, Mode::Plain)] {
         let mut c = RegionCoder::new(3840, 2160, true);
         // It gets that expensive within 6 s.
         let (_, rate) = session(&mut c, 20_000, 20_000_000, |_| true, |now| Some((region * (now + 1_000_000).min(6_000_000) / 6_000_000, 20_000)));
@@ -1351,16 +1508,13 @@ fn a_drag_does_not_go_on_over_the_rate() {
 }
 
 /// A 4K window dragged on a 144 Hz screen: plain pictures manage 80 fps, `plain` bytes each, region
-/// updates all of them, at `region` bytes each at the best QP. Returns when region updates were
-/// tried, and the bytes of every picture after that against what plain ones cost.
+/// updates all of them, at `region` bytes each. Returns when region updates were tried, and the
+/// bytes of every picture after that against what plain ones cost.
 fn dragged(c: &mut Chooser, plain: u64, region: u64, local: bool, until: u64) -> (Option<u64>, u64, u64) {
     let (mut now, mut tried, mut sent, mut alone) = (0u64, None, 0, 0);
-    let mut qp = ATLAS_QP_MIN;
     while now < until {
-        c.qp = qp;
         c.tick(now, true);
-        if let Some(start) = c.start_qp.take() {
-            qp = start;
+        if c.mode == Mode::Regions {
             tried = tried.or(Some(now));
         }
         let (bytes, step) = match c.mode {
@@ -1371,7 +1525,7 @@ fn dragged(c: &mut Chooser, plain: u64, region: u64, local: bool, until: u64) ->
             }
             Mode::Regions => {
                 c.note_offered(1);
-                ((region as f64 * at_qp(qp)) as u64, 6_944)
+                (region, 6_944)
             }
         };
         c.count(bytes, false, now);
@@ -1385,17 +1539,17 @@ fn dragged(c: &mut Chooser, plain: u64, region: u64, local: bool, until: u64) ->
 }
 
 #[test]
-fn a_frame_rate_gap_tries_region_updates_at_a_qp_that_costs_about_the_same() {
+fn a_frame_rate_gap_tries_region_updates_that_cost_about_the_same() {
     let chooser = || Chooser { target_fps: 144, ..Chooser::new() };
-    // Dearer than plain pictures at the best QP: at a higher one all 144 cost about what the 80 do.
+    // All 144 cost about what the 80 plain pictures do.
     let mut c = chooser();
-    let (tried, sent, alone) = dragged(&mut c, 25_000, 32_000, true, 6_000_000);
+    let (tried, sent, alone) = dragged(&mut c, 25_000, 13_000, true, 6_000_000);
     assert!(tried.unwrap() < 200_000, "{tried:?}");
     assert_eq!(c.mode, Mode::Regions);
     assert!(sent * 1000 <= alone * ALLOWANCE, "{sent} of {alone}");
-    // Not at any fair one.
+    // Dearer: not (a blurrier QP made that fit, a mosaic on dark backgrounds).
     let mut c = chooser();
-    assert_eq!(dragged(&mut c, 25_000, 120_000, true, 6_000_000).0, None);
+    assert_eq!(dragged(&mut c, 25_000, 32_000, true, 6_000_000).0, None);
     // The whole screen changes: region updates wouldn't be any faster.
     let mut c = chooser();
     assert_eq!(dragged(&mut c, 25_000, 32_000, false, 6_000_000).0, None);
@@ -1408,7 +1562,6 @@ fn nearly_twice_the_pictures_may_cost_more() {
     let mut c = Chooser { target_fps: 144, kbps: 80_000, ..Chooser::new() };
     let mut now = 0;
     while now < 30_000_000 {
-        c.qp = ATLAS_QP_MIN;
         c.tick(now, true);
         let (bytes, step) = match c.mode {
             Mode::Plain => {
@@ -1419,7 +1572,7 @@ fn nearly_twice_the_pictures_may_cost_more() {
             Mode::Regions => {
                 c.note_offered(1);
                 if let Some(w) = &mut c.win {
-                    (w.shadow, w.sharp) = (w.shadow + 23_000, w.sharp + 23_000);
+                    w.shadow += 23_000;
                 }
                 (23_000, 6_944)
             }
@@ -1428,44 +1581,6 @@ fn nearly_twice_the_pictures_may_cost_more() {
         now += step;
     }
     assert_eq!((c.mode, c.switches), (Mode::Regions, 1));
-}
-
-#[test]
-fn plain_pictures_found_cheaper_but_slower_raise_the_qp() {
-    // Plain pictures cost 90 KB each while they catch up with the screen (15 of them), 20 KB then, at
-    // 80 a second. Region updates: 144 a second, 20 KB each at the best QP.
-    let mut c = Chooser { target_fps: 144, ..Chooser::new() };
-    let (mut now, mut qp, mut behind, mut late) = (0, ATLAS_QP_MIN, 0, (0u64, 0u64));
-    while now < 30_000_000 {
-        let before = c.mode;
-        c.qp = qp;
-        c.tick(now, true);
-        if c.mode == Mode::Regions {
-            qp = c.start_qp.take().unwrap_or(if before == Mode::Plain { c.left_qp } else { qp });
-        } else if before == Mode::Regions {
-            behind = 15;
-        }
-        let (bytes, step) = match c.mode {
-            Mode::Plain => {
-                c.note_offered(2);
-                c.estimated(20_000, false, true);
-                behind = i32::max(behind - 1, 0);
-                (if behind > 0 { 90_000 } else { 20_000 }, 12_500)
-            }
-            Mode::Regions => {
-                c.note_offered(1);
-                ((20_000.0 * at_qp(qp)) as u64, 6_944)
-            }
-        };
-        c.count(bytes, false, now);
-        now += step;
-        if now > 10_000_000 && c.mode == Mode::Regions {
-            late = (late.0 + bytes, late.1 + step);
-        }
-    }
-    let rate = late.0 * 8_000 / late.1;
-    assert!(late.1 > 18_000_000, "{} ms of 20 s", late.1 / 1000);
-    assert!(rate * 1000 <= 12_800 * ALLOWANCE, "{rate} kbit/s against 12,800");
 }
 
 #[test]
@@ -1514,18 +1629,20 @@ fn region_updates_are_held_to_what_plain_pictures_cost() {
     c.chooser.plain = Some(Plain { rate: 24_000, then: 40_000, cost: ATLAS_COST_START, every: 1000 });
     let mut b = Image::new();
     b.noise(0, 0, 300, 200, 1);
-    // 40 Mbit/s at the best QP, half for every 6 steps more, where plain pictures cost 24.
-    let (mut now, mut highest) = (0, 0);
+    // 40 Mbit/s where plain pictures cost 24: whole pictures, never a blurrier QP.
+    let mut now = 0;
     for _ in 0..150 {
         now += 20_000;
         c.chooser.last_switch = Some(now);
         let job = encode(c.plan(Some(a.view()), b.view(), false, 80_000, now, false));
-        let (key, size) = (job.key, (100_000.0 * at_qp(job.qp)) as usize);
-        c.finish(job, &au(size), key).unwrap();
-        highest = highest.max(c.qp());
+        assert!(job.atlas.is_none() || job.qp == ATLAS_QP);
+        let key = job.key;
+        c.finish(job, &au(100_000), key).unwrap();
+        if c.mode() == Mode::Plain {
+            break;
+        }
     }
-    assert_eq!(c.mode(), Mode::Regions);
-    assert!((26..=30).contains(&c.qp()) && highest <= 30, "QP {}, {highest} at most", c.qp());
+    assert_eq!(c.mode(), Mode::Plain);
 }
 
 #[test]
@@ -1917,53 +2034,23 @@ fn small_pictures_for_want_of_bits_are_no_quiet_screen() {
 }
 
 #[test]
-fn a_better_estimate_is_no_reason_to_blur() {
-    let mut c = regions_coder();
-    let a = Image::new();
-    let job = encode(c.plan(None, a.view(), false, 80_000, 0, false));
-    c.finish(job, &[0; 10], true).unwrap();
-    c.commit(1);
-    let mut b = Image::new();
-    b.noise(0, 0, 300, 200, 1);
-    // Plain pictures cost 20 Mbit/s, and region updates of the same were taken for 4 times what
-    // they turn out to cost: 8 Mbit/s at the best QP.
-    let size = 20_000;
-    let pixels = encode(c.plan(Some(a.view()), b.view(), false, 80_000, 10_000, false)).pixels;
-    let cost = size as u64 * 65_536 / pixels * 4;
-    c.chooser.plain = Some(Plain { rate: 20_000, then: 32_000, cost, every: 1000 });
-    (c.chooser.atlas_cost, c.chooser.learned) = (cost, (cost as f64 * LEARN_START / 65_536.0, LEARN_START));
-    c.chooser.left = None;
-    // Started at a QP that suits the estimate.
-    c.qp = 33;
-    let (mut now, mut late) = (10_000, 0);
-    for i in 0..500 {
-        now += 20_000;
-        c.chooser.next[Mode::Plain as usize] = 0;
-        let job = encode(c.plan(Some(a.view()), b.view(), false, 80_000, now, false));
-        assert!(job.atlas.is_some(), "picture {i} whole");
-        late += (i >= 60 && job.qp > ATLAS_QP_MIN) as u32;
-        let (key, size) = (job.key, (size as f64 * at_qp(job.qp)) as usize);
-        c.finish(job, &au(size), key).unwrap();
-    }
-    assert_eq!((c.mode(), c.qp(), late), (Mode::Regions, ATLAS_QP_MIN, 0));
-}
-
-#[test]
 fn far_cheaper_region_updates_are_not_checked_again() {
-    // Plain pictures cost 16 Mbit/s; then a quarter as much changes, for 2.4 Mbit/s.
+    // Plain pictures cost 16 Mbit/s; then a quarter as much changes, for 2.4 Mbit/s. What that would
+    // cost plain pictures isn't known (a video at rest may cost them as much as a scroll did).
     let run = |bytes: u64| {
         let mut c = Chooser { mode: Mode::Regions, kbps: 16_000, ..Chooser::new() };
         c.plain = Some(Plain { rate: 16_000, then: 16_000, cost: c.atlas_cost, every: 1000 });
         for i in 0..1_000 {
             c.tick(i * 10_000, true);
-            c.expected(5_000, 5_000);
+            c.expected(5_000);
             c.count(bytes, false, i * 10_000);
         }
         c.switches
     };
     assert_eq!(run(3_000), 0);
-    // As dear as plain pictures may be by now: that is worth a look.
-    assert!(run(6_000) > 0);
+    assert_eq!(run(6_000), 0);
+    // Half as dear as plain pictures were: that is worth a look.
+    assert!(run(13_000) > 0);
 }
 
 /// A 4:4:4 screen: a wallpaper whose colour changes with every pixel, and noise boxes in all three
@@ -2118,8 +2205,61 @@ fn full_chroma_takes_the_same_way_and_ends_exact() {
     let step = c.plan(Some(prev.view()), cur.view(), false, 80_000, now, false);
     assert!(matches!(deliver(&mut c, step, &mut canvas, &cur, &mut id), Some((Route::Atlas | Route::Masked, false))));
     assert!(canvas.0.y == cur.0.y && canvas.wrong(&cur, SCREEN) > 900_000);
+    // What went without full chroma gets it back with the rest, at REFINE_QP.
+    c.sent();
+    assert!(c.canvas.blurred >= 1200 * 900 / 64);
+    let step = loop {
+        now += c.refine_due(now).unwrap();
+        match c.refine(cur.view(), 80_000, now, false) {
+            Step::Still => continue,
+            step => break step,
+        }
+    };
+    let Step::Encode(job) = &step else { panic!("{step:?}") };
+    assert_eq!(job.qp, REFINE_QP);
+    assert_ne!(job.plan.as_ref().unwrap().header[17] & 16, 0);
+    deliver(&mut c, step, &mut canvas, &cur, &mut id);
     settle(&mut c, &mut canvas, &cur, &mut id, &mut now);
     assert_eq!(canvas.wrong(&cur, SCREEN), 0);
+}
+
+#[test]
+fn what_a_masked_picture_left_of_a_full_chroma_canvas_goes_straight_to_refine_qp() {
+    // A masked picture has no full chroma either: its chroma comes back with the rest at REFINE_QP
+    // (see RATE_CONTROLLED).
+    let a = Full::new();
+    let mut b = Full::new();
+    b.noise(64, 64, 1200, 900, 9);
+    let mut c = regions_coder().with_chroma_444(true);
+    let mut canvas = Full(Image { y: vec![0; W * H], uv: vec![0; 2 * W * H] });
+    let (mut id, mut now) = (0, 0);
+    let step = c.plan(None, a.view(), false, 80_000, now, false);
+    deliver(&mut c, step, &mut canvas, &a, &mut id);
+    settle(&mut c, &mut canvas, &a, &mut id, &mut now);
+    now += 1_000_000;
+    let step = match c.plan(Some(a.view()), b.view(), false, 80_000, now, false) {
+        Step::Encode(mut job) if job.atlas.is_some() => {
+            c.unavailable(&mut job, now);
+            Step::Encode(job)
+        }
+        step => step,
+    };
+    assert_eq!(deliver(&mut c, step, &mut canvas, &b, &mut id), Some((Route::Masked, false)));
+    assert!(canvas.wrong(&b, SCREEN) > 900_000);
+    c.sent();
+    assert!(c.canvas.large());
+    let step = loop {
+        now += c.refine_due(now).unwrap();
+        match c.refine(b.view(), 80_000, now, false) {
+            Step::Still => continue,
+            step => break step,
+        }
+    };
+    let Step::Encode(job) = &step else { panic!("{step:?}") };
+    assert_eq!(job.qp, REFINE_QP);
+    deliver(&mut c, step, &mut canvas, &b, &mut id);
+    settle(&mut c, &mut canvas, &b, &mut id, &mut now);
+    assert_eq!(canvas.wrong(&b, SCREEN), 0);
 }
 
 #[test]
@@ -2205,7 +2345,8 @@ fn plain_pictures_leave_the_rest_of_a_full_chroma_canvas_alone() {
 
 #[test]
 fn short_scrolls_over_a_video_keep_region_updates() {
-    // 300 ms of scrolling every 1.8 s, a video in a window all the time: region updates throughout.
+    // 300 ms of scrolling every 1.8 s, a video in a window all the time that costs no more as region
+    // updates: region updates throughout. (One that costs more goes as whole pictures at rest.)
     for kbps in [80_000, 150_000] {
         let mut c = RegionCoder::new(3840, 2160, true);
         let (switches, _) = session(
@@ -2213,7 +2354,7 @@ fn short_scrolls_over_a_video_keep_region_updates() {
             kbps,
             30_000_000,
             |now| now % 1_800_000 < 300_000,
-            |now| Some(if now % 1_800_000 < 300_000 { (80_000, 12_000) } else { (25_000, 12_000) }),
+            |now| Some(if now % 1_800_000 < 300_000 { (80_000, 12_000) } else { (11_000, 12_000) }),
         );
         assert!(switches <= 2, "{kbps} kbit/s: {switches} switches");
     }
@@ -2231,7 +2372,7 @@ fn a_drag_over_the_rate_does_not_go_back_and_forth() {
 
 #[test]
 fn drags_over_dear_content_stay_near_the_rate() {
-    // A second of dragging every 4 s at 20 Mbit/s, each picture of it dear at the best QP.
+    // A second of dragging every 4 s at 20 Mbit/s, each picture of it dear.
     let mut c = RegionCoder::new(3840, 2160, true);
     (c.base, c.full_key) = (Some(1), false);
     let (mut sent, until) = (0u64, 40_000_000u64);
@@ -2241,9 +2382,8 @@ fn drags_over_dear_content_stay_near_the_rate() {
         c.begin_paced(true, false, 20_000, 120, 1, drag, now, false);
         sent += match c.mode() {
             Mode::Regions => {
-                let bytes = (region as f64 * at_qp(c.qp())) as u64;
-                c.count_update(bytes as usize, bytes as usize, region as usize, now);
-                bytes
+                c.count_update(region as usize, region as usize, now);
+                region
             }
             Mode::Plain => {
                 c.count(plain as usize, false, now);

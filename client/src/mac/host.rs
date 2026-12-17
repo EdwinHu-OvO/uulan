@@ -665,7 +665,7 @@ fn region_log(r: &mut Regions, now: u64) {
     if now.saturating_sub(r.logged_us) >= 5_000_000 {
         if let Some(c) = &mut r.coder {
             if r.logged_us != 0 {
-                hc::log(format!("regions: {} qp {} {}", c.take_stats().summary(), c.qp(), c.choice()));
+                hc::log(format!("regions: {} {}", c.take_stats().summary(), c.choice()));
             } else {
                 c.take_stats();
                 c.choice();
@@ -859,6 +859,14 @@ pub extern "C" fn uulan_hs_region_refine_due(id: u64) -> u64 {
     let Some(c) = ctx(id) else { return 0 };
     let mut g = c.regions.lock().unwrap();
     g.as_mut().and_then(|r| r.coder.as_mut()).and_then(|c| c.refine_due(uulan_core::net::now_us())).unwrap_or(0)
+}
+
+/// Whether what is blurred is what a large motion left ([`host_regions::RegionCoder::refine_rough`]).
+#[no_mangle]
+pub extern "C" fn uulan_hs_region_refine_rough(id: u64) -> bool {
+    let Some(c) = ctx(id) else { return false };
+    let g = c.regions.lock().unwrap();
+    g.as_ref().and_then(|r| r.coder.as_ref()).is_some_and(|c| c.refine_rough())
 }
 
 /// A plain picture handed to the encoder (out[9] of the plan): `cur` compared with `prev`, for
