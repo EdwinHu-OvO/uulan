@@ -262,18 +262,29 @@ impl AdaptiveController {
             return None;
         }
 
-        if now_us < self.settle_until_us {
+        // Nothing changed since the start: that settle time is for the encoder's clock, the link is
+        // judged even so (a session that asks for more than it carries would wait 4 s congested).
+        let starting = self.revision == 1;
+        if now_us < self.settle_until_us && !(starting && net_bad) {
             self.reset_streaks();
             return None;
         }
 
         // After a network cut, once the link has been clean for 10 s go back toward the starting
-        // cap, busy or not: probes need a busy window, which a desktop seldom has.
-        if self.net_cap_kbps < self.start_net_cap_kbps && self.net_clean_secs >= 10 && now_us >= self.increase_hold_until_us {
+        // cap, busy or not: probes need a busy window, which a desktop seldom has. Each step is
+        // watched as a probe, though: where the link can't carry it (the session asked for more
+        // than it has), it goes back at the first bad window and is tried again only after a
+        // backoff, instead of a congested second or two every 13 s.
+        if self.net_cap_kbps < self.start_net_cap_kbps
+            && self.net_clean_secs >= 10
+            && now_us >= self.increase_hold_until_us
+            && now_us >= self.bitrate_suppress_until_us
+        {
             self.net_clean_secs = 0;
             self.reset_streaks();
             let cap = self.start_net_cap_kbps.min((self.net_cap_kbps + 2_000).max(self.net_cap_kbps * 125 / 100));
-            return self.apply(self.rung, cap, REASON_PROBE, now_us, false);
+            self.probe = Some(Probe { lever: Lever::Bitrate, pre_rung: self.rung, pre_net_cap: self.net_cap_kbps, remaining: 3 });
+            return self.apply(self.rung, cap, REASON_PROBE, now_us, true);
         }
 
         if !active {
@@ -549,6 +560,64 @@ mod tests {
             }
         }
         assert_eq!(up.unwrap().new_kbps, 100_000);
+    }
+
+    #[test]
+    fn a_recovery_step_the_link_cant_carry_goes_back_at_once_and_waits() {
+        let mut c = AdaptiveController::new(1920, 1080, 60, 60, 100_000, 0);
+        let mut t = 5_000_000;
+        c.tick(&busy(60), t);
+        let mut q = busy(60);
+        q.rtt_min_us = 30_000;
+        for _ in 0..2 {
+            t += 1_000_000;
+            c.tick(&q, t);
+        }
+        assert_eq!(c.net_cap_kbps(), 80_000);
+        // Clean for 10 s: a step back up...
+        let mut up = None;
+        for _ in 0..20 {
+            t += 1_000_000;
+            if let Some(r) = c.tick(&busy(60), t) {
+                up = Some(r);
+                break;
+            }
+        }
+        assert_eq!(up.unwrap().new_kbps, 100_000);
+        // ...the link doesn't carry: back at the first congested second, not after two.
+        t += 1_000_000;
+        let r = c.tick(&q, t).unwrap();
+        assert_eq!((r.reason, r.new_kbps), (REASON_ROLLBACK, 80_000));
+        // And not tried again for 30 s.
+        let mut again = None;
+        for i in 0..60 {
+            t += 1_000_000;
+            if let Some(r) = c.tick(&busy(60), t) {
+                again = again.or(Some((i, r.new_kbps)));
+            }
+        }
+        let (i, kbps) = again.unwrap();
+        assert!(i >= 29, "after {i} s");
+        assert_eq!(kbps, 100_000);
+    }
+
+    #[test]
+    fn a_start_the_link_doesnt_carry_is_cut_while_the_encoder_settles() {
+        let mut c = AdaptiveController::new(3840, 2160, 60, 144, 179_000, 0);
+        let mut q = busy(144);
+        c.tick(&q, 1_000_000); // baseline 2 ms
+        q.rtt_min_us = 30_000;
+        assert_eq!(c.tick(&q, 2_000_000), None);
+        let r = c.tick(&q, 3_000_000).unwrap();
+        assert_eq!((r.reason, r.new_kbps), (REASON_NETWORK, 143_200));
+        // The encoder is still given its time.
+        let mut e = busy(144);
+        e.enc_frames = 70;
+        e.enc_superseded = 74;
+        let mut c = AdaptiveController::new(3840, 2160, 60, 144, 179_000, 0);
+        for s in 1..4 {
+            assert_eq!(c.tick(&e, s * 1_000_000), None);
+        }
     }
 
     #[test]
