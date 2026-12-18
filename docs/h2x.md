@@ -150,12 +150,15 @@ client/src/
   - `crates/host-core/src/udp.rs` 保留 `VIDEO_F_KEY | VIDEO_F_REGION | VIDEO_F_H2X`；`UdpRx` 校验未协商时拒收并在分片重组中严格保持标志位一致。
   - 按帧标记设计使得同一会话在 **窗口缩放跨过阈值** 或 **局部更新图集帧（普通 4:2:0）与整帧/Masked 帧（H2X）交替出现** 时可逐帧无缝切换，无需断线重连。
 
-### 5. 激活策略与环境变量控制
+### 5. 独立编码选项、全分辨率激活与环境变量控制
 
-定义于 [`host/Sources/UulanMac/H2XAdapter.swift`](../host/Sources/UulanMac/H2XAdapter.swift)：
-
-- **默认 `auto` 策略**：在像素面积 $\ge 3200 \times 1800$（任意帧率）或面积 $> 2560 \times 1600$ 且目标帧率 $\ge 90\text{ fps}$ 时自动启用；`2560×1600` 及以下保持原生 4:2:0。
-- **环境变量覆写**：`UULAN_H2X=auto | 0 | 1 | haar | mode1 | interleaved`。
+- **独立编码选项（不与 HEVC 混用）**：
+  - 在配置层新增 `CodecPref::H2X`（主窗口「编码」下拉、会话内「画质 → 编码」菜单、CLI `--codec h2x`），与 `自动`、`H.264`、`HEVC (H.265)` 并列放出，方便用户直接对比测试。
+  - 选择 `自动` 或 `HEVC (H.265)` 时始终不请求 `STREAM_CAP_H2X_*`（`h2x == 0`），运行纯粹的标准编码；选择 `H2X` 时与 `4:4:4 清晰文字` 及 `HEVC 局部更新` 互斥，且在标题栏/HUD、主窗口预计信息、会话「更多」详情与日志中均明确显示为 **`H2X`**。
+  - 若目标主机不支持 `CAP_H2X`（如 Windows 被控端或旧版 Mac 被控端），连接不报错，自动回退标准 HEVC 并弹出提示。
+- **全分辨率激活策略**（定义于 [`host/Sources/UulanMac/H2XAdapter.swift`](../host/Sources/UulanMac/H2XAdapter.swift)）：
+  - 只要客户端显式协商了 `STREAM_CAP_H2X_*` 且分辨率满足 `64×64 ..= 8192×8192`（宽高偶数），即直接激活 `H2X`，全面覆盖 360p/720p/1080p/2K/1800p/1944p/超宽屏/竖屏/4K/5K 以及任意窗口自适应偶数尺寸。
+- **环境变量覆写**：`UULAN_H2X=auto | 0 | 1 | haar | mode1 | interleaved`（`0` 禁用 `CAP_H2X` 广播，`mode1`/`interleaved` 优先协商交错打包）。
 
 ### 6. Windows 接收端 GPU 零拷贝还原设计
 
@@ -180,9 +183,10 @@ flowchart LR
 
 | 验证项 | 平台 / 硬件 | 结果 |
 | :--- | :--- | :--- |
-| Rust 核心、协议、宿主引擎、UDP H2X 回环与 FFI 测试 | Windows & M4 Mac | 全部通过（含 `h2x_flag_survives_udp_loopback`） |
-| 独立模块 NEON 打包/解包精度（`66×34` ～ `3840×2160`，含 `3574×2010`） | Apple M4 | Interleaved 0 LSB 误差；Haar ≤ 1 LSB（PSNR > 50 dB） |
-| 独立模块 4K 144Hz 节拍硬编吞吐（Haar） | Apple M4 | **144.0 fps（120/120，0 丢帧）**，`pack=0.56 ms`，`enc=5.13 ms`，`pipe=5.70 ms（p95 6.17 ms）` |
+| Rust 核心、协议、宿主引擎、UI 与 UDP H2X 回环测试 | Windows & M4 Mac | 全部通过（含 `h2x_is_standalone_across_all_resolutions`、`h2x_menu_and_stream_info`、`h2x_flag_survives_udp_loopback`） |
+| 独立模块 NEON 打包/解包精度（13 种分辨率：`66×34` ～ `5120×2880`） | Apple M4 | Interleaved 0 LSB 误差；Haar ≤ 1 LSB（PSNR > 50 dB） |
+| 独立模块多分辨率硬编硬解闭环（`640×360`、`1280×720`、`1920×1080`、`2560×1440`、`3440×1440`、`1440×2560`、`3574×2010`、`3840×2160`、`5120×2880`） | Apple M4 | 9/9 全部通过：720p `enc=2.55 ms (Y=43.0 dB)`、1080p `enc=3.39 ms (Y=41.2 dB)`、1440p `enc=4.27 ms (Y=39.6 dB)`、3440×1440 `enc=5.01 ms`、竖屏 1440×2560 `enc=4.26 ms`、4K `enc=6.97 ms (Y=38.8 dB)`、5K `enc=10.81 ms (Y=38.9 dB)` |
+| 独立模块 4K 144Hz 节拍硬编吞吐（Haar） | Apple M4 | **143.7–144.0 fps（120/120，0 丢帧）**，`pack=0.57 ms`，`enc=5.46 ms`，`pipe=6.08 ms（p95 8.30 ms）` |
 | M4 实机硬编 → Windows D3D11VA + HLSL 跨端解码（`3840×2160` Haar / Interleaved） | M4 → RTX 4070 Ti SUPER | Haar **Y=38.77 dB / UV=51.34 dB**；Interleaved **Y=38.70 dB / UV=51.51 dB** |
 | M4 实机硬编 → Windows D3D11VA + HLSL 跨端解码（`3574×2010` Haar，宽 `%4==2`、编码高 `1005`） | M4 → RTX 4070 Ti SUPER | **Y=38.75 dB / UV=51.99 dB** |
-| Windows GPU HLSL 解包单测（`1282×722` & `3574×2010`） | RTX 4070 Ti SUPER | Interleaved Y/UV 0 误差；Haar Y ≤ 1 LSB、UV 0 误差 |
+| Windows GPU HLSL 多分辨率解包单测（9 种分辨率：`640×360` ～ `3840×2160`，含超宽/竖屏/`3574×2010`） | RTX 4070 Ti SUPER | Interleaved Y/UV 0 误差；Haar Y ≤ 1 LSB、UV 0 误差 |
