@@ -134,6 +134,8 @@ pub struct VideoSpec {
     /// HEVC region updates granted (`regions::CAP_REGIONS`, `CAP_TIERS`, `CAP_DUAL_ATLAS`; 0: plain video). A
     /// platform that sends them sets `VideoInfo::regions` and sends with `FrameOut::send_region`.
     pub regions: u32,
+    /// Negotiated H2X layout (`STREAM_CAP_H2X_HAAR` or `_INTERLEAVED`; 0: off).
+    pub h2x: u32,
     /// The viewer's window: start at its size.
     pub viewport: Option<(u32, u32)>,
     pub hevc: bool,
@@ -160,6 +162,8 @@ pub struct VideoInfo {
     pub chroma_444: bool,
     /// Sending HEVC region updates.
     pub regions: bool,
+    /// Negotiated H2X layout (`STREAM_CAP_H2X_*`; 0: off).
+    pub h2x: u32,
     /// For the log: encoder and GPU.
     pub encoder: String,
     pub adapter: String,

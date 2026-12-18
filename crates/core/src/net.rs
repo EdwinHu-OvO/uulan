@@ -44,6 +44,8 @@ pub struct Params {
     pub screen: Option<(u16, u16, u16)>,
     /// Ask for HEVC region updates (`regions`; a viewer that composes them: Windows).
     pub regions: bool,
+    /// Supported H2X layouts (`STREAM_CAP_H2X_*`; 0: unsupported).
+    pub h2x: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +82,8 @@ pub struct SessionInfo {
     /// The host sends HEVC region updates (asked for with `Params::regions`, granted).
     pub regions: bool,
     pub dual_atlas: bool,
+    /// Negotiated H2X layout (`STREAM_CAP_H2X_HAAR` or `_INTERLEAVED`; 0: off).
+    pub h2x: u32,
 }
 
 impl SessionInfo {
@@ -93,6 +97,8 @@ pub struct Frame {
     pub key: bool,
     /// A region packet (`regions::Update`), not an access unit.
     pub region: bool,
+    /// Encoded in H2X (Half-height 2x) format (`VIDEO_F_H2X`).
+    pub h2x: bool,
     pub data: Vec<u8>,
     /// Capture time translated to the client clock (None until clock sync converges).
     pub capture_us: Option<u64>,
@@ -950,17 +956,24 @@ fn hello(p: &Params) -> Vec<u8> {
         .bytes(pw);
     let viewport = p.viewport.filter(|v| v.0 > 0 && v.1 > 0);
     let screen = p.screen.filter(|s| s.0 > 0 && s.1 > 0);
-    if viewport.is_some() || screen.is_some() || p.regions {
+    let h2x_caps = if p.hevc && !p.chroma_444 { p.h2x & STREAM_CAP_H2X_MASK } else { 0 };
+    let want_stream = p.regions || h2x_caps != 0;
+    if viewport.is_some() || screen.is_some() || want_stream {
         let (vw, vh) = viewport.unwrap_or((0, 0));
         w.u16(vw).u16(vh);
     }
-    if screen.is_some() || p.regions {
+    if screen.is_some() || want_stream {
         let (sw, sh, scale) = screen.unwrap_or((0, 0, 0));
         w.u16(sw).u16(sh).u16(scale);
     }
     // The stream trailer: the HelloAck then ends with what was granted.
-    if p.regions {
-        w.u32(crate::regions::CAP_REGIONS | crate::regions::CAP_TIERS | crate::regions::CAP_DUAL_ATLAS);
+    if want_stream {
+        let reg = if p.regions {
+            crate::regions::CAP_REGIONS | crate::regions::CAP_TIERS | crate::regions::CAP_DUAL_ATLAS
+        } else {
+            0
+        };
+        w.u32(reg | h2x_caps);
     }
     w.0
 }
@@ -1010,6 +1023,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             caps: 0,
             regions: false,
             dual_atlas: false,
+            h2x: 0,
         })
         .and_then(|mut info| {
             let granted = r.u8()?;
@@ -1026,9 +1040,11 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             info.host_name = r.str8()?;
             info.host_os = r.u8().unwrap_or(OS_MAC);
             info.caps = r.u32().unwrap_or_else(|| legacy_caps(info.host_os));
-            let stream = if p.regions { r.u32().unwrap_or(0) } else { 0 };
-            info.regions = stream & crate::regions::CAP_TIERS != 0 && info.hevc && !info.chroma_444;
+            let asked_h2x = if p.hevc && !p.chroma_444 { p.h2x & STREAM_CAP_H2X_MASK } else { 0 };
+            let stream = if p.regions || asked_h2x != 0 { r.u32().unwrap_or(0) } else { 0 };
+            info.regions = p.regions && stream & crate::regions::CAP_TIERS != 0 && info.hevc && !info.chroma_444;
             info.dual_atlas = info.regions && stream & crate::regions::CAP_DUAL_ATLAS != 0;
+            info.h2x = if info.hevc && !info.chroma_444 { stream & asked_h2x } else { 0 };
             Some(info)
         })
     };
@@ -1149,6 +1165,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
 
     let (mut rx, frame_rx) = UdpRx::new(udp, host_udp, info.token, info.telemetry, input.clone(), audio.clone(), stop, notices);
     rx.regions = info.regions;
+    rx.h2x = info.h2x != 0;
     if std::env::var_os("UULAN_SMALL_PACKETS").is_some() || SMALL_PACKET_HOSTS.lock().unwrap().contains(&addr.ip()) {
         rx.ask_small_packets(now_us());
     }
@@ -1262,6 +1279,7 @@ struct Asm {
     last_len: usize,
     key: bool,
     region: bool,
+    h2x: bool,
     cap: u64,
     first_seen: u64,
     last_nack: u64,
@@ -1292,6 +1310,7 @@ impl Asm {
             last_len: 0,
             key: false,
             region: false,
+            h2x: false,
             cap: 0,
             first_seen: now,
             last_nack: 0,
@@ -1341,6 +1360,8 @@ impl Asm {
 struct UdpRx {
     /// Region packets were granted: others are dropped.
     regions: bool,
+    /// H2X frames were granted: others are dropped.
+    h2x: bool,
     sock: UdpSocket,
     host: SocketAddr,
     token: u32,
@@ -1418,6 +1439,7 @@ impl UdpRx {
         let (tx, frames) = channel();
         let rx = UdpRx {
             regions: false,
+            h2x: false,
             sock,
             host,
             token,
@@ -1725,8 +1747,14 @@ impl UdpRx {
         let key = flags & VIDEO_F_KEY != 0;
         let small = flags & VIDEO_F_SMALL != 0;
         let region = flags & VIDEO_F_REGION != 0;
+        let h2x = flags & VIDEO_F_H2X != 0;
         let unit = if small { SMALL_PAYLOAD } else { MAX_PAYLOAD };
-        if count == 0 || idx >= count || payload.len() > unit || (region && (key || !self.regions)) {
+        if count == 0
+            || idx >= count
+            || payload.len() > unit
+            || (region && (key || !self.regions))
+            || (h2x && !self.h2x)
+        {
             return;
         }
         if small {
@@ -1764,7 +1792,11 @@ impl UdpRx {
             }
         }
         let i = idx as usize;
-        if a.count != count || a.unit != unit || a.have[i] || (a.got > 0 && (a.key != key || a.region != region)) {
+        if a.count != count
+            || a.unit != unit
+            || a.have[i]
+            || (a.got > 0 && (a.key != key || a.region != region || a.h2x != h2x))
+        {
             return;
         }
         if a.nacked_at[i] != 0 {
@@ -1776,6 +1808,7 @@ impl UdpRx {
         a.last_rx_alive = alive;
         a.key = key;
         a.region = region;
+        a.h2x = h2x;
         a.cap = cap;
         let off = i * unit;
         a.data[off..off + payload.len()].copy_from_slice(payload);
@@ -1862,7 +1895,7 @@ impl UdpRx {
         }
         self.stats.record_frame_rx();
         self.last_delivered = id;
-        let f = Frame { id, key: a.key, region: a.region, data, capture_us, first_pkt_us, assembled_us, had_nack };
+        let f = Frame { id, key: a.key, region: a.region, h2x: a.h2x, data, capture_us, first_pkt_us, assembled_us, had_nack };
         if self.sink.is_none() {
             self.sink = self.sink_slot.take();
         }
@@ -2381,6 +2414,7 @@ mod tests {
             viewport: None,
             screen: None,
             regions: false,
+            h2x: 0,
         }
     }
 

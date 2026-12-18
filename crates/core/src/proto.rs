@@ -7,10 +7,18 @@ pub const MAX_PAYLOAD: usize = 1376;
 /// of UDP payload, which fits a path with an MTU of 1280.
 pub const SMALL_PAYLOAD: usize = 1176;
 /// U_VIDEO flags: the frame is a keyframe; its fragments carry SMALL_PAYLOAD bytes each; it is
-/// a region packet (`regions`: HEVC 局部更新, only once granted in HelloAck).
+/// a region packet (`regions`: HEVC 局部更新, only once granted in HelloAck); it carries an
+/// H2X (Half-height 2x) access unit (only once granted in HelloAck).
 pub const VIDEO_F_KEY: u8 = 1 << 0;
 pub const VIDEO_F_SMALL: u8 = 1 << 1;
 pub const VIDEO_F_REGION: u8 = 1 << 2;
+pub const VIDEO_F_H2X: u8 = 1 << 3;
+
+/// Hello / HelloAck stream-extension bits for H2X (Half-height 2x `W x H/2` HEVC Main 4:4:4).
+/// Bits 3..=5 belong to HEVC region updates (`regions::CAP_*`).
+pub const STREAM_CAP_H2X_HAAR: u32 = 1 << 6;
+pub const STREAM_CAP_H2X_INTERLEAVED: u32 = 1 << 7;
+pub const STREAM_CAP_H2X_MASK: u32 = STREAM_CAP_H2X_HAAR | STREAM_CAP_H2X_INTERLEAVED;
 
 // TCP
 pub const T_HELLO: u8 = 0x01;
@@ -242,6 +250,8 @@ pub const CAP_INPUT_BLOCKED: u32 = 1 << 8;
 pub const CAP_STREAM_RESIZE: u32 = 1 << 9;
 /// HEVC region updates (`regions`), granted per session through the Hello's stream trailer.
 pub const CAP_HEVC_REGIONS: u32 = 1 << 10;
+/// H2X (Half-height 2x `W x H/2` HEVC Main 4:4:4), granted through Hello's stream trailer.
+pub const CAP_H2X: u32 = 1 << 11;
 
 /// What a host that sends no capability field can do.
 pub fn legacy_caps(host_os: u8) -> u32 {

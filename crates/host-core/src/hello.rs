@@ -65,17 +65,35 @@ impl Hello {
         })
     }
 
-    /// The stream extensions granted: region updates to an HEVC 4:2:0 viewer of a host that
-    /// can send them (`caps`: the host's CAP_* bits).
+    /// The stream extensions granted: region updates and/or H2X to an HEVC 4:2:0 viewer of a
+    /// host that advertises the corresponding `CAP_*` bit.
     pub fn grant_stream(&self, caps: u32) -> u32 {
         use uulan_core::regions::{CAP_DUAL_ATLAS, CAP_REGIONS, CAP_TIERS};
-        let asked = self.stream.unwrap_or(0);
-        if asked & CAP_REGIONS != 0 && self.hevc && self.flags & F_CHROMA_444 == 0 && caps & CAP_HEVC_REGIONS != 0 {
-            let dual = if asked & CAP_TIERS != 0 { CAP_DUAL_ATLAS } else { 0 };
-            asked & (CAP_REGIONS | CAP_TIERS | dual)
-        } else {
-            0
+        if !self.hevc || self.flags & F_CHROMA_444 != 0 {
+            return 0;
         }
+        let asked = self.stream.unwrap_or(0);
+        let mut granted = 0u32;
+        if asked & CAP_REGIONS != 0 && caps & CAP_HEVC_REGIONS != 0 {
+            let dual = if asked & CAP_TIERS != 0 { CAP_DUAL_ATLAS } else { 0 };
+            granted |= asked & (CAP_REGIONS | CAP_TIERS | dual);
+        }
+        if caps & CAP_H2X != 0 {
+            let asked_h2x = asked & STREAM_CAP_H2X_MASK;
+            if asked_h2x != 0 {
+                let prefer_interleaved = std::env::var("UULAN_H2X")
+                    .ok()
+                    .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "mode1" | "interleaved"));
+                if prefer_interleaved && asked_h2x & STREAM_CAP_H2X_INTERLEAVED != 0 {
+                    granted |= STREAM_CAP_H2X_INTERLEAVED;
+                } else if asked_h2x & STREAM_CAP_H2X_HAAR != 0 {
+                    granted |= STREAM_CAP_H2X_HAAR;
+                } else if asked_h2x & STREAM_CAP_H2X_INTERLEAVED != 0 {
+                    granted |= STREAM_CAP_H2X_INTERLEAVED;
+                }
+            }
+        }
+        granted
     }
 
     /// For tests and tools: the bytes a viewer sends.
@@ -217,6 +235,22 @@ mod tests {
             assert_eq!(Hello { flags: F_CHROMA_444, ..s.clone() }.grant_stream(CAP_HEVC_REGIONS), 0);
         }
         assert_eq!(h.grant_stream(CAP_HEVC_REGIONS), 0);
+        // H2X negotiation (alone and combined with regions).
+        let both = STREAM_CAP_H2X_HAAR | STREAM_CAP_H2X_INTERLEAVED;
+        let hc = Hello { stream: Some(both), ..h.clone() };
+        assert_eq!(hc.grant_stream(CAP_H2X), STREAM_CAP_H2X_HAAR);
+        assert_eq!(
+            Hello { stream: Some(STREAM_CAP_H2X_INTERLEAVED), ..h.clone() }.grant_stream(CAP_H2X),
+            STREAM_CAP_H2X_INTERLEAVED
+        );
+        assert_eq!(
+            Hello { stream: Some(CAP_REGIONS | CAP_TIERS | both), ..h.clone() }
+                .grant_stream(CAP_HEVC_REGIONS | CAP_H2X),
+            CAP_REGIONS | CAP_TIERS | STREAM_CAP_H2X_HAAR
+        );
+        assert_eq!(hc.grant_stream(CAP_HEVC_REGIONS), 0);
+        assert_eq!(Hello { hevc: false, ..hc.clone() }.grant_stream(CAP_H2X), 0);
+        assert_eq!(Hello { flags: F_CHROMA_444, ..hc.clone() }.grant_stream(CAP_H2X), 0);
         let mut old = h.encode();
         old.truncate(old.len() - 10); // a viewer without trailers
         let p = Hello::parse(&old).unwrap();

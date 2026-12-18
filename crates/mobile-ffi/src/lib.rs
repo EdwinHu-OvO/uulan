@@ -47,6 +47,7 @@ pub(crate) const CLOSED_RETRY: u32 = 1 << 0;
 pub(crate) const CLOSED_BY_HOST_BYE: u32 = 1 << 1;
 
 type FrameCb = extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize, id: u32, key: bool);
+type FrameExCb = extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize, id: u32, flags: u8);
 type EventCb =
     extern "C" fn(ctx: *mut c_void, kind: u32, a: u32, b: u32, c: u32, d: u32, e: u32, data: *const u8, len: usize);
 type ReleaseCb = extern "C" fn(ctx: *mut c_void);
@@ -389,6 +390,11 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
             (sw > 0 && sh > 0).then_some((sw, sh, int("screen_scale", 100) as u16))
         },
         regions: false,
+        h2x: if hevc && !flag("chroma_444") && flag("h2x") {
+            uulan_core::proto::STREAM_CAP_H2X_MASK
+        } else {
+            0
+        },
     };
     let c = net::connect(&host, port, &p).map_err(|e| format!("{e:#}"))?;
     #[cfg(unix)]
@@ -450,6 +456,7 @@ pub(crate) fn net_info_impl(s: &NetSession) -> String {
         "host_name": i.host_name,
         "host_os": i.host_os,
         "caps": i.caps,
+        "h2x": i.h2x,
         "peer_ip": i.addr.ip().to_string(),
         "tcp_fd": s.tcp_fd,
     })
@@ -469,6 +476,18 @@ where
     F: Fn(&[u8], u32, bool) + Send + Sync + 'static,
     E: Fn(u32, u32, u32, u32, u32, u32, &[u8]) + Send + Sync + 'static,
 {
+    net_start_ex_impl(
+        s,
+        move |data, id, flags| on_frame(data, id, flags & uulan_core::proto::VIDEO_F_KEY != 0),
+        on_event,
+    );
+}
+
+pub(crate) fn net_start_ex_impl<F, E>(s: &NetSession, on_frame: F, on_event: E)
+where
+    F: Fn(&[u8], u32, u8) + Send + Sync + 'static,
+    E: Fn(u32, u32, u32, u32, u32, u32, &[u8]) + Send + Sync + 'static,
+{
     let Some((frame_sink, events)) = s.rx.lock().unwrap().take() else {
         return;
     };
@@ -486,7 +505,9 @@ where
                 on_event_udp(EV_STREAM_SIZE, w, hh, ps as u32, 0, 0, &[]);
                 let _ = stats.pending_size.compare_exchange(ps, 0, Relaxed, Relaxed);
             }
-            on_frame(&f.data, f.id, f.key);
+            let flags = if f.key { uulan_core::proto::VIDEO_F_KEY } else { 0 }
+                | if f.h2x { uulan_core::proto::VIDEO_F_H2X } else { 0 };
+            on_frame(&f.data, f.id, flags);
             stats.record_rendered();
             if let Some(c) = f.capture_us {
                 stats.record_end_to_end(net::now_us().saturating_sub(c));
@@ -593,6 +614,28 @@ pub unsafe extern "C" fn uulan_net_start(
     net_start_impl(
         s,
         move |data, id, key| on_frame(ctx_f.ptr, data.as_ptr(), data.len(), id, key),
+        move |kind, a, b, c, d, e, data| on_event(ctx_e.ptr, kind, a, b, c, d, e, data.as_ptr(), data.len()),
+    );
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_net_start_ex(
+    h: *const NetSession,
+    ctx: *mut c_void,
+    on_frame: FrameExCb,
+    on_event: EventCb,
+    release: ReleaseCb,
+) {
+    let ctx = Arc::new(Ctx { ptr: ctx, release });
+    if h.is_null() {
+        return;
+    }
+    let s = &*h;
+    let ctx_f = ctx.clone();
+    let ctx_e = ctx;
+    net_start_ex_impl(
+        s,
+        move |data, id, flags| on_frame(ctx_f.ptr, data.as_ptr(), data.len(), id, flags),
         move |kind, a, b, c, d, e, data| on_event(ctx_e.ptr, kind, a, b, c, d, e, data.as_ptr(), data.len()),
     );
 }

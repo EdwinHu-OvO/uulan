@@ -44,7 +44,7 @@ struct Peer {
 
 struct VideoJob {
     data: Vec<u8>,
-    /// VIDEO_F_KEY, VIDEO_F_REGION.
+    /// VIDEO_F_KEY, VIDEO_F_REGION, VIDEO_F_H2X.
     flags: u8,
     capture_us: u64,
     encode_done_us: u64,
@@ -285,11 +285,11 @@ impl Udp {
 
     /// One encoded access unit; `token` is captured by the caller so frames never leak across sessions.
     /// `encode_done_us`: when the encoder finished it (0: unknown).
-    /// `flags`: VIDEO_F_KEY, VIDEO_F_REGION.
+    /// `flags`: VIDEO_F_KEY, VIDEO_F_REGION, VIDEO_F_H2X.
     pub fn send_frame(&self, data: Vec<u8>, flags: u8, capture_us: u64, encode_done_us: u64, frame_id: u32, token: u32) {
         self.backlog.fetch_add(data.len() as i64, Relaxed);
         let mut q = self.q.lock().unwrap();
-        let flags = flags & (VIDEO_F_KEY | VIDEO_F_REGION);
+        let flags = flags & (VIDEO_F_KEY | VIDEO_F_REGION | VIDEO_F_H2X);
         q.video.push_back(VideoJob { data, flags, capture_us, encode_done_us, frame_id, token });
         q.wake = true;
         self.cv.notify_one();

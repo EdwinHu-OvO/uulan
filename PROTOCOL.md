@@ -17,8 +17,8 @@ u8  type
 
 | type | 方向 | 内容 |
 |---|---|---|
-| 0x01 Hello | C→H | u16 version(=2), u16 width, u16 height（0×0 = 原生分辨率）, u16 fps, u32 bitrate_kbps, u8 codec(0=H264,1=HEVC), u8 flags, u32 display_id（0 = 主显示器）, u16 pw_len, pw(utf8)，可选尾部：u16 viewport_w, u16 viewport_h（原地重连时窗口画面区的物理像素，被控端直接按这个大小开流；0×0 = 没有；旧端忽略），再可选 u16 screen_w, u16 screen_h, u16 screen_scale（控制端显示会话那块屏的物理像素和缩放百分比，100 = 1 倍；被控端自己没有可用显示器时按它建一块虚拟屏（Mac；Windows 要装系统服务）；旧端忽略），再可选 u32 stream（视频流能力：bit3 (`CAP_REGIONS`) HEVC 局部更新，bit4 (`CAP_TIERS`) 七档图集，bit5 (`CAP_DUAL_ATLAS`) 同帧双图集（需同时协商 bit3、bit4）；带它时前面两段可选尾部也要写上，没有就填 0；旧被控端忽略） |
-| 0x02 HelloAck | H→C | u8 status(0 ok,1 密码错,2 版本不符,3 无法开始采集（或「允许被控」关着、Hello 格式不对）,4 Windows 被控端正在锁屏 / 登录界面 / UAC 授权窗口，且没装系统服务所以采集不到)；status≠0 时后面可跟 UTF-8 原因（写给控制端用户看的整句话，控制端原样显示；旧被控端不带，旧控制端忽略）。成功时接着：u32 token, u16 udp_port, u16 width, u16 height, u16 fps, u32 bitrate_kbps, u8 codec, u8 granted_flags, u32 display_id, 显示器列表, str8 host_name, u8 os, u32 caps（被控端能力位，见 proto.rs `CAP_*`；bit10 `CAP_HEVC_REGIONS` 能发 HEVC 局部更新），再可选 u32 stream（Hello 带了 stream 才有：被控端同意的视频流能力。只在 HEVC、没开 4:4:4、被控端有 `CAP_HEVC_REGIONS` 时同意区域更新） |
+| 0x01 Hello | C→H | u16 version(=2), u16 width, u16 height（0×0 = 原生分辨率）, u16 fps, u32 bitrate_kbps, u8 codec(0=H264,1=HEVC), u8 flags, u32 display_id（0 = 主显示器）, u16 pw_len, pw(utf8)，可选尾部：u16 viewport_w, u16 viewport_h（原地重连时窗口画面区的物理像素，被控端直接按这个大小开流；0×0 = 没有；旧端忽略），再可选 u16 screen_w, u16 screen_h, u16 screen_scale（控制端显示会话那块屏的物理像素和缩放百分比，100 = 1 倍；被控端自己没有可用显示器时按它建一块虚拟屏（Mac；Windows 要装系统服务）；旧端忽略），再可选 u32 stream（视频流能力：bit3 (`CAP_REGIONS`) HEVC 局部更新，bit4 (`CAP_TIERS`) 七档图集，bit5 (`CAP_DUAL_ATLAS`) 同帧双图集（需同时协商 bit3、bit4），bit6 (`STREAM_CAP_H2X_HAAR`) H2X 垂直 Haar 打包，bit7 (`STREAM_CAP_H2X_INTERLEAVED`) H2X 奇偶行交错打包；带它时前面两段可选尾部也要写上，没有就填 0；旧被控端忽略） |
+| 0x02 HelloAck | H→C | u8 status(0 ok,1 密码错,2 版本不符,3 无法开始采集（或「允许被控」关着、Hello 格式不对）,4 Windows 被控端正在锁屏 / 登录界面 / UAC 授权窗口，且没装系统服务所以采集不到)；status≠0 时后面可跟 UTF-8 原因（写给控制端用户看的整句话，控制端原样显示；旧被控端不带，旧控制端忽略）。成功时接着：u32 token, u16 udp_port, u16 width, u16 height, u16 fps, u32 bitrate_kbps, u8 codec, u8 granted_flags, u32 display_id, 显示器列表, str8 host_name, u8 os, u32 caps（被控端能力位，见 proto.rs `CAP_*`；bit10 `CAP_HEVC_REGIONS` 能发 HEVC 局部更新，bit11 `CAP_H2X` 支持 H2X 编码），再可选 u32 stream（Hello 带了 stream 才有：被控端同意的视频流能力。只在 HEVC、没开 4:4:4 时同意区域更新与/或 H2X） |
 | 0x03 Key | C→H | u16 scancode（PC Set-1，扩展键高字节 0xE0，如 0xE04B=←）, u8 flags(bit0=按下, bit1=自动重复) |
 | 0x04 MouseButton | C→H | u8 button(0左 1右 2中 3X1 4X2), u8 flags(bit0=按下, bit1=在当前位置按，忽略 x/y——游戏模式), u16 x, u16 y（0..65535 归一化） |
 | 0x05 Scroll | C→H | i16 dx, i16 dy（单位 1/120 格，dy>0 向上） |
@@ -115,7 +115,7 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 
 | type | 方向 | 头之后的内容 |
 |---|---|---|
-| 0x10 Video | H→C | u32 frame_id, u16 idx, u16 count, u64 capture_us（被控端时钟）, payload ≤ 1376 字节；flags bit0=关键帧，bit1=小包（这一帧除最后一片外每片 1176 字节，控制端发过 `0x27 SmallPackets` 才会出现），bit2=HEVC 局部更新包（载荷见下文「HEVC 局部更新」，HelloAck 同意了才会出现，和 bit0 不同时出现） |
+| 0x10 Video | H→C | u32 frame_id, u16 idx, u16 count, u64 capture_us（被控端时钟）, payload ≤ 1376 字节；flags bit0=关键帧，bit1=小包（这一帧除最后一片外每片 1176 字节，控制端发过 `0x27 SmallPackets` 才会出现），bit2=HEVC 局部更新包（载荷见下文「HEVC 局部更新」，HelloAck 同意了才会出现，和 bit0 不同时出现），bit3=H2X 帧（`VIDEO_F_H2X`，HelloAck 同意了 bit6/bit7 才会出现；普通整帧及局部更新 `route=4` 整幅遮罩均可携带，码流为 `W×(H/2)` 的 8-bit `HEVC Main 4:4:4`） |
 | 0x11 Hello | C→H | u32 last_frame_id（也作保活，告诉被控端 UDP 回包地址） |
 | 0x12 MouseMove | C→H | u32 seq, u16 x, u16 y（绝对位置，0..65535） |
 | 0x13 Nack | C→H | u32 frame_id, u16 n, n×u16 idx（n=0 表示整帧重发） |
@@ -195,6 +195,7 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 - HEVC 或更大的分辨率：普通实时会话，每编一帧立刻 `CompleteFrames` 冲出（否则会缓冲约 46 ms）。
   4K 下硬件 H.264 编码比 HEVC 慢得多，所以客户端"自动"编码在 4K 时选 HEVC。
 - 4:4:4 模式（协商 `F_CHROMA_444`）：在双方硬件支持的前提下使用 8-bit 4:4:4 编码（Mac 为 `HEVC_Main444_AutoLevel`，Windows NVENC 为 `AYUV` HEVC/H.264 4:4:4）；客户端「自动」编码在开启 4:4:4 时也会优先选 HEVC，任一方不支持时自动回退 4:2:0。
+- **H2X**（Half-height 2×，协商 `STREAM_CAP_H2X_HAAR` 或 `STREAM_CAP_H2X_INTERLEAVED`）：在 HEVC 4:2:0 会话中，Apple Silicon 被控端将全分辨率 `W×H` NV12（`420v`）以 0% GPU（单线程 ARM64 NEON + `AudioWorkIntervalCreate`）打包进 `W×(H/2)` `444v`（默认垂直 Haar：`Y = (Y_even+Y_odd+1)>>1`，`Cb = clamp(128 + ((Y_odd-Y_even)>>1))`，`Cr = [U|V]`；交错模式：`Y = Y_even`，`Cb = Y_odd`，`Cr = [U|V]`），再交由硬件 `HEVC_Main444_AutoLevel` 编码，突破 M4 单核 AVE2 4K 100fps 上限并保持低延迟。接收端按帧标志位 `VIDEO_F_H2X` 自动解码 `W×(H/2)` HEVC 4:4:4 并还原为 `W×H` NV12（Windows 用 D3D11 HLSL 还原，Mac 用 NEON 还原），与 HEVC 局部更新（UHR2/UHR3）无缝共存，未协商此能力的旧端不受影响。
 
 ## HEVC 局部更新（UHR2 / UHR3）
 

@@ -248,6 +248,7 @@ impl Settings {
             viewport: None,
             screen: None,
             regions: self.regions() && hevc,
+            h2x: 0,
         }
     }
 }

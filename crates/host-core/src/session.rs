@@ -46,9 +46,20 @@ impl FrameOut {
         self.udp.send_frame(data, flags, capture_us, encode_done_us, frame_id, self.token);
     }
 
+    /// One access unit with explicit `VIDEO_F_*` flags (e.g. `VIDEO_F_KEY | VIDEO_F_H2X`).
+    pub fn send_frame_flags(&self, data: Vec<u8>, flags: u8, capture_us: u64, encode_done_us: u64, frame_id: u32) {
+        self.udp.send_frame(data, flags, capture_us, encode_done_us, frame_id, self.token);
+    }
+
     /// A region packet (`regions::RegionCoder::finish`; only once `VideoSpec::regions` is set).
     pub fn send_region(&self, data: Vec<u8>, capture_us: u64, encode_done_us: u64, frame_id: u32) {
         self.udp.send_frame(data, VIDEO_F_REGION, capture_us, encode_done_us, frame_id, self.token);
+    }
+
+    /// A region packet with extra `VIDEO_F_*` flags (e.g. `VIDEO_F_H2X` for masked H2X frames).
+    pub fn send_region_flags(&self, data: Vec<u8>, extra_flags: u8, capture_us: u64, encode_done_us: u64, frame_id: u32) {
+        self.udp
+            .send_frame(data, VIDEO_F_REGION | extra_flags, capture_us, encode_done_us, frame_id, self.token);
     }
 
     /// Interleaved s16 PCM.
@@ -566,19 +577,25 @@ pub(crate) fn refuse_off(mut stream: TcpStream, why: &str) {
 }
 
 fn codec_name(info: &VideoInfo) -> &'static str {
-    match (info.hevc, info.chroma_444, info.regions) {
-        (true, _, true) => "HEVC regions",
-        (true, true, _) => "HEVC 4:4:4",
-        (true, false, _) => "HEVC",
+    let h2x_active = info.h2x != 0 && info.encoder.contains("H2X");
+    match (info.hevc, info.chroma_444, info.regions, h2x_active) {
+        (true, _, true, true) => "HEVC regions+H2X",
+        (true, _, true, false) => "HEVC regions",
+        (true, true, _, _) => "HEVC 4:4:4",
+        (true, false, false, true) => "HEVC H2X",
+        (true, false, false, false) => "HEVC",
         _ => "H.264",
     }
 }
 
 fn codec_id(info: &VideoInfo) -> &'static str {
-    match (info.hevc, info.chroma_444, info.regions) {
-        (true, _, true) => "HEVC_REGIONS",
-        (true, true, _) => "HEVC_444",
-        (true, false, _) => "HEVC",
+    let h2x_active = info.h2x != 0 && info.encoder.contains("H2X");
+    match (info.hevc, info.chroma_444, info.regions, h2x_active) {
+        (true, _, true, true) => "HEVC_REGIONS_H2X",
+        (true, _, true, false) => "HEVC_REGIONS",
+        (true, true, _, _) => "HEVC_444",
+        (true, false, false, true) => "HEVC_H2X",
+        (true, false, false, false) => "HEVC",
         _ => "H264",
     }
 }
@@ -716,9 +733,12 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
 
     let req_fps = hello.fps;
     let stream = hello.grant_stream(host.caps());
+    let region_stream = stream & !STREAM_CAP_H2X_MASK;
+    let h2x_stream = stream & STREAM_CAP_H2X_MASK;
     let spec = VideoSpec {
         req: hello.req,
-        regions: stream,
+        regions: region_stream,
+        h2x: h2x_stream,
         viewport: hello.viewport,
         hevc: hello.hevc,
         chroma_444: hello.hevc && hello.flags & F_CHROMA_444 != 0,
@@ -766,7 +786,9 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         name: host.name(),
         os: host.os(),
         caps: host.caps(),
-        stream: hello.stream.map(|_| if info.regions { stream } else { 0 }),
+        stream: hello.stream.map(|_| {
+            (if info.regions { region_stream } else { 0 }) | (info.h2x & h2x_stream)
+        }),
     };
     let geometry = Geometry::new(info.native, info.base, info.size, hello.viewport);
     link.cursor_scale.store(geometry.cursor_scale().to_bits(), Relaxed);

@@ -27,6 +27,8 @@ enum {
 };
 
 typedef void (*uulan_frame_cb)(void *ctx, const uint8_t *data, size_t len, uint32_t id, bool key);
+/// Extended frame callback carrying `VIDEO_F_*` flags (bit0=key, bit3=H2X).
+typedef void (*uulan_frame_ex_cb)(void *ctx, const uint8_t *data, size_t len, uint32_t id, uint8_t flags);
 typedef void (*uulan_event_cb)(void *ctx, uint32_t kind, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
                                uint32_t e, const uint8_t *data, size_t len);
 typedef void (*uulan_release_cb)(void *ctx);
@@ -43,6 +45,8 @@ char *uulan_net_info(const UulanNet *h);
 /// `on_frame` runs on the receive thread: copy the frame, queue it and return.
 void uulan_net_start(const UulanNet *h, void *ctx, uulan_frame_cb on_frame, uulan_event_cb on_event,
                      uulan_release_cb release);
+void uulan_net_start_ex(const UulanNet *h, void *ctx, uulan_frame_ex_cb on_frame, uulan_event_cb on_event,
+                        uulan_release_cb release);
 /// Ends the session (no UULAN_EV_CLOSED follows). The handle stays valid until uulan_net_free.
 void uulan_net_close(const UulanNet *h);
 void uulan_net_free(UulanNet *h);
@@ -153,6 +157,9 @@ bool uulan_hs_plan(uint64_t id, uint32_t native_w, uint32_t native_h, uint32_t *
 /// One encoded access unit (timestamps in uulan_hs_now_us time, 0 unknown).
 void uulan_hs_frame(uint64_t id, const uint8_t *data, size_t len, bool key, uint64_t capture_us,
                     uint64_t encode_done_us, uint32_t frame_id);
+/// One encoded access unit with explicit `VIDEO_F_*` flags (e.g. key | h2x).
+void uulan_hs_frame_ex(uint64_t id, const uint8_t *data, size_t len, uint8_t flags, uint64_t capture_us,
+                       uint64_t encode_done_us, uint32_t frame_id);
 /// Interleaved s16 PCM, `samples` values in all.
 void uulan_hs_audio(uint64_t id, const int16_t *pcm, size_t samples, uint8_t channels, uint32_t rate,
                     uint64_t capture_us);
@@ -211,8 +218,9 @@ bool uulan_hs_region_unavailable(uint64_t id, uint32_t *out);
 /// Discard all pending jobs and reset the reference chain. The next picture is a full IDR.
 void uulan_hs_region_failed(uint64_t id);
 /// The oldest picture being encoded, its access unit: true if it went out as frame `frame_id`.
+/// `h2x`: true if the full-size access unit uses H2X format.
 bool uulan_hs_region_finish(uint64_t id, const uint8_t *au, size_t len, bool key,
-                            const uint8_t *au2, size_t len2, bool key2, uint64_t capture_us,
+                            const uint8_t *au2, size_t len2, bool key2, bool h2x, uint64_t capture_us,
                             uint64_t encode_done_us, uint32_t frame_id);
 
 /// In ls_hs_video_resize, before the new encoder takes a frame: its first frame id and whether it

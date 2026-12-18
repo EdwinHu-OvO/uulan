@@ -579,6 +579,7 @@ fn info_of(cap: &Capture, enc: &Encoder, base: (u32, u32), size: (u32, u32)) -> 
         hevc: enc.hevc,
         chroma_444: enc.chroma_444,
         regions: false,
+        h2x: 0,
         encoder: enc.name.clone(),
         adapter: cap.adapter.clone(),
     }

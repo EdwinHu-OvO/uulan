@@ -202,6 +202,7 @@ fn params(password: &str) -> Params {
         viewport: None,
         screen: None,
         regions: false,
+        h2x: 0,
     }
 }
 
@@ -320,4 +321,90 @@ fn viewer_and_engine_over_loopback() {
     assert!(events.iter().any(|e| e == "interval"), "{events:?}");
     assert!(events.iter().any(|e| e == "stream_resize"), "{events:?}");
     let _ = std::fs::remove_file(&tlog);
+}
+
+#[test]
+fn h2x_flag_survives_udp_loopback() {
+    struct H2XHost;
+    struct H2XSession {
+        link: Arc<SessionLink>,
+    }
+    struct H2XVideo {
+        info: VideoInfo,
+        key: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+    }
+    impl Host for H2XHost {
+        fn os(&self) -> u8 { OS_MAC }
+        fn caps(&self) -> u32 { CAP_SMALL_PACKETS | CAP_STREAM_RESIZE | CAP_H2X }
+        fn name(&self) -> String { "h2x-fake".into() }
+        fn displays(&self) -> Vec<DisplayInfo> {
+            vec![DisplayInfo { id: 1, width: 3840, height: 2160, main: true, name: "4K".into() }]
+        }
+        fn open(&self, _req: &DisplayRequest, link: Arc<SessionLink>) -> Result<Box<dyn HostSession>, Refusal> {
+            Ok(Box::new(H2XSession { link }))
+        }
+    }
+    impl HostSession for H2XSession {
+        fn displays(&self) -> Vec<DisplayInfo> { H2XHost.displays() }
+        fn display(&self) -> (u32, String) { (1, "4K".into()) }
+        fn start_video(&self, spec: VideoSpec, out: FrameOut) -> anyhow::Result<Arc<dyn Video>> {
+            assert_ne!(spec.h2x, 0, "expected negotiated H2X");
+            let info = VideoInfo {
+                native: (3840, 2160),
+                base: (3840, 2160),
+                size: (3840, 2160),
+                hevc: true,
+                h2x: spec.h2x,
+                encoder: "VideoToolbox HEVC H2X(haar)".into(),
+                ..Default::default()
+            };
+            let key = Arc::new(AtomicBool::new(true));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (key2, stop2, link) = (key.clone(), stop.clone(), self.link.clone());
+            std::thread::spawn(move || {
+                let mut id = 1u32;
+                while !stop2.load(Relaxed) && !link.stopped() {
+                    let is_key = key2.swap(false, Relaxed) || id == 1;
+                    let flags = (if is_key { VIDEO_F_KEY } else { 0 }) | VIDEO_F_H2X;
+                    let t = net::now_us();
+                    out.send_frame_flags(vec![0xAB; 4096], flags, t, t, id);
+                    id += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+            Ok(Arc::new(H2XVideo { info, key, stop }))
+        }
+        fn input(&self) -> Option<Arc<dyn Input>> { None }
+        fn stop(&self) {}
+    }
+    impl Video for H2XVideo {
+        fn info(&self) -> VideoInfo { self.info.clone() }
+        fn set_rate(&self, _: u32, _: u32) {}
+        fn resize(&self, _: (u32, u32), _: u32, _: u32, _: Box<dyn FnOnce(u32, bool) + Send>) -> anyhow::Result<()> { Ok(()) }
+        fn request_keyframe(&self) { self.key.store(true, Relaxed); }
+        fn take_stats(&self) -> VideoStats { VideoStats::default() }
+        fn stop(&self) { self.stop.store(true, Relaxed); }
+    }
+
+    let opts = Options { port: 0, password: "pw".into(), discovery: false, telemetry_log: None, ..Default::default() };
+    let server = Server::start(Arc::new(H2XHost), opts).unwrap();
+    let mut p = params("pw");
+    p.fps = 144;
+    p.bitrate_kbps = 80_000;
+    p.h2x = STREAM_CAP_H2X_MASK;
+    let client = net::connect("127.0.0.1", server.port(), &p).unwrap();
+    assert_eq!(client.info.h2x, STREAM_CAP_H2X_HAAR);
+    client.signal_video_ready();
+
+    let mut h2x_frames = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h2x_frames < 5 && Instant::now() < deadline {
+        if let Ok(f) = client.frames.recv_timeout(Duration::from_millis(200)) {
+            assert!(f.h2x, "frame {} lost VIDEO_F_H2X over UDP!", f.id);
+            h2x_frames += 1;
+        }
+    }
+    assert!(h2x_frames >= 5, "expected >=5 H2X frames, got {h2x_frames}");
+    server.disconnect();
 }
