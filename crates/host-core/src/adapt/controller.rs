@@ -125,9 +125,10 @@ impl AdaptiveController {
         // encode-bound rule drops straight to the rate it managed within a few seconds.
         let rung = ladder.len() - 1;
         let fps = ladder[rung];
-        // 80 Mbit/s at 4K avoids a first-keyframe burst flooding the link; the ceiling still
-        // allows probing upward when clean.
-        let net_cap_kbps = if is_4k { ceiling_kbps.min(80_000) } else { ceiling_kbps };
+        // At what the viewer asked for, 4K too: a fixed start below it is a guess at the link, and
+        // probing up from there took minutes (5 % a step). Where the link carries less, the network
+        // rule cuts it.
+        let net_cap_kbps = ceiling_kbps;
         let kbps = coupled(fps, ceiling_fps, net_cap_kbps, ceiling_kbps, floor_kbps);
         AdaptiveController {
             ladder,
@@ -470,7 +471,7 @@ mod tests {
         assert_eq!((c.fps(), c.kbps()), (120, 200_000));
         let c = AdaptiveController::new(3840, 2160, 60, 75, 400_000, 0);
         assert_eq!(*c.ladder.last().unwrap(), 75);
-        assert_eq!(c.kbps(), 80_000); // 4K starts capped
+        assert_eq!(c.kbps(), 400_000); // 4K starts at what was asked for, too
         assert_eq!(c.floor_kbps, 8_000);
     }
 
@@ -504,8 +505,9 @@ mod tests {
 
     #[test]
     fn probe_rolls_back_with_backoff() {
-        // 4K starts below its ceiling (80 of 400 Mbit/s), so a clean busy link probes upward.
+        // Below its ceiling (80 of 400 Mbit/s), not to go back to it: a clean busy link probes upward.
         let mut c = AdaptiveController::new(3840, 2160, 60, 60, 400_000, 0);
+        (c.net_cap_kbps, c.start_net_cap_kbps, c.kbps) = (80_000, 80_000, 80_000);
         let mut t = 5_000_000;
         let mut probe = None;
         for _ in 0..30 {

@@ -1589,7 +1589,7 @@ impl Plain {
 /// control takes seconds to follow a large motion. A fast 4K 4:4:4 scroll at a session rate of 80
 /// Mbit/s: region updates 93–140 Mbit/s at 103–133 fps (every capture); whole pictures 260–350 Mbit/s
 /// in their first second, 105–157 on average, at 88–94 fps. Nor is the session's rate what the link
-/// carries (a guess at first, and turned down with the frame rate where whole pictures are slow), and
+/// carries (what the viewer asked for, turned down with the frame rate where whole pictures are slow), and
 /// over a slow link whole pictures do worse still: what they overshoot waits to be sent (100 Mbit/s:
 /// region updates 83–103 fps, 34–40 ms; whole pictures 44–88 fps, 24–45 ms; 4:2:0 105–132 fps and
 /// 16 ms against 72 and 33). Region updates keep to the link by themselves: the encoder holds the next capture until
