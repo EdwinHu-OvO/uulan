@@ -427,11 +427,11 @@ impl H2XDecoder {
         if w < 2 || h < 2 || w % 2 != 0 || h % 2 != 0 {
             bail!("unsupported H2X size {w}x{h}");
         }
-        let va = VaDecoder::new_444(device, w, h / 2).context("HEVC H2X 硬件解码初始化失败")?;
-        let unpacker = H2XUnpacker::new(device).context("HEVC H2X GPU 还原着色器初始化失败")?;
+        let va = VaDecoder::new_444(device, w, h / 2).context("H2X 硬件解码初始化失败")?;
+        let unpacker = H2XUnpacker::new(device).context("H2X GPU 还原着色器初始化失败")?;
         let name = match layout {
-            H2XLayout::Haar => "HEVC H2X·Haar (D3D11VA)",
-            H2XLayout::Interleaved => "HEVC H2X (D3D11VA)",
+            H2XLayout::Haar => "H2X·Haar (D3D11VA)",
+            H2XLayout::Interleaved => "H2X (D3D11VA)",
         };
         Ok(Self {
             va,
@@ -554,7 +554,17 @@ mod tests {
                 "D3D11 GPU should support AYUV R8G8B8A8_UNORM SRV and NV12 RTVs"
             );
         }
-        for (w, h) in [(1282usize, 722usize), (3574usize, 2010usize)] {
+        for (w, h) in [
+            (640usize, 360usize),
+            (1280usize, 720usize),
+            (1282usize, 722usize),
+            (1920usize, 1080usize),
+            (2560usize, 1440usize),
+            (3440usize, 1440usize),
+            (1440usize, 2560usize),
+            (3574usize, 2010usize),
+            (3840usize, 2160usize),
+        ] {
             let mut nv12 = vec![0u8; w * h * 3 / 2];
             for y in 0..h {
                 for x in 0..w {

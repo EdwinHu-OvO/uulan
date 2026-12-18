@@ -47,7 +47,7 @@ usage: uulan                      open the main window
                       exact stream size (the host keeps the aspect ratio, never upscales)
   --fps N             frame rate cap
   --bitrate KBPS      video bitrate (default: from the quality preset)
-  --codec auto|h264|hevc|hevc-regions
+  --codec auto|h264|hevc|h2x|hevc-regions
   --display ID        host display id (default: main display)
   --screen WxH[@PCT]  the screen to tell the host about (pixels, scale in percent; default: the
                       one the window opens on): a host with no monitor of its own makes a
@@ -149,6 +149,11 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
                     "auto" => CodecPref::Auto,
                     "h264" | "avc" => CodecPref::H264,
                     "hevc" | "h265" => CodecPref::Hevc,
+                    "h2x" => {
+                        s.hevc_regions = false;
+                        s.chroma_444 = false;
+                        CodecPref::H2X
+                    }
                     // HEVC region updates (a Windows viewer of a Mac host).
                     "hevc-regions" => {
                         s.hevc_regions = true;
@@ -213,6 +218,7 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
             native: None,
             settings: s,
             hevc_available: hevc_available(),
+            h2x_available: h2x_available(),
             size_override,
             bitrate_override: bitrate,
             screen,
@@ -231,6 +237,16 @@ pub fn hevc_available() -> bool {
     return mac::hevc_available();
     #[cfg(not(any(windows, target_os = "macos")))]
     return true;
+}
+
+/// Whether this machine can decode H2X in hardware.
+pub fn h2x_available() -> bool {
+    #[cfg(windows)]
+    return win::h2x_available();
+    #[cfg(target_os = "macos")]
+    return mac::h2x_available();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    return false;
 }
 
 fn main() {
@@ -388,6 +404,7 @@ fn platform() -> uulan_ui::Platform {
         device_name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into()),
         os: if cfg!(windows) { proto::OS_WINDOWS } else { proto::OS_MAC },
         hevc_available: Arc::new(hevc_available),
+        h2x_available: Arc::new(h2x_available),
         run_session: Arc::new(run_session),
         host,
         session_command: None,
@@ -505,7 +522,17 @@ fn run_cli(cli: Cli) -> Result<()> {
         eprintln!(
             "connected to {}: {} {}x{}@{} {} kbps, audio {}, clipboard {}",
             i.host_name,
-            if i.regions { "HEVC regions" } else if i.hevc { "HEVC" } else { "H.264" },
+            if i.regions && i.h2x != 0 {
+                "H2X regions"
+            } else if i.regions {
+                "HEVC regions"
+            } else if i.h2x != 0 {
+                "H2X"
+            } else if i.hevc {
+                "HEVC"
+            } else {
+                "H.264"
+            },
             i.width,
             i.height,
             i.fps,

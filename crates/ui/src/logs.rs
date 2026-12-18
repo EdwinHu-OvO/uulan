@@ -236,6 +236,7 @@ mod tests {
             device_name: "PC/1".into(),
             os: 0,
             hevc_available: std::sync::Arc::new(|| false),
+            h2x_available: std::sync::Arc::new(|| false),
             run_session: std::sync::Arc::new(|req, _| uulan_core::session::SessionEnd {
                 settings: req.settings,
                 display_id: 0,

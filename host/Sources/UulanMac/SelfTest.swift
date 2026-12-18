@@ -136,7 +136,7 @@ private final class SelfTest {
     private var hostHasSession: Bool? { TestHost.hasSession }
 
     private func params(password pw: String? = nil, port p: UInt16? = nil, hevc: Bool,
-                        clipboard: Bool = false, chroma444: Bool = false) -> ViewerParams {
+                        clipboard: Bool = false, chroma444: Bool = false, h2x: Bool = false) -> ViewerParams {
         var v = ViewerParams(host: "127.0.0.1", password: pw ?? password)
         v.port = p ?? port
         v.fps = 60
@@ -145,6 +145,7 @@ private final class SelfTest {
         v.audio = true
         v.clipboard = clipboard
         v.chroma444 = chroma444
+        v.h2x = h2x
         return v
     }
 
@@ -193,9 +194,9 @@ private final class SelfTest {
         do {
             let sa = a!
             let i = sa.info
-            check(i.width > 0 && i.height > 0 && !i.displays.isEmpty && i.peerIP == "127.0.0.1" && i.hostOS == P.osMac,
+            check(i.width > 0 && i.height > 0 && !i.displays.isEmpty && i.peerIP == "127.0.0.1" && i.hostOS == P.osMac && i.h2x == 0,
                   "连接", "\(ms(since: t0)) ms，\(i.width)×\(i.height) @\(i.fps) \(i.hevc ? "HEVC" : "H.264") " +
-                  "\(i.kbps / 1000) Mbit/s，显示器 \(i.displays.count) 个，被控端「\(i.hostName)」")
+                  "\(i.kbps / 1000) Mbit/s，h2x=\(i.h2x)，显示器 \(i.displays.count) 个，被控端「\(i.hostName)」")
             let pa = Probe(hevc: i.hevc, h2xLayout: i.h2xLayout)
             pa.attach(sa)
             t0 = Clock.nowUs()
@@ -374,12 +375,9 @@ private final class SelfTest {
             note("H2X：本机硬件不支持 HEVC 4:4:4，跳过")
             return
         }
-        let prevEnv = getenv("UULAN_H2X").map { String(cString: $0) }
-        setenv("UULAN_H2X", "haar", 1)
-        defer {
-            if let prevEnv { setenv("UULAN_H2X", prevEnv, 1) } else { unsetenv("UULAN_H2X") }
-        }
-        var p = params(hevc: true, chroma444: false)
+        var p = params(hevc: true, chroma444: false, h2x: true)
+        p.width = 1920
+        p.height = 1080
         p.fps = 144
         var f: ViewerSession?
         do {
@@ -390,7 +388,7 @@ private final class SelfTest {
         }
         guard let sf = f else { return }
         let i = sf.info
-        check(i.hevc && !i.chroma444 && i.h2xLayout == .haar, "H2X 协商",
+        check(i.hevc && !i.chroma444 && i.h2xLayout == .haar, "H2X 独立协商（多分辨率 1080p）",
               "hevc=\(i.hevc) chroma444=\(i.chroma444) h2x=\(i.h2xLayout.map { "\($0)" } ?? "none")")
 
         let pf = Probe(hevc: true, chroma444: false, h2xLayout: i.h2xLayout)

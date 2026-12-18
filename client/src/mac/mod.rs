@@ -32,6 +32,7 @@ extern "C" {
     fn ls_interface_kinds() -> *mut c_char;
     fn ls_hevc_decode_supported() -> bool;
     fn ls_hevc_444_supported() -> bool;
+    fn ls_h2x_decode_supported() -> bool;
     fn ls_monitors_json() -> *mut c_char;
     fn ls_permissions() -> u32;
     fn ls_autostart() -> i32;
@@ -93,11 +94,16 @@ pub fn hevc_444_available() -> bool {
     unsafe { ls_hevc_444_supported() }
 }
 
+pub fn h2x_available() -> bool {
+    unsafe { ls_h2x_decode_supported() }
+}
+
 pub fn platform() -> Platform {
     Platform {
         device_name: take(unsafe { ls_computer_name() }).unwrap_or_else(|| "Mac".into()),
         os: proto::OS_MAC,
         hevc_available: Arc::new(hevc_available),
+        h2x_available: Arc::new(h2x_available),
         run_session: Arc::new(run_session),
         host: Some(Arc::new(MacHost)),
         session_command: Some(Arc::new(dispatch_app_command)),
@@ -328,6 +334,7 @@ fn viewer_params_json(req: &SessionRequest, game: bool, window_place: Option<&Va
         "kbps": p.bitrate_kbps,
         "hevc": p.hevc,
         "chroma_444": p.hevc && p.chroma_444 && hevc_444_available(),
+        "h2x": p.hevc && p.h2x != 0 && !p.chroma_444 && h2x_available(),
         "audio": p.audio,
         "clipboard": p.clipboard,
         "display_id": p.display_id,
@@ -415,7 +422,7 @@ struct MacSession {
     game_reconnect: bool,
 }
 
-fn params_key(p: &uulan_core::net::Params) -> (u16, u16, u16, u32, bool, bool, bool, bool, u32, bool) {
+fn params_key(p: &uulan_core::net::Params) -> (u16, u16, u16, u32, bool, bool, u32, bool, bool, u32, bool) {
     (
         p.width,
         p.height,
@@ -423,6 +430,7 @@ fn params_key(p: &uulan_core::net::Params) -> (u16, u16, u16, u32, bool, bool, b
         p.bitrate_kbps,
         p.hevc,
         p.chroma_444,
+        p.h2x,
         p.audio,
         p.clipboard,
         p.display_id,
@@ -468,6 +476,7 @@ impl MacSession {
             resolution_overridden: self.req.size_override.is_some(),
             hevc_available: self.req.hevc_available,
             hevc_444_available: hevc_444_available(),
+            h2x_available: h2x_available(),
             fullscreen: self.fullscreen,
             game: self.game,
             privacy: self.privacy,
@@ -523,6 +532,7 @@ impl MacSession {
         let kbps = v["kbps"].as_u64().unwrap_or(0) as u32;
         let hevc = v["hevc"].as_bool().unwrap_or(false);
         let chroma_444 = v["chroma_444"].as_bool().unwrap_or(false);
+        let h2x = v["h2x"].as_u64().unwrap_or(0) as u32;
         let displays: Vec<proto::DisplayInfo> = v["displays"]
             .as_array()
             .map(|a| {
@@ -573,7 +583,9 @@ impl MacSession {
         end.display_id = display_id;
         end.displays = displays.clone();
 
-        let codec_name = if hevc {
+        let codec_name = if hevc && h2x != 0 {
+            "H2X"
+        } else if hevc {
             if chroma_444 { "HEVC 4:4:4" } else { "HEVC" }
         } else if chroma_444 {
             "H.264 4:4:4"
@@ -601,6 +613,7 @@ impl MacSession {
             hevc,
             chroma_444,
             regions: false,
+            h2x,
             display_id,
             displays,
             decoder: None,
@@ -618,6 +631,9 @@ impl MacSession {
             ACTIVE_VIEWER.store(self.id, Relaxed);
             ctl.connected.store(true, Relaxed);
             ctl.notify();
+            if self.req.settings.use_h2x() && h2x == 0 {
+                self.toast("对方不支持 H2X，已自动改用标准 HEVC");
+            }
         } else {
             ctl.notify();
             if was_reconnecting {
@@ -629,6 +645,8 @@ impl MacSession {
                     } else {
                         "已退出游戏模式"
                     });
+                } else if self.req.settings.use_h2x() && h2x == 0 {
+                    self.toast("对方不支持 H2X，已自动改用标准 HEVC");
                 } else if show_switch_toast {
                     self.toast(&format!(
                         "已切换：{}×{} @ {} fps · {}",

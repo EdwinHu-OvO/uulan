@@ -21,7 +21,7 @@ pub(crate) mod shell;
 mod window;
 
 pub use decode_test::run as decode_test;
-pub use decoder::hevc_available;
+pub use decoder::{hevc_available, hevc_h2x_available as h2x_available};
 
 use crate::net::{now_us, AudioQueue, Client, Frame, InputSender, Stats};
 use crate::session::{SessionCtl, SessionEnd, SessionRequest};
@@ -712,8 +712,8 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
         params.chroma_444 = false;
         params.regions = false;
         params.h2x = 0;
-    } else if !params.chroma_444 && decoder::hevc_h2x_available() {
-        params.h2x = crate::proto::STREAM_CAP_H2X_MASK;
+    } else if params.h2x != 0 && (params.chroma_444 || !decoder::hevc_h2x_available()) {
+        params.h2x = 0;
     }
     log_crumb(&format!("connect_start {}:{} screen {:?}", req.addr, req.port, req.screen));
     let client = match crate::net::connect(&req.addr, req.port, &params) {

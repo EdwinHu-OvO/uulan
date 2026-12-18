@@ -403,7 +403,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         lastStats = (Clock.nowUs(), 0, 0)
         statsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.updateStats() }
         scheduleViewport(delay: 0.05)
-        let codec = ViewerCodecLabel.label(hevc: session.info.hevc, chroma444: session.info.chroma444)
+        let codec = ViewerCodecLabel.label(hevc: session.info.hevc, chroma444: session.info.chroma444, h2x: session.info.h2x != 0)
         log("viewer: connected to \(session.info.hostName) (\(session.info.osName)) \(session.info.width)x\(session.info.height) " +
             "@ \(session.info.fps) fps, \(session.info.kbps / 1000) Mbit/s, \(codec)")
     }
@@ -792,7 +792,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         scheduleViewport(delay: 0.05)
         if !visible { next.visibility(false) }
         if gameMode && window.isKeyWindow && !menuOpen { lockMouse() }
-        let codec = ViewerCodecLabel.label(hevc: info.hevc, chroma444: info.chroma444)
+        let codec = ViewerCodecLabel.label(hevc: info.hevc, chroma444: info.chroma444, h2x: info.h2x != 0)
         log("viewer: reconnected to \(info.hostName) (\(info.osName)) \(info.width)x\(info.height) " +
             "@ \(info.fps) fps, \(info.kbps / 1000) Mbit/s, \(codec)")
     }
@@ -1298,6 +1298,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             height: h,
             hevc: session.info.hevc,
             chroma444: session.info.chroma444,
+            h2x: session.info.h2x != 0,
             fps: fps,
             rttUs: st.rttUs,
             mbps: mbps

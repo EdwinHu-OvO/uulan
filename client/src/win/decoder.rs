@@ -89,7 +89,7 @@ pub fn hevc_444_available() -> bool {
     super::d3d11va::hevc_444_supported()
 }
 
-/// True if the GPU supports decoding H2X (`3840x1080` AYUV -> `3840x2160` NV12).
+/// True if the GPU supports decoding H2X (half-height `W×H/2` AYUV -> full-res `W×H` NV12).
 pub fn hevc_h2x_available() -> bool {
     if std::env::var("UULAN_H2X")
         .ok()

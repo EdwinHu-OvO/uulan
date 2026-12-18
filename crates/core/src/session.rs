@@ -16,6 +16,7 @@ pub struct SessionRequest {
     pub native: Option<(u32, u32)>,
     pub settings: Settings,
     pub hevc_available: bool,
+    pub h2x_available: bool,
     /// Command-line overrides; cleared as soon as the user picks a preset in the session menu.
     pub size_override: Option<(u16, u16)>,
     pub bitrate_override: Option<u32>,
@@ -258,7 +259,10 @@ impl SessionRequest {
                     && (self.settings.chroma_444 || self.settings.regions() || w as u64 * h as u64 > 2560 * 1600);
             }
             p.regions = self.settings.regions() && p.hevc;
-            p.chroma_444 = self.settings.chroma_444 && p.hevc && !p.regions;
+            p.chroma_444 = self.settings.chroma_444 && p.hevc && !p.regions && p.h2x == 0;
+        }
+        if !self.h2x_available {
+            p.h2x = 0;
         }
         if let Some(b) = self.bitrate_override {
             p.bitrate_kbps = b;

@@ -579,10 +579,10 @@ pub(crate) fn refuse_off(mut stream: TcpStream, why: &str) {
 fn codec_name(info: &VideoInfo) -> &'static str {
     let h2x_active = info.h2x != 0 && info.encoder.contains("H2X");
     match (info.hevc, info.chroma_444, info.regions, h2x_active) {
-        (true, _, true, true) => "HEVC regions+H2X",
+        (true, _, true, true) => "H2X+regions",
         (true, _, true, false) => "HEVC regions",
         (true, true, _, _) => "HEVC 4:4:4",
-        (true, false, false, true) => "HEVC H2X",
+        (true, false, false, true) => "H2X",
         (true, false, false, false) => "HEVC",
         _ => "H.264",
     }
@@ -591,10 +591,10 @@ fn codec_name(info: &VideoInfo) -> &'static str {
 fn codec_id(info: &VideoInfo) -> &'static str {
     let h2x_active = info.h2x != 0 && info.encoder.contains("H2X");
     match (info.hevc, info.chroma_444, info.regions, h2x_active) {
-        (true, _, true, true) => "HEVC_REGIONS_H2X",
+        (true, _, true, true) => "H2X_REGIONS",
         (true, _, true, false) => "HEVC_REGIONS",
         (true, true, _, _) => "HEVC_444",
-        (true, false, false, true) => "HEVC_H2X",
+        (true, false, false, true) => "H2X",
         (true, false, false, false) => "HEVC",
         _ => "H264",
     }

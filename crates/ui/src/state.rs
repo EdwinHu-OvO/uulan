@@ -27,6 +27,7 @@ pub enum Msg {
     Found(Vec<Found>),
     Scanning(bool),
     Hevc(bool),
+    H2X(bool),
     /// The running session changed (connected / status line).
     Wake,
     SessionDone(SessionEnd),
@@ -152,6 +153,7 @@ pub struct AppState {
     pub scanning: bool,
     scanner: Scanner,
     pub hevc: Option<bool>,
+    pub h2x: Option<bool>,
     pub running: Option<Running>,
     pub message: Option<Message>,
     /// Display picked for the next connection (0 = the host's main display).
@@ -272,6 +274,7 @@ impl AppState {
             scanning: true,
             scanner,
             hevc: None,
+            h2x: None,
             running: None,
             message: None,
             display_id: 0,
@@ -303,6 +306,7 @@ impl AppState {
             scanning: false,
             scanner,
             hevc: Some(true),
+            h2x: Some(true),
             running: None,
             message: None,
             display_id: 0,
@@ -327,9 +331,14 @@ impl AppState {
     }
 
     pub fn startup(&mut self, launch: Launch, cx: &mut Context<Self>) {
-        let (probe, tx) = (self.platform.hevc_available.clone(), self.tx.clone());
-        let _ = std::thread::Builder::new().name("hevc-probe".into()).spawn(move || {
-            let _ = tx.unbounded_send(Msg::Hevc(probe()));
+        let (probe_hevc, probe_h2x, tx) = (
+            self.platform.hevc_available.clone(),
+            self.platform.h2x_available.clone(),
+            self.tx.clone(),
+        );
+        let _ = std::thread::Builder::new().name("codec-probe".into()).spawn(move || {
+            let _ = tx.unbounded_send(Msg::Hevc(probe_hevc()));
+            let _ = tx.unbounded_send(Msg::H2X(probe_h2x()));
         });
         if self.cfg.host.enabled {
             self.host_start(cx);
@@ -348,6 +357,7 @@ impl AppState {
             Msg::Found(f) => self.found = f,
             Msg::Scanning(b) => self.scanning = b,
             Msg::Hevc(b) => self.hevc = Some(b),
+            Msg::H2X(b) => self.h2x = Some(b),
             Msg::Wake => {
                 if self.running.as_ref().is_some_and(|r| r.connected()) {
                     self.session_epoch += 1;
@@ -617,6 +627,7 @@ impl AppState {
             native,
             settings: self.cfg.settings.clone(),
             hevc_available: self.hevc.unwrap_or(true),
+            h2x_available: self.h2x.unwrap_or(true),
             size_override: None,
             bitrate_override: None,
             screen: None,

@@ -62,6 +62,8 @@ public struct ViewerParams: Equatable, Sendable {
     public var audio: Bool
     public var clipboard: Bool
     public var chroma444: Bool
+    /// Explicitly request standalone H2X codec (never implicit for standard HEVC).
+    public var h2x: Bool
     /// 0 = the host's main display.
     public var displayId: UInt32
     /// Ask the host to draw its pointer into the video (no local cursor).
@@ -85,6 +87,7 @@ public struct ViewerParams: Equatable, Sendable {
         audio: Bool = true,
         clipboard: Bool = true,
         chroma444: Bool = false,
+        h2x: Bool = false,
         displayId: UInt32 = 0,
         cursorInVideo: Bool = false,
         viewport: (width: Int, height: Int)? = nil,
@@ -101,6 +104,7 @@ public struct ViewerParams: Equatable, Sendable {
         self.audio = audio
         self.clipboard = clipboard
         self.chroma444 = chroma444
+        self.h2x = h2x
         self.displayId = displayId
         self.cursorInVideo = cursorInVideo
         self.viewport = viewport
@@ -119,6 +123,7 @@ public struct ViewerParams: Equatable, Sendable {
             lhs.audio == rhs.audio &&
             lhs.clipboard == rhs.clipboard &&
             lhs.chroma444 == rhs.chroma444 &&
+            lhs.h2x == rhs.h2x &&
             lhs.displayId == rhs.displayId &&
             lhs.cursorInVideo == rhs.cursorInVideo &&
             lhs.viewport?.width == rhs.viewport?.width &&
@@ -580,7 +585,7 @@ public final class ViewerSession {
     public static func connect(_ p: ViewerParams, ffi: UulanViewerFFI = UulanViewerFFI.shared) throws -> ViewerSession {
         let want444 = p.hevc && p.chroma444 && hevc444Supported()
         #if os(macOS)
-        let canH2X = p.hevc && !want444 && H2XCapabilities.isHardwareDecodeSupported()
+        let canH2X = p.h2x && p.hevc && !want444 && H2XCapabilities.isHardwareDecodeSupported()
         #else
         let canH2X = false
         #endif

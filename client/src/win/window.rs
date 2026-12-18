@@ -748,7 +748,11 @@ impl Ui {
             self.last_privacy_rev.set(rev);
             input.sync_privacy_image();
         }
+        let h2x_fallback = self.req.borrow().settings.use_h2x() && info.h2x == 0 && !self.no_h2x.get();
         *self.conn.borrow_mut() = Some(Conn { gen, info, input, stats, _closer: closer });
+        if h2x_fallback {
+            self.set_notice("对方不支持 H2X，已自动改用标准 HEVC");
+        }
         self.sync_local_files_if_needed();
         self.refresh_cursor();
         self.update_title();
@@ -792,8 +796,8 @@ impl Ui {
             params.chroma_444 = false;
             params.regions = false;
             params.h2x = 0;
-        } else if !params.chroma_444 && !self.no_h2x.get() && super::decoder::hevc_h2x_available() {
-            params.h2x = crate::proto::STREAM_CAP_H2X_MASK;
+        } else if params.h2x != 0 && (params.chroma_444 || self.no_h2x.get() || !super::decoder::hevc_h2x_available()) {
+            params.h2x = 0;
         }
         let (w, h) = self.client_size();
         if !self.minimized.get() && w >= 64 && h >= 64 {
@@ -1674,11 +1678,12 @@ impl Ui {
         let Some(c) = conn.as_ref() else { return };
         let s = c.stats.take();
         let i = &c.info;
-        let codec = match (i.hevc, i.chroma_444) {
-            (true, true) => "HEVC 4:4:4",
-            (true, false) => "HEVC",
-            (false, true) => "H.264 4:4:4",
-            (false, false) => "H.264",
+        let codec = match (i.hevc, i.chroma_444, i.h2x != 0) {
+            (true, _, true) => "H2X",
+            (true, true, false) => "HEVC 4:4:4",
+            (true, false, false) => "HEVC",
+            (false, true, _) => "H.264 4:4:4",
+            (false, false, _) => "H.264",
         };
         let ss = self.shared.stream_size.load(Relaxed);
         let (sw, sh) = if ss != 0 { ((ss >> 32) as u32, ss as u32) } else { (i.width, i.height) };
@@ -1766,6 +1771,7 @@ impl Ui {
             resolution_overridden: req.size_override.is_some(),
             hevc_available: req.hevc_available,
             hevc_444_available: super::decoder::hevc_444_available(),
+            h2x_available: !self.no_h2x.get() && super::decoder::hevc_h2x_available(),
             fullscreen: self.fullscreen(),
             game: self.game.get(),
             privacy: self.privacy.get(),

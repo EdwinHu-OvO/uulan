@@ -218,7 +218,8 @@ final class HostSessionAdapter {
                                   regions: hevc && regions != 0, h2x: negotiatedH2X, firstFrameId: 1, output: output)
         let actual444 = enc.chroma444
         let regionsOn = enc is RegionEncoder
-        let grantedH2X: UInt32 = actual444 ? 0 : negotiatedH2X
+        let h2xActive = (enc is H2XFrameEncoder) || ((enc as? RegionEncoder)?.h2xLayout != nil)
+        let grantedH2X: UInt32 = h2xActive ? negotiatedH2X : 0
         sink.set(enc)
         let inj = InputInjector(displayID: display.displayID, scrollScale: 0.4)
 
@@ -286,9 +287,9 @@ final class HostSessionAdapter {
         if !hevc {
             codec = "H.264"
         } else if let re = enc as? RegionEncoder {
-            codec = re.h2xLayout.map { "HEVC regions+H2X(\($0))" } ?? "HEVC regions"
+            codec = re.h2xLayout.map { "H2X(\($0))+regions" } ?? "HEVC regions"
         } else if let he = enc as? H2XFrameEncoder {
-            codec = "HEVC H2X(\(he.layout))"
+            codec = "H2X(\(he.layout))"
         } else {
             codec = actual444 ? "HEVC 4:4:4" : "HEVC"
         }

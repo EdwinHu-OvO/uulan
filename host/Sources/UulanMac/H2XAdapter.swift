@@ -47,22 +47,16 @@ enum H2XPolicy {
 
     /// Whether to activate H2X for this `(width, height, fps)` stream.
     ///
-    /// In `auto` mode, activates for large resolutions where Apple Silicon's 4:2:0 Media Engine
-    /// approaches or hits its single-core ceiling (4K / 1944p / 1800p at any fps, or >2560x1600
-    /// at >=90 fps), while keeping <=2560x1600 on native 4:2:0.
+    /// H2X is a standalone codec option (`CodecPref::H2X`), never silently activated for
+    /// standard HEVC sessions. Once the viewer explicitly negotiates an H2X layout (`layout != nil`),
+    /// it activates across all valid even resolutions (`64×64 ..= 8192×8192`) unless disabled via
+    /// `UULAN_H2X=0`.
     static func shouldActivate(width: Int, height: Int, fps: Int, layout: H2XLayout?) -> Bool {
         guard layout != nil, H2XCapabilities.isValidDimensions(width: width, height: height) else {
             return false
         }
-        switch envOverride {
-        case .disabled:
-            return false
-        case .force:
-            return true
-        case .auto:
-            let area = width * height
-            return area >= 3200 * 1800 || (area > 2560 * 1600 && fps >= 90)
-        }
+        if case .disabled = envOverride { return false }
+        return true
     }
 }
 
@@ -98,7 +92,7 @@ final class H2XFrameEncoder: FrameEncoder {
         self.encoder = try H2XEncoder(config: cfg, firstFrameId: firstFrameId) { frame in
             output(frame.annexB, frame.isKeyFrame, frame.captureUs, frame.encodeDoneUs, frame.frameId)
         }
-        log("encoder: HEVC H2X (\(layout)) \(width)x\(height)->\(cfg.encodedWidth)x\(cfg.encodedHeight)@\(fps) \(bitrateKbps)kbps hw=yes (0% GPU NEON)")
+        log("encoder: H2X (\(layout)) \(width)x\(height)->\(cfg.encodedWidth)x\(cfg.encodedHeight)@\(fps) \(bitrateKbps)kbps hw=yes (0% GPU NEON)")
     }
 
     func submit(_ pixelBuffer: CVPixelBuffer, pts: CMTime, captureUs: UInt64) {

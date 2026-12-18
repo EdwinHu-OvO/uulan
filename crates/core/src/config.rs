@@ -126,16 +126,18 @@ pub enum CodecPref {
     Auto,
     H264,
     Hevc,
+    H2X,
 }
 
 impl CodecPref {
-    pub const ALL: [CodecPref; 3] = [CodecPref::Auto, CodecPref::H264, CodecPref::Hevc];
+    pub const ALL: [CodecPref; 4] = [CodecPref::Auto, CodecPref::H264, CodecPref::Hevc, CodecPref::H2X];
 
     pub fn id(self) -> &'static str {
         match self {
             CodecPref::Auto => "Auto",
             CodecPref::H264 => "H264",
             CodecPref::Hevc => "Hevc",
+            CodecPref::H2X => "H2X",
         }
     }
 
@@ -144,6 +146,7 @@ impl CodecPref {
             CodecPref::Auto => "自动",
             CodecPref::H264 => "H.264",
             CodecPref::Hevc => "HEVC (H.265)",
+            CodecPref::H2X => "H2X",
         }
     }
 }
@@ -210,27 +213,35 @@ impl Settings {
         ((px * self.quality.bpp() / 1000.0) as u32).clamp(3_000, 400_000)
     }
 
+    /// True when the user explicitly chose the standalone H2X codec (never implicit in Auto/HEVC).
+    pub fn use_h2x(&self) -> bool {
+        self.codec == CodecPref::H2X
+    }
+
     /// HEVC for anything above ~4 MP (4K) or when 4:4:4 mode is enabled: Apple's H.264 encoder
     /// needs ~23 ms per 4K frame, HEVC ~10 ms, and hardware 4:4:4 decoding uses HEVC. H.264
-    /// otherwise: lowest latency and decodes everywhere.
+    /// otherwise: lowest latency and decodes everywhere. H2X rides on the HEVC wire flag plus
+    /// explicit `STREAM_CAP_H2X_*` negotiation.
     pub fn use_hevc(&self, size: (u32, u32), hevc_available: bool) -> bool {
         match self.codec {
             CodecPref::H264 => false,
-            CodecPref::Hevc => true,
+            CodecPref::Hevc | CodecPref::H2X => true,
             CodecPref::Auto => {
                 hevc_available && (self.chroma_444 || self.regions() || size.0 as u64 * size.1 as u64 > 2560 * 1600)
             }
         }
     }
 
-    /// Region updates asked for: only the Windows viewer composes them.
+    /// Region updates asked for: only the Windows viewer composes them, and kept separate from
+    /// standalone H2X so users can compare HEVC vs H2X cleanly.
     pub fn regions(&self) -> bool {
-        self.hevc_regions && cfg!(windows) && self.codec != CodecPref::H264
+        self.hevc_regions && cfg!(windows) && !matches!(self.codec, CodecPref::H264 | CodecPref::H2X)
     }
 
     pub fn to_params(&self, password: &str, display_id: u32, native: Option<(u32, u32)>, hevc_available: bool) -> Params {
         let (w, h) = self.resolution.request();
         let size = self.resolution.estimate(native);
+        let h2x = self.use_h2x();
         let hevc = self.use_hevc(size, hevc_available);
         Params {
             width: w,
@@ -238,7 +249,7 @@ impl Settings {
             fps: self.fps,
             bitrate_kbps: self.bitrate_kbps(size),
             hevc,
-            chroma_444: self.chroma_444 && hevc && !self.regions(),
+            chroma_444: self.chroma_444 && hevc && !self.regions() && !h2x,
             cursor_in_video: self.cursor_in_video,
             audio: self.audio,
             clipboard: self.clipboard,
@@ -248,7 +259,7 @@ impl Settings {
             viewport: None,
             screen: None,
             regions: self.regions() && hevc,
-            h2x: 0,
+            h2x: if h2x { crate::proto::STREAM_CAP_H2X_MASK } else { 0 },
         }
     }
 }
@@ -586,6 +597,33 @@ mod tests {
         let cfg: Config = serde_json::from_str(r#"{"settings":{"fps":60}}"#).unwrap();
         assert_eq!(cfg.settings.fps, 60);
         assert!(!cfg.settings.chroma_444);
+    }
+
+    #[test]
+    fn h2x_is_standalone_across_all_resolutions() {
+        let mut s = Settings::default();
+        // Auto and Hevc never implicitly ask for H2X at any resolution.
+        for codec in [CodecPref::Auto, CodecPref::Hevc] {
+            s.codec = codec;
+            for res in Resolution::ALL {
+                s.resolution = res;
+                let p = s.to_params("123456", 0, Some((3840, 2160)), true);
+                assert_eq!(p.h2x, 0, "{codec:?} at {res:?} must not request H2X");
+            }
+        }
+        // Explicit H2X requests STREAM_CAP_H2X_MASK at every resolution (720p..4K/Native)
+        // and disables 4:4:4 / HEVC regions so it never conflates with HEVC modes.
+        s.codec = CodecPref::H2X;
+        s.chroma_444 = true;
+        s.hevc_regions = true;
+        for res in Resolution::ALL {
+            s.resolution = res;
+            let p = s.to_params("123456", 0, Some((3840, 2160)), true);
+            assert!(p.hevc, "H2X rides on HEVC transport at {res:?}");
+            assert_eq!(p.h2x, crate::proto::STREAM_CAP_H2X_MASK, "H2X requested at {res:?}");
+            assert!(!p.chroma_444, "H2X is mutually exclusive with 4:4:4");
+            assert!(!p.regions, "standalone H2X is separated from HEVC regions");
+        }
     }
 
     #[test]

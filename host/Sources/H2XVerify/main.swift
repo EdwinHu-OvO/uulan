@@ -102,8 +102,13 @@ func psnrNV12(_ a: CVPixelBuffer, _ b: CVPixelBuffer) -> (y: Double, uv: Double,
     return (psnr(sseY, Double(w * h)), psnr(sseUV, Double(w * h / 2)), maxY, maxUV)
 }
 
-// 1. NEON pack/unpack exactness tests across multiple alignments (including width % 4 == 2 & odd H/2).
-for (w, h) in [(66, 34), (68, 34), (1282, 722), (2074, 1166), (3574, 2010), (3840, 2160)] {
+// 1. NEON pack/unpack exactness tests across multiple resolutions & alignments (incl. width % 4 == 2, odd H/2, ultrawide, portrait, 5K).
+let neonSizes = [
+    (66, 34), (68, 34), (640, 360), (1280, 720), (1282, 722),
+    (1920, 1080), (2074, 1166), (2560, 1440), (3440, 1440),
+    (1440, 2560), (3574, 2010), (3840, 2160), (5120, 2880),
+]
+for (w, h) in neonSizes {
     let src = makeNV12(width: w, height: h, seed: w)
     let packed = make444v(width: w, height: h)
     let dst = makeNV12(width: w, height: h, seed: 99)
@@ -118,14 +123,25 @@ for (w, h) in [(66, 34), (68, 34), (1282, 722), (2074, 1166), (3574, 2010), (384
     let mh = psnrNV12(src, dst)
     assertTrue(mh.maxYErr <= 1 && mh.maxUVErr == 0 && mh.y > 50.0, "haar accuracy failed for \(w)x\(h): \(mh)")
 }
-print("OK: NEON pack/unpack verified for interleaved (bit-exact) & haar (<=1 LSB, >50 dB) across 66x34..3840x2160 (incl. 3574x2010)")
+print("OK: NEON pack/unpack verified for interleaved (bit-exact) & haar (<=1 LSB, >50 dB) across \(neonSizes.count) resolutions (66x34..5120x2880)")
 
-// 2. Hardware encode -> Annex B -> hardware decode round-trip at 720p & 4K.
+// 2. Hardware encode -> Annex B -> hardware decode round-trip across multiple resolutions.
 assertTrue(H2XCapabilities.isHardwareEncodeSupported(), "HW HEVC Main 4:4:4 encode unsupported")
 assertTrue(H2XCapabilities.isHardwareDecodeSupported(), "HW HEVC Main 4:4:4 decode unsupported")
 
-for (w, h, kbps) in [(1280, 720, 35_000), (3574, 2010, 80_000), (3840, 2160, 80_000)] {
-    for layout in H2XLayout.allCases {
+let hwCases: [(Int, Int, Int, [H2XLayout])] = [
+    (640, 360, 15_000, [.haar]),
+    (1280, 720, 30_000, H2XLayout.allCases),
+    (1920, 1080, 45_000, H2XLayout.allCases),
+    (2560, 1440, 60_000, H2XLayout.allCases),
+    (3440, 1440, 70_000, [.haar]),
+    (1440, 2560, 60_000, [.haar]),
+    (3574, 2010, 80_000, H2XLayout.allCases),
+    (3840, 2160, 80_000, H2XLayout.allCases),
+    (5120, 2880, 120_000, [.haar]),
+]
+for (w, h, kbps, layouts) in hwCases {
+    for layout in layouts {
         let cfg = H2XConfig(width: w, height: h, fps: 144, bitrateKbps: kbps, layout: layout)
         let decoder = H2XDecoder(layout: layout)
         let group = DispatchGroup()

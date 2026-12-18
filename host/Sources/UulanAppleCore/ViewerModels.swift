@@ -278,8 +278,9 @@ public struct RemoteDirectoryListing {
 // MARK: - Stats Formatting
 
 public enum ViewerCodecLabel {
-    public static func label(hevc: Bool, chroma444: Bool) -> String {
-        hevc ? (chroma444 ? "HEVC 4:4:4" : "HEVC") : (chroma444 ? "H.264 4:4:4" : "H.264")
+    public static func label(hevc: Bool, chroma444: Bool, h2x: Bool = false) -> String {
+        if hevc && h2x { return "H2X" }
+        return hevc ? (chroma444 ? "HEVC 4:4:4" : "HEVC") : (chroma444 ? "H.264 4:4:4" : "H.264")
     }
 }
 
@@ -290,11 +291,12 @@ public enum ViewerStatsFormatter {
         height: Int,
         hevc: Bool,
         chroma444: Bool,
+        h2x: Bool = false,
         fps: Double,
         rttUs: UInt64,
         mbps: Double
     ) -> String {
-        let codec = ViewerCodecLabel.label(hevc: hevc, chroma444: chroma444)
+        let codec = ViewerCodecLabel.label(hevc: hevc, chroma444: chroma444, h2x: h2x)
         let rttMs = Double(rttUs) / 1000.0
         let rttStr = rttMs < 1.0 && rttMs > 0 ? String(format: "%.1f", rttMs) : String(format: "%.0f", rttMs)
         let mbpsStr = mbps < 10.0 ? String(format: "%.1f", mbps) : String(format: "%.0f", mbps)

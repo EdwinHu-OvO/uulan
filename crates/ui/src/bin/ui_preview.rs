@@ -25,6 +25,7 @@ fn main() {
         device_name: "DESKTOP-PC".into(),
         os: OS_WINDOWS,
         hevc_available: Arc::new(|| true),
+        h2x_available: Arc::new(|| true),
         run_session: Arc::new(|req, _| uulan_core::session::SessionEnd {
             settings: req.settings,
             display_id: 0,

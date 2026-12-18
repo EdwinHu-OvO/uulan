@@ -340,7 +340,13 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
         i.width,
         i.height,
         i.fps,
-        if i.hevc { "HEVC" } else { "H.264" },
+        if i.h2x != 0 {
+            "H2X"
+        } else if i.hevc {
+            "HEVC"
+        } else {
+            "H.264"
+        },
         i.bitrate_kbps as f64 / 1000.0
     );
     ctl.connected.store(true, Relaxed);

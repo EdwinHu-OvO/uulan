@@ -211,13 +211,13 @@ pub fn hevc_444_supported() -> bool {
     *SUPPORTED.get_or_init(|| unsafe { probe_profile(PROFILE_MAIN444, DXGI_FORMAT_AYUV, (3840, 2160), true) })
 }
 
-/// True if the GPU decodes half-height 4K (`3840x1080`) HEVC Main 4:4:4 (8-bit, AYUV) via D3D11VA
+/// True if the GPU decodes half-height HEVC Main 4:4:4 (8-bit, AYUV) via D3D11VA
 /// AND can sample `AYUV` as `R8G8B8A8_UNORM` to unpack into `NV12` via HLSL (does not require
 /// VideoProcessor AYUV input support).
 pub fn hevc_h2x_supported() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
     *SUPPORTED.get_or_init(|| unsafe {
-        if !probe_profile(PROFILE_MAIN444, DXGI_FORMAT_AYUV, (3840, 1080), false) {
+        if !probe_profile(PROFILE_MAIN444, DXGI_FORMAT_AYUV, (1920, 540), false) {
             return false;
         }
         let mut device = None;

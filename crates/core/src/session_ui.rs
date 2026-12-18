@@ -278,6 +278,8 @@ pub struct Stream {
     pub chroma_444: bool,
     /// HEVC region updates.
     pub regions: bool,
+    /// Negotiated H2X layout (`proto::STREAM_CAP_H2X_*`; 0: off).
+    pub h2x: u32,
     pub display_id: u32,
     pub displays: Vec<DisplayInfo>,
     /// Hardware decoder (Windows only).
@@ -297,6 +299,7 @@ impl Stream {
             hevc: i.hevc,
             chroma_444: i.chroma_444,
             regions: i.regions,
+            h2x: i.h2x,
             display_id: i.display_id,
             displays: i.displays.clone(),
             decoder,
@@ -312,6 +315,7 @@ pub struct State<'a> {
     pub resolution_overridden: bool,
     pub hevc_available: bool,
     pub hevc_444_available: bool,
+    pub h2x_available: bool,
     pub fullscreen: bool,
     pub game: bool,
     /// The host's privacy screen, as it last said (隐私屏 / 熄屏 ticked).
@@ -508,14 +512,25 @@ fn stream_items(st: &State, out: &mut Vec<Entry>) {
         .iter()
         .map(|c| {
             let e = Entry::cmd(c.label(), Cmd::Codec(*c), s.codec == *c);
-            if *c == CodecPref::Hevc && !st.hevc_available {
-                let note = match st.viewer {
-                    Viewer::Windows => "（显卡不支持 HEVC 解码）",
-                    Viewer::Mac => "（这台 Mac 不能硬件解码）",
-                };
-                Entry::cmd(format!("{}{note}", c.label()), Cmd::Codec(*c), s.codec == *c).disabled()
-            } else {
-                e
+            match *c {
+                CodecPref::Hevc if !st.hevc_available => {
+                    let note = match st.viewer {
+                        Viewer::Windows => "（显卡不支持 HEVC 解码）",
+                        Viewer::Mac => "（这台 Mac 不能硬件解码）",
+                    };
+                    Entry::cmd(format!("{}{note}", c.label()), Cmd::Codec(*c), s.codec == *c).disabled()
+                }
+                CodecPref::H2X if !st.h2x_available => {
+                    let note = match st.viewer {
+                        Viewer::Windows => "（显卡不支持 H2X 解码）",
+                        Viewer::Mac => "（这台 Mac 不能硬件解码）",
+                    };
+                    Entry::cmd(format!("{}{note}", c.label()), Cmd::Codec(*c), s.codec == *c).disabled()
+                }
+                CodecPref::H2X if !st.can(proto::CAP_H2X) => {
+                    Entry::cmd(format!("{}（对方不支持 H2X）", c.label()), Cmd::Codec(*c), s.codec == *c).disabled()
+                }
+                _ => e,
             }
         })
         .collect();
@@ -552,6 +567,8 @@ fn chroma_444_entry(st: &State) -> Entry {
         Entry::cmd("4:4:4 清晰文字（办公/代码）（显卡不支持 4:4:4 硬件解码）", Cmd::Chroma444, false).disabled()
     } else if st.settings.codec == CodecPref::H264 {
         Entry::cmd("4:4:4 清晰文字（办公/代码）（仅 H.265 支持 4:4:4）", Cmd::Chroma444, false).disabled()
+    } else if st.settings.codec == CodecPref::H2X {
+        Entry::cmd("4:4:4 清晰文字（办公/代码）（与 H2X 互斥）", Cmd::Chroma444, false).disabled()
     } else {
         Entry::cmd("4:4:4 清晰文字（办公/代码）", Cmd::Chroma444, st.settings.chroma_444)
     }
@@ -563,6 +580,8 @@ fn regions_entry(st: &State) -> Entry {
         Entry::cmd(&format!("{NAME}（需要新版 Mac 被控端）"), Cmd::Regions, false).disabled()
     } else if st.settings.codec == CodecPref::H264 {
         Entry::cmd(&format!("{NAME}（仅 H.265）"), Cmd::Regions, false).disabled()
+    } else if st.settings.codec == CodecPref::H2X {
+        Entry::cmd(&format!("{NAME}（与 H2X 互斥）"), Cmd::Regions, false).disabled()
     } else {
         Entry::cmd(NAME, Cmd::Regions, st.settings.hevc_regions)
     }
@@ -642,12 +661,14 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             out.push(Entry::sub("组合键", Icon::Keys, combos));
             let mut more = Vec::new();
             if let Some(i) = st.stream {
-                let codec = match (i.hevc, i.chroma_444) {
-                    _ if i.regions => "HEVC 局部更新",
-                    (true, true) => "HEVC 4:4:4",
-                    (true, false) => "HEVC",
-                    (false, true) => "H.264 4:4:4",
-                    (false, false) => "H.264",
+                let codec = match (i.hevc, i.chroma_444, i.regions, i.h2x != 0) {
+                    (true, _, true, true) => "H2X 局部更新",
+                    (true, _, true, false) => "HEVC 局部更新",
+                    (true, false, false, true) => "H2X",
+                    (true, true, false, _) => "HEVC 4:4:4",
+                    (true, false, false, false) => "HEVC",
+                    (false, true, _, _) => "H.264 4:4:4",
+                    (false, false, _, _) => "H.264",
                 };
                 more.push(Entry::info(format!(
                     "{}  {}×{} @{}  {}  {:.0} Mbit/s",
@@ -975,6 +996,7 @@ mod tests {
             hevc: true,
             chroma_444: false,
             regions: false,
+            h2x: 0,
             display_id: 2,
             displays: (1..=displays as u32)
                 .map(|id| DisplayInfo { id, width: 2560, height: 1440, main: id == 1, name: format!("D{id}") })
@@ -991,6 +1013,7 @@ mod tests {
             resolution_overridden: false,
             hevc_available: true,
             hevc_444_available: true,
+            h2x_available: true,
             fullscreen: false,
             game: false,
             privacy: Default::default(),
@@ -1266,6 +1289,72 @@ mod tests {
         ));
         assert_eq!(Cmd::from_id(1515), Some(Cmd::Chroma444));
         assert_eq!(Cmd::Chroma444.id(), 1515);
+    }
+
+    #[test]
+    fn h2x_menu_and_stream_info() {
+        let mut s = Settings::default();
+        s.codec = CodecPref::H2X;
+        s.chroma_444 = true;
+        s.hevc_regions = true;
+
+        let mut st_h2x = stream(OS_MAC, 1);
+        st_h2x.caps |= proto::CAP_H2X | proto::CAP_HEVC_REGIONS;
+        st_h2x.h2x = proto::STREAM_CAP_H2X_HAAR;
+
+        // Quality menu: H2X enabled & checked; 4:4:4 and HEVC regions disabled with mutual-exclusion note.
+        let q = menu(MenuKind::Quality, &state(Viewer::Windows, &s, Some(&st_h2x)));
+        let codecs = q
+            .iter()
+            .find_map(|e| match e {
+                Entry::Sub { label, items, .. } if label == "编码" => Some(items),
+                _ => None,
+            })
+            .unwrap();
+        let h2x_item = codecs.iter().find(|e| matches!(e, Entry::Item { cmd: Some(Cmd::Codec(CodecPref::H2X)), .. })).unwrap();
+        assert!(matches!(h2x_item, Entry::Item { label, checked: true, enabled: true, .. } if label == "H2X"));
+        let item_444 = q.iter().find(|e| matches!(e, Entry::Item { cmd: Some(Cmd::Chroma444), .. })).unwrap();
+        assert!(matches!(item_444, Entry::Item { label, enabled: false, .. } if label.contains("与 H2X 互斥")));
+        let item_reg = q.iter().find(|e| matches!(e, Entry::Item { cmd: Some(Cmd::Regions), .. })).unwrap();
+        assert!(matches!(item_reg, Entry::Item { label, enabled: false, .. } if label.contains("与 H2X 互斥")));
+
+        // Full->More stream info line shows "H2X", not "HEVC".
+        let full = menu(MenuKind::Full, &state(Viewer::Mac, &s, Some(&st_h2x)));
+        let more = full
+            .iter()
+            .find_map(|e| match e {
+                Entry::Sub { label, items, .. } if label == "更多" => Some(items),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(&more[0], Entry::Item { cmd: None, label, .. } if label.contains("  H2X  ") && !label.contains("HEVC")));
+
+        // Host without CAP_H2X disables H2X entry with explanatory note.
+        let st_win = stream(OS_WINDOWS, 1);
+        let q_win = menu(MenuKind::Quality, &state(Viewer::Windows, &s, Some(&st_win)));
+        let codecs_win = q_win
+            .iter()
+            .find_map(|e| match e {
+                Entry::Sub { label, items, .. } if label == "编码" => Some(items),
+                _ => None,
+            })
+            .unwrap();
+        let h2x_win = codecs_win.iter().find(|e| matches!(e, Entry::Item { cmd: Some(Cmd::Codec(CodecPref::H2X)), .. })).unwrap();
+        assert!(matches!(h2x_win, Entry::Item { label, enabled: false, .. } if label.contains("对方不支持 H2X")));
+
+        // Viewer without hardware H2X decode disables H2X entry.
+        let mut st_no_dec = state(Viewer::Windows, &s, Some(&st_h2x));
+        st_no_dec.h2x_available = false;
+        let q_no_dec = menu(MenuKind::Quality, &st_no_dec);
+        let codecs_no_dec = q_no_dec
+            .iter()
+            .find_map(|e| match e {
+                Entry::Sub { label, items, .. } if label == "编码" => Some(items),
+                _ => None,
+            })
+            .unwrap();
+        let h2x_no_dec = codecs_no_dec.iter().find(|e| matches!(e, Entry::Item { cmd: Some(Cmd::Codec(CodecPref::H2X)), .. })).unwrap();
+        assert!(matches!(h2x_no_dec, Entry::Item { label, enabled: false, .. } if label.contains("显卡不支持 H2X 解码")));
     }
 
     #[test]

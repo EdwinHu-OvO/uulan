@@ -41,6 +41,8 @@ pub struct Platform {
     pub os: u8,
     /// Whether this machine can decode HEVC (may be slow: called on a background thread).
     pub hevc_available: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Whether this machine can decode H2X in hardware (may be slow: called on a background thread).
+    pub h2x_available: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Runs one viewer session to the end (called on its own thread).
     pub run_session: Arc<dyn Fn(SessionRequest, SessionCtl) -> SessionEnd + Send + Sync>,
     /// Sharing this computer's screen, if supported here.

@@ -87,6 +87,7 @@ pub struct MainView {
     save_dir_error: Option<String>,
     /// Last synced values for SelectState controls so async probe / in-session changes stay in sync.
     seen_hevc: Option<bool>,
+    seen_h2x: Option<bool>,
     seen_resolution: Resolution,
     seen_codec: CodecPref,
     seen_display_id: u32,
@@ -100,10 +101,12 @@ fn res_choices() -> Choices {
     Resolution::ALL.iter().map(|r| SharedString::from(r.label())).collect()
 }
 
-fn codec_label(c: CodecPref, hevc: Option<bool>) -> String {
-    match (c, hevc) {
-        (CodecPref::Hevc, Some(false)) => "HEVC (H.265)（这台电脑不能解码）".into(),
-        (CodecPref::Auto, _) => "自动（4K 用 HEVC，其余 H.264）".into(),
+fn codec_label(c: CodecPref, hevc: Option<bool>, h2x: Option<bool>) -> String {
+    match (c, hevc, h2x) {
+        (CodecPref::Hevc, Some(false), _) => "HEVC (H.265)（这台电脑不能解码）".into(),
+        (CodecPref::H2X, _, Some(false)) => "H2X（这台电脑不能解码）".into(),
+        (CodecPref::H2X, _, _) => "H2X（低延迟高刷，仅 Mac 被控）".into(),
+        (CodecPref::Auto, _, _) => "自动（4K 用 HEVC，其余 H.264）".into(),
         _ => c.label().into(),
     }
 }
@@ -125,6 +128,7 @@ impl MainView {
         let s = state.read(cx);
         let settings = s.cfg.settings.clone();
         let hevc = s.hevc;
+        let h2x = s.h2x;
         let seen_display_id = s.display_id;
         let res_ix = Resolution::ALL.iter().position(|r| *r == settings.resolution).unwrap_or(0);
         let codec_ix = CodecPref::ALL.iter().position(|c| *c == settings.codec).unwrap_or(0);
@@ -135,7 +139,7 @@ impl MainView {
         let custom_mbps = cx.new(|cx| InputState::new(window, cx).default_value(custom));
         let host_pw = cx.new(|cx| InputState::new(window, cx).placeholder("4 到 32 个字符"));
         let resolution = cx.new(|cx| SelectState::new(res_choices(), Some(IndexPath::new(res_ix)), window, cx));
-        let codec_items: Choices = CodecPref::ALL.iter().map(|c| codec_label(*c, hevc).into()).collect();
+        let codec_items: Choices = CodecPref::ALL.iter().map(|c| codec_label(*c, hevc, h2x).into()).collect();
         let codec = cx.new(|cx| SelectState::new(codec_items, Some(IndexPath::new(codec_ix)), window, cx));
         let display = cx.new(|cx| SelectState::new(Choices::new(), None, window, cx));
 
@@ -240,6 +244,7 @@ impl MainView {
             privacy_img_note: None,
             save_dir_error: None,
             seen_hevc: hevc,
+            seen_h2x: h2x,
             seen_resolution: settings.resolution,
             seen_codec: settings.codec,
             seen_display_id,
@@ -350,6 +355,7 @@ impl MainView {
         let connected = s.running.as_ref().is_some_and(|r| r.connected());
         let hide = s.cfg.ui.hide_during_session;
         let hevc = s.hevc;
+        let h2x = s.h2x;
         let res = s.cfg.settings.resolution;
         let codec_pref = s.cfg.settings.codec;
         if let Some((a, p)) = auto {
@@ -357,10 +363,11 @@ impl MainView {
         } else {
             self.target_changed(window, cx);
         }
-        if hevc != self.seen_hevc {
+        if hevc != self.seen_hevc || h2x != self.seen_h2x {
             self.seen_hevc = hevc;
+            self.seen_h2x = h2x;
             self.seen_codec = codec_pref;
-            let items: Choices = CodecPref::ALL.iter().map(|c| codec_label(*c, hevc).into()).collect();
+            let items: Choices = CodecPref::ALL.iter().map(|c| codec_label(*c, hevc, h2x).into()).collect();
             let ix = CodecPref::ALL.iter().position(|c| *c == codec_pref).map(IndexPath::new);
             self.codec.update(cx, |sel, cx| {
                 sel.set_items(items, window, cx);
@@ -670,22 +677,34 @@ impl MainView {
         let busy = s.running.is_some();
         let settings = s.cfg.settings.clone();
         let hevc_ok = s.hevc;
-        let native = s.native_size(self.target(cx).as_ref());
+        let h2x_ok = s.h2x;
+        let target = self.target(cx);
+        let native = s.native_size(target.as_ref());
+        let target_os = target.as_ref().and_then(|(a, p)| {
+            s.found_for(a, *p).map(|f| f.os).or_else(|| s.cfg.host(a, *p).and_then(|h| h.os))
+        });
         let remember = s.remember;
 
         let size = settings.resolution.estimate(native);
+        let use_h2x = settings.use_h2x();
         let hevc = settings.use_hevc(size, hevc_ok.unwrap_or(true));
-        let chroma_444 = hevc && settings.chroma_444;
+        let chroma_444 = hevc && !use_h2x && settings.chroma_444;
         let kbps = settings.bitrate_kbps(size);
         let mut hints: Vec<&'static str> = Vec::new();
         if size.0 as u64 * size.1 as u64 > 2560 * 1600 && !hevc {
-            hints.push("提示：4K 建议用 HEVC。Mac 的 H.264 编码 4K 一帧约 23 ms，HEVC 约 10 ms。");
+            hints.push("提示：4K 建议用 HEVC 或 H2X。Mac 的 H.264 编码 4K 一帧约 23 ms，HEVC 约 10 ms，H2X 可达 144 fps。");
         }
-        if hevc && hevc_ok == Some(false) {
+        if use_h2x && h2x_ok == Some(false) {
+            hints.push("这台电脑不能硬件解码 H2X（需要支持 HEVC 4:4:4 硬件解码的显卡）：请改用 HEVC 或 H.264。");
+        } else if use_h2x && target_os == Some(OS_WINDOWS) {
+            hints.push("提示：H2X 目前仅支持 Mac 被控端；连接 Windows 时会自动回退标准 HEVC。");
+        } else if !use_h2x && hevc && hevc_ok == Some(false) {
             hints.push("这台电脑不能解码 HEVC（显卡不支持 HEVC 硬件解码）：请改用 H.264。");
         }
         if settings.chroma_444 && settings.codec == CodecPref::H264 {
             hints.push("提示：4:4:4 清晰文字仅支持 H.265 (HEVC)，当前选择了 H.264，连接时会自动回退 4:2:0。");
+        } else if settings.chroma_444 && use_h2x {
+            hints.push("提示：4:4:4 清晰文字与 H2X 互斥，当前选择了 H2X，连接时不会启用 4:4:4。");
         } else if settings.chroma_444 && hevc_ok == Some(false) {
             hints.push("这台电脑不支持 HEVC 硬件解码，4:4:4 清晰文字无法生效，连接时会自动回退 4:2:0。");
         }
@@ -755,10 +774,11 @@ impl MainView {
                     size.0,
                     size.1,
                     settings.fps,
-                    match (hevc, chroma_444) {
-                        (true, true) => "HEVC 4:4:4",
-                        (true, false) => "HEVC",
-                        (false, _) => "H.264",
+                    match (use_h2x, hevc, chroma_444) {
+                        (true, _, _) => "H2X",
+                        (false, true, true) => "HEVC 4:4:4",
+                        (false, true, false) => "HEVC",
+                        (false, false, _) => "H.264",
                     },
                     kbps as f64 / 1000.0
                 ))
@@ -1350,11 +1370,14 @@ impl MainView {
         );
         let chroma_no_hevc = s.hevc == Some(false);
         let chroma_h264 = st.codec == CodecPref::H264;
-        let chroma_disabled = busy || chroma_no_hevc || chroma_h264;
+        let chroma_h2x = st.codec == CodecPref::H2X;
+        let chroma_disabled = busy || chroma_no_hevc || chroma_h264 || chroma_h2x;
         let chroma_tip = if chroma_no_hevc {
             "这台电脑不支持 HEVC 硬件解码，无法开启 4:4:4"
         } else if chroma_h264 {
             "当前在「设备」页选择了 H.264，仅 H.265 (HEVC) 支持 4:4:4"
+        } else if chroma_h2x {
+            "当前在「设备」页选择了 H2X，H2X 与 4:4:4 清晰文字互斥"
         } else {
             "开启后局域网小字与代码边缘更锐利，需双方硬件支持；不支持时自动回退 4:2:0"
         };
@@ -1415,7 +1438,7 @@ impl MainView {
                             "4:4:4 清晰文字（办公/代码）",
                             Some(chroma_tip.into()),
                             Switch::new("chroma_444")
-                                .checked(st.chroma_444 && !chroma_no_hevc && !chroma_h264)
+                                .checked(st.chroma_444 && !chroma_no_hevc && !chroma_h264 && !chroma_h2x)
                                 .small()
                                 .disabled(chroma_disabled)
                                 .on_click(cx.listener(|this, c: &bool, _, cx| {
