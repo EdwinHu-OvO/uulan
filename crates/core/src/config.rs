@@ -232,10 +232,9 @@ impl Settings {
         }
     }
 
-    /// Region updates asked for: only the Windows viewer composes them, and kept separate from
-    /// standalone H2X so users can compare HEVC vs H2X cleanly.
+    /// Region updates asked for: only the Windows viewer composes them (composable with HEVC and H2X).
     pub fn regions(&self) -> bool {
-        self.hevc_regions && cfg!(windows) && !matches!(self.codec, CodecPref::H264 | CodecPref::H2X)
+        self.hevc_regions && cfg!(windows) && self.codec != CodecPref::H264
     }
 
     pub fn to_params(&self, password: &str, display_id: u32, native: Option<(u32, u32)>, hevc_available: bool) -> Params {
@@ -611,8 +610,8 @@ mod tests {
                 assert_eq!(p.h2x, 0, "{codec:?} at {res:?} must not request H2X");
             }
         }
-        // Explicit H2X requests STREAM_CAP_H2X_MASK at every resolution (720p..4K/Native)
-        // and disables 4:4:4 / HEVC regions so it never conflates with HEVC modes.
+        // Explicit H2X requests STREAM_CAP_H2X_MASK at every resolution (720p..4K/Native),
+        // stays mutually exclusive with 4:4:4, and composes cleanly with region updates (Windows).
         s.codec = CodecPref::H2X;
         s.chroma_444 = true;
         s.hevc_regions = true;
@@ -622,8 +621,12 @@ mod tests {
             assert!(p.hevc, "H2X rides on HEVC transport at {res:?}");
             assert_eq!(p.h2x, crate::proto::STREAM_CAP_H2X_MASK, "H2X requested at {res:?}");
             assert!(!p.chroma_444, "H2X is mutually exclusive with 4:4:4");
-            assert!(!p.regions, "standalone H2X is separated from HEVC regions");
+            assert_eq!(p.regions, cfg!(windows), "H2X composes with region updates on Windows");
         }
+        s.hevc_regions = false;
+        let p_plain = s.to_params("123456", 0, Some((3840, 2160)), true);
+        assert_eq!(p_plain.h2x, crate::proto::STREAM_CAP_H2X_MASK);
+        assert!(!p_plain.regions);
     }
 
     #[test]

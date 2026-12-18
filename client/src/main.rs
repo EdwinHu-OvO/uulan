@@ -47,7 +47,7 @@ usage: uulan                      open the main window
                       exact stream size (the host keeps the aspect ratio, never upscales)
   --fps N             frame rate cap
   --bitrate KBPS      video bitrate (default: from the quality preset)
-  --codec auto|h264|hevc|h2x|hevc-regions
+  --codec auto|h264|hevc|h2x|hevc-regions|h2x-regions
   --display ID        host display id (default: main display)
   --screen WxH[@PCT]  the screen to tell the host about (pixels, scale in percent; default: the
                       one the window opens on): a host with no monitor of its own makes a
@@ -150,7 +150,11 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
                     "h264" | "avc" => CodecPref::H264,
                     "hevc" | "h265" => CodecPref::Hevc,
                     "h2x" => {
-                        s.hevc_regions = false;
+                        s.chroma_444 = false;
+                        CodecPref::H2X
+                    }
+                    "h2x-regions" => {
+                        s.hevc_regions = true;
                         s.chroma_444 = false;
                         CodecPref::H2X
                     }

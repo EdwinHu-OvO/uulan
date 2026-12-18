@@ -575,13 +575,11 @@ fn chroma_444_entry(st: &State) -> Entry {
 }
 
 fn regions_entry(st: &State) -> Entry {
-    const NAME: &str = "HEVC 局部更新（实验性，4K 高帧率）";
+    const NAME: &str = "局部更新（实验性，4K 高帧率）";
     if !st.can(proto::CAP_HEVC_REGIONS) {
         Entry::cmd(&format!("{NAME}（需要新版 Mac 被控端）"), Cmd::Regions, false).disabled()
     } else if st.settings.codec == CodecPref::H264 {
-        Entry::cmd(&format!("{NAME}（仅 H.265）"), Cmd::Regions, false).disabled()
-    } else if st.settings.codec == CodecPref::H2X {
-        Entry::cmd(&format!("{NAME}（与 H2X 互斥）"), Cmd::Regions, false).disabled()
+        Entry::cmd(&format!("{NAME}（仅 HEVC / H2X）"), Cmd::Regions, false).disabled()
     } else {
         Entry::cmd(NAME, Cmd::Regions, st.settings.hevc_regions)
     }
@@ -1302,7 +1300,7 @@ mod tests {
         st_h2x.caps |= proto::CAP_H2X | proto::CAP_HEVC_REGIONS;
         st_h2x.h2x = proto::STREAM_CAP_H2X_HAAR;
 
-        // Quality menu: H2X enabled & checked; 4:4:4 and HEVC regions disabled with mutual-exclusion note.
+        // Quality menu: H2X enabled & checked; 4:4:4 disabled, while region updates remain enabled & composable.
         let q = menu(MenuKind::Quality, &state(Viewer::Windows, &s, Some(&st_h2x)));
         let codecs = q
             .iter()
@@ -1316,9 +1314,9 @@ mod tests {
         let item_444 = q.iter().find(|e| matches!(e, Entry::Item { cmd: Some(Cmd::Chroma444), .. })).unwrap();
         assert!(matches!(item_444, Entry::Item { label, enabled: false, .. } if label.contains("与 H2X 互斥")));
         let item_reg = q.iter().find(|e| matches!(e, Entry::Item { cmd: Some(Cmd::Regions), .. })).unwrap();
-        assert!(matches!(item_reg, Entry::Item { label, enabled: false, .. } if label.contains("与 H2X 互斥")));
+        assert!(matches!(item_reg, Entry::Item { checked: true, enabled: true, .. }));
 
-        // Full->More stream info line shows "H2X", not "HEVC".
+        // Full->More stream info line shows "H2X" (plain) and "H2X 局部更新" (with regions), not "HEVC".
         let full = menu(MenuKind::Full, &state(Viewer::Mac, &s, Some(&st_h2x)));
         let more = full
             .iter()
@@ -1328,6 +1326,16 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(&more[0], Entry::Item { cmd: None, label, .. } if label.contains("  H2X  ") && !label.contains("HEVC")));
+        let st_h2x_reg = Stream { regions: true, ..st_h2x.clone() };
+        let full_reg = menu(MenuKind::Full, &state(Viewer::Windows, &s, Some(&st_h2x_reg)));
+        let more_reg = full_reg
+            .iter()
+            .find_map(|e| match e {
+                Entry::Sub { label, items, .. } if label == "更多" => Some(items),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(&more_reg[0], Entry::Item { cmd: None, label, .. } if label.contains("H2X 局部更新")));
 
         // Host without CAP_H2X disables H2X entry with explanatory note.
         let st_win = stream(OS_WINDOWS, 1);
