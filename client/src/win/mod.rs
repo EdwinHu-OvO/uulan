@@ -6,6 +6,7 @@
 
 mod audio;
 mod browse;
+mod h2x;
 pub(crate) mod clipboard;
 pub(crate) mod clipfiles;
 mod cursor;
@@ -611,6 +612,8 @@ pub const WM_APP_NO_444: u32 = WM_APP + 11;
 pub const WM_APP_STREAM_SIZE: u32 = WM_APP + 12;
 /// A picture copied on the host was fetched: onto this PC's clipboard.
 pub const WM_APP_CLIP_IMAGE: u32 = WM_APP + 13;
+/// H2X failed to decode on this PC: reconnect in standard 4:2:0.
+pub const WM_APP_NO_H2X: u32 = WM_APP + 14;
 
 /// A connection's video, handed to the render thread.
 pub struct Stream {
@@ -620,6 +623,8 @@ pub struct Stream {
     /// HEVC region updates: the pictures are composed on a canvas (regions.rs).
     pub regions: bool,
     pub dual_atlas: bool,
+    /// Negotiated H2X layout (`STREAM_CAP_H2X_*`; 0: off).
+    pub h2x: u32,
     pub fps: u32,
     pub stats: Arc<Stats>,
     pub input: Arc<InputSender>,
@@ -706,6 +711,9 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     if !params.hevc {
         params.chroma_444 = false;
         params.regions = false;
+        params.h2x = 0;
+    } else if !params.chroma_444 && decoder::hevc_h2x_available() {
+        params.h2x = crate::proto::STREAM_CAP_H2X_MASK;
     }
     log_crumb(&format!("connect_start {}:{} screen {:?}", req.addr, req.port, req.screen));
     let client = match crate::net::connect(&req.addr, req.port, &params) {
@@ -718,8 +726,15 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
         }
     };
     log_crumb(&format!(
-        "connect_ok {}x{}@{} {} kbps hevc={} telem={}",
-        client.info.width, client.info.height, client.info.fps, client.info.bitrate_kbps, client.info.hevc, client.info.telemetry
+        "connect_ok {}x{}@{} {} kbps hevc={} regions={} h2x={:#x} telem={}",
+        client.info.width,
+        client.info.height,
+        client.info.fps,
+        client.info.bitrate_kbps,
+        client.info.hevc,
+        client.info.regions,
+        client.info.h2x,
+        client.info.telemetry
     ));
     end.host_name = Some(client.info.host_name.clone());
     end.displays = client.info.displays.clone();
@@ -850,10 +865,13 @@ struct FrameTiming {
 struct Current {
     s: Stream,
     decoder: decoder::Decoder,
+    /// Lazy-opened H2X decoder (D3D11VA AYUV -> HLSL NV12).
+    h2x: Option<h2x::H2XDecoder>,
     /// Region updates: the canvas and the atlas decoders.
     canvas: Option<(regions::Canvas, regions::Regions)>,
     last_id: Option<u32>,
     errors: u32,
+    h2x_errors: u32,
     /// Dropped a backlog or hit a decode error: wait for the next keyframe.
     skip_until_key: bool,
     /// Maps MFT input sample_time (`frame_id * 10_000`) -> FrameTiming for output correlation.
@@ -867,8 +885,22 @@ impl Current {
             r.invalidate();
         }
         self.decoder.flush();
+        if let Some(c) = &mut self.h2x {
+            c.flush();
+        }
         self.pending.clear();
         self.last_id = None;
+    }
+
+    fn ensure_h2x(&mut self, device: &windows::Win32::Graphics::Direct3D11::ID3D11Device, video: (u32, u32)) -> Result<()> {
+        if self.h2x.is_none() {
+            let layout = h2x::H2XLayout::from_stream_caps(self.s.h2x)
+                .context("received unnegotiated H2X frame")?;
+            let dec = h2x::H2XDecoder::new(device, video, layout)?;
+            log_crumb(&format!("h2x_decoder_new_ok {} {}x{} ({layout:?})", dec.name, video.0, video.1));
+            self.h2x = Some(dec);
+        }
+        Ok(())
     }
 
     fn match_output(&mut self, sample_time: Option<i64>, fallback: FrameTiming) -> FrameTiming {
@@ -947,9 +979,11 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
             cur = Some(Current {
                 s,
                 decoder,
+                h2x: None,
                 canvas,
                 last_id: None,
                 errors: 0,
+                h2x_errors: 0,
                 skip_until_key: false,
                 pending: VecDeque::with_capacity(16),
             });
@@ -1066,6 +1100,7 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                     let (d, canvas) = open_decoder(&renderer, c.s.hevc, c.s.regions, (w, h), c.s.fps)?;
                     *shared.decoder_name.lock().unwrap() = d.name.to_string();
                     c.decoder = d;
+                    c.h2x = None;
                     c.canvas = canvas;
                     c.s.video = (w, h);
                     video = (w, h);
@@ -1092,37 +1127,78 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                 let decode_start = now_us();
                 c.s.stats.record_queue_wait(decode_start.saturating_sub(f.assembled_us));
                 let timing = FrameTiming { id: f.id, capture_us: f.capture_us };
-                if let Some((canvas, r)) = &mut c.canvas {
+                if c.canvas.is_some() {
                     // A region packet: composed on the canvas, nothing comes out of the decoder later.
                     let result = if f.region {
                         if !c.s.dual_atlas && f.data.starts_with(b"UHR3") {
                             Err(anyhow::anyhow!("unnegotiated dual atlas update"))
+                        } else if f.h2x {
+                            match c.ensure_h2x(&renderer.device, video) {
+                                Ok(()) => {
+                                    let (canvas, r) = c.canvas.as_mut().unwrap();
+                                    r.apply_with_h2x(canvas, &mut c.decoder, c.h2x.as_mut(), &f.data, f.id)
+                                }
+                                Err(e) => Err(e),
+                            }
                         } else {
+                            let (canvas, r) = c.canvas.as_mut().unwrap();
                             r.apply(canvas, &mut c.decoder, &f.data, f.id)
                         }
                     } else {
                         if f.key {
-                            r.invalidate();
+                            c.canvas.as_mut().unwrap().1.invalidate();
                         }
-                        c.decoder.decode(&f.data, f.id).and_then(|d| {
-                            canvas.video(&d.context("no picture for a plain frame")?, video, f.id)
-                        })
+                        if f.h2x {
+                            match c.ensure_h2x(&renderer.device, video) {
+                                Ok(()) => match c.h2x.as_mut().unwrap().decode(&f.data, video, f.id) {
+                                    Ok(pic) => {
+                                        let (canvas, _) = c.canvas.as_mut().unwrap();
+                                        canvas.video(&pic.context("no picture for an H2X frame")?, video, f.id)
+                                    }
+                                    Err(e) => Err(e),
+                                },
+                                Err(e) => Err(e),
+                            }
+                        } else {
+                            c.decoder.decode(&f.data, f.id).and_then(|d| {
+                                let (canvas, _) = c.canvas.as_mut().unwrap();
+                                canvas.video(&d.context("no picture for a plain frame")?, video, f.id)
+                            })
+                        }
                     };
+                    if let Some(hd) = c.h2x.as_mut() {
+                        if hd.stream_changed {
+                            hd.stream_changed = false;
+                            *shared.decoder_name.lock().unwrap() = hd.name.to_string();
+                        }
+                    }
                     match result {
                         Ok(d) => {
-                            if !r.take_cold_start() && !c.decoder.stream_changed {
+                            let cold = c.canvas.as_mut().unwrap().1.take_cold_start();
+                            if !cold && !c.decoder.stream_changed {
                                 c.s.stats.record_decode(now_us().saturating_sub(decode_start));
                             }
                             if !first_decode_logged {
                                 first_decode_logged = true;
-                                log_crumb(&format!("first_decode frame_id={}", f.id));
+                                log_crumb(&format!("first_decode frame_id={} h2x={}", f.id, f.h2x));
                             }
                             newest = Some((d, timing));
                             c.errors = 0;
+                            c.h2x_errors = 0;
                         }
                         Err(e) => {
                             c.errors += 1;
-                            log_crumb(&format!("region frame {} (region={} key={}) rejected: {e:#}", f.id, f.region, f.key));
+                            if f.h2x {
+                                c.h2x_errors += 1;
+                                if c.h2x_errors == 3 {
+                                    log_crumb("H2X keeps failing in regions mode: reconnecting in 4:2:0");
+                                    post(hwnd, WM_APP_NO_H2X, 0);
+                                }
+                            }
+                            log_crumb(&format!(
+                                "region frame {} (region={} h2x={} key={}) rejected: {e:#}",
+                                f.id, f.region, f.h2x, f.key
+                            ));
                             c.flush_decoder();
                             c.skip_until_key = true;
                             newest = None;
@@ -1139,10 +1215,24 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                 while c.pending.len() > 32 {
                     c.pending.pop_front();
                 }
-                let decoded = c.decoder.decode(&f.data, f.id);
+                let decoded = if f.h2x {
+                    match c.ensure_h2x(&renderer.device, video) {
+                        Ok(()) => c.h2x.as_mut().unwrap().decode(&f.data, video, f.id),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    c.decoder.decode(&f.data, f.id)
+                };
+                if let Some(hd) = c.h2x.as_mut() {
+                    if hd.stream_changed {
+                        hd.stream_changed = false;
+                        *shared.decoder_name.lock().unwrap() = hd.name.to_string();
+                        renderer.invalidate_inputs();
+                    }
+                }
                 let took = now_us().saturating_sub(decode_start);
                 if took > 50_000 {
-                    log_crumb(&format!("slow decode: frame {} key={} {} bytes took {} ms", f.id, f.key, f.data.len(), took / 1000));
+                    log_crumb(&format!("slow decode: frame {} key={} h2x={} {} bytes took {} ms", f.id, f.key, f.h2x, f.data.len(), took / 1000));
                 }
                 match decoded {
                     Ok(Some(d)) => {
@@ -1152,10 +1242,11 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                         c.s.stats.record_decode(decode_end.saturating_sub(decode_start));
                         if !first_decode_logged {
                             first_decode_logged = true;
-                            log_crumb(&format!("first_decode frame_id={}", out_timing.id));
+                            log_crumb(&format!("first_decode frame_id={} h2x={}", out_timing.id, f.h2x));
                         }
                         newest = Some((d, out_timing));
                         c.errors = 0;
+                        c.h2x_errors = 0;
                     }
                     Ok(None) => {
                         let decode_end = now_us();
@@ -1163,13 +1254,17 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                     }
                     Err(e) => {
                         c.errors += 1;
+                        if f.h2x {
+                            c.h2x_errors += 1;
+                        }
                         eprintln!("decode error: {e:#}");
-                        log_crumb(&format!("decode error (frame {} key={}): {e:#}", f.id, f.key));
+                        log_crumb(&format!("decode error (frame {} key={} h2x={}): {e:#}", f.id, f.key, f.h2x));
                         c.flush_decoder();
                         c.skip_until_key = true;
-                        // A 4:4:4 stream that keeps failing (no decoder for its size, or the video
-                        // processor can't take AYUV): ask the window to reconnect in 4:2:0.
-                        if c.decoder.is_444() && c.errors == 3 {
+                        if f.h2x && c.h2x_errors == 3 {
+                            log_crumb("H2X stream keeps failing: reconnecting in 4:2:0");
+                            post(hwnd, WM_APP_NO_H2X, 0);
+                        } else if !f.h2x && c.decoder.is_444() && c.errors == 3 {
                             log_crumb("4:4:4 stream keeps failing: reconnecting in 4:2:0");
                             post(hwnd, WM_APP_NO_444, 0);
                         }

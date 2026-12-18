@@ -17,7 +17,7 @@ use super::renderer::fit;
 use super::{
     clipboard, post, shell, CbGuard, Shared, Stream, WM_APP_CONNECTED, WM_APP_EVENTS, WM_APP_FATAL,
     WM_APP_CLIP_NOTICE, WM_APP_FILES, WM_APP_FILE_EVENTS, WM_APP_NO_444, WM_APP_HOTKEY, WM_APP_MENU, WM_APP_PASTE, WM_APP_PING,
-    WM_APP_CLIP_IMAGE, WM_APP_STREAM_SIZE,
+    WM_APP_CLIP_IMAGE, WM_APP_NO_H2X, WM_APP_STREAM_SIZE,
 };
 use crate::files::{Dir, FileEvent, FileLink, PasteStart, Purpose};
 use std::path::PathBuf;
@@ -199,6 +199,8 @@ struct Ui {
     watch: RefCell<crate::clip_watch::ClipWatch>,
     /// 4:4:4 failed to decode or show on this PC: stream 4:2:0 for the rest of this window.
     no_444: Cell<bool>,
+    /// H2X failed on this PC: stream standard 4:2:0 for the rest of this window.
+    no_h2x: Cell<bool>,
     /// Virtual file clipboard owner for files copied on the host.
     ole_clip: super::clipfiles::OleClip,
     clip_notices: Arc<Mutex<VecDeque<String>>>,
@@ -477,6 +479,7 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             latest_local_clip_id: Cell::new(0),
             watch: RefCell::new(crate::clip_watch::ClipWatch::new(false)),
             no_444: Cell::new(false),
+            no_h2x: Cell::new(false),
             ole_clip,
             clip_notices,
             host_clip_gen: Cell::new(0),
@@ -709,6 +712,7 @@ impl Ui {
             hevc: info.hevc,
             regions: info.regions,
             dual_atlas: info.dual_atlas,
+            h2x: info.h2x,
             fps: info.fps,
             stats: stats.clone(),
             input: input.clone(),
@@ -786,7 +790,10 @@ impl Ui {
         }
         if !params.hevc {
             params.chroma_444 = false;
-        params.regions = false;
+            params.regions = false;
+            params.h2x = 0;
+        } else if !params.chroma_444 && !self.no_h2x.get() && super::decoder::hevc_h2x_available() {
+            params.h2x = crate::proto::STREAM_CAP_H2X_MASK;
         }
         let (w, h) = self.client_size();
         if !self.minimized.get() && w >= 64 && h >= 64 {
@@ -1713,6 +1720,16 @@ impl Ui {
         self.set_notice("这台电脑的显卡无法显示 4:4:4 画面，已改用普通画质（4:2:0）");
     }
 
+    /// The render thread gave up on H2X: reconnect once without it.
+    fn on_no_h2x(&self) {
+        if self.no_h2x.replace(true) {
+            return;
+        }
+        super::log_crumb("H2X off for this window: reconnecting in standard 4:2:0");
+        self.reconnect();
+        self.set_notice("H2X 解码异常，已自动切回标准 HEVC 4:2:0");
+    }
+
     fn set_notice(&self, s: &str) {
         *self.notice.borrow_mut() = Some((s.to_string(), Instant::now()));
         self.update_bar();
@@ -2496,6 +2513,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_APP_NO_444 => {
             ui.on_no_444();
+            LRESULT(0)
+        }
+        WM_APP_NO_H2X => {
+            ui.on_no_h2x();
             LRESULT(0)
         }
         WM_APP_STREAM_SIZE => {

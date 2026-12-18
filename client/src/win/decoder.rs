@@ -89,6 +89,17 @@ pub fn hevc_444_available() -> bool {
     super::d3d11va::hevc_444_supported()
 }
 
+/// True if the GPU supports decoding H2X (`3840x1080` AYUV -> `3840x2160` NV12).
+pub fn hevc_h2x_available() -> bool {
+    if std::env::var("UULAN_H2X")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    {
+        return false;
+    }
+    super::d3d11va::hevc_h2x_supported()
+}
+
 fn mf_hevc_available() -> bool {
     let _com = super::ComGuard::init();
     let Ok(_mf) = super::MfGuard::startup() else {

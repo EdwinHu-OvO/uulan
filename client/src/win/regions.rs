@@ -575,6 +575,17 @@ impl Regions {
         bytes: &[u8],
         id: u32,
     ) -> Result<Decoded> {
+        self.apply_with_h2x(canvas, full, None, bytes, id)
+    }
+
+    pub fn apply_with_h2x(
+        &mut self,
+        canvas: &mut Canvas,
+        full: &mut Decoder,
+        h2x: Option<&mut super::h2x::H2XDecoder>,
+        bytes: &[u8],
+        id: u32,
+    ) -> Result<Decoded> {
         let update =
             regions::Update::decode(bytes, self.size, id).context("invalid HEVC region update")?;
         if canvas.id != Some(update.base)
@@ -592,10 +603,14 @@ impl Regions {
                     .context("invalid atlas size")?;
                 Some(self.decode_atlas((w, h), update.intra, update.data, id)?)
             }
-            Route::Masked => Some(
-                full.decode(update.data, id)?
-                    .context("missing masked HEVC picture")?,
-            ),
+            Route::Masked => {
+                let pic = if let Some(hdec) = h2x {
+                    hdec.decode(update.data, self.size, id)?
+                } else {
+                    full.decode(update.data, id)?
+                };
+                Some(pic.context("missing masked HEVC picture")?)
+            }
             _ => bail!("invalid HEVC region route"),
         };
         let second = if let Some(extra) = update.second {
