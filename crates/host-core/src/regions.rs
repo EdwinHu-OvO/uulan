@@ -733,7 +733,7 @@ impl RegionCoder {
     /// A moves or inline packet goes out.
     fn packet(&mut self, data: &[u8], near: bool, now_us: u64) {
         self.stats.add(data[16], data.len());
-        self.count_update(data.len(), data.len(), now_us);
+        self.count_update(data.len(), data.len(), 0, now_us);
         self.unmarked = Some(SentRegion { packet: data.to_vec(), qp: 0, near, now_us, again: false });
     }
 
@@ -987,14 +987,14 @@ impl RegionCoder {
         }
     }
 
-    /// A region update of `bytes` went out, estimated at `expected`. One among plain pictures counts
-    /// for either mode: region updates would have sent it too.
-    fn count_update(&mut self, bytes: usize, expected: usize, now_us: u64) {
+    /// A region update of `bytes` went out, estimated at `expected`, `area` pixels encoded. One among
+    /// plain pictures counts for either mode: region updates would have sent it too.
+    fn count_update(&mut self, bytes: usize, expected: usize, area: u64, now_us: u64) {
         self.canvas.others.add(bytes as u64, now_us);
         self.chooser.count(bytes as u64, false, now_us);
         match self.chooser.mode {
             Mode::Plain => self.chooser.estimated(bytes as u64, false, true),
-            Mode::Regions => self.chooser.expected(expected as u64),
+            Mode::Regions => self.chooser.expected(expected as u64, area * 2 > self.w as u64 * self.h as u64),
         }
     }
 
@@ -1141,7 +1141,12 @@ impl RegionCoder {
                 Some(_) => header_len + (job.pixels * self.chooser.atlas_cost / 65536) as usize,
                 None => total,
             };
-            self.count_update(total, expected, job.planned_us);
+            let area = |s: (u16, u16)| s.0 as u64 * s.1 as u64;
+            let encoded = match job.atlas {
+                Some(size) => area(size) + job.second.as_ref().map_or(0, |a| area(a.size)),
+                None => self.w as u64 * self.h as u64,
+            };
+            self.count_update(total, expected, encoded, job.planned_us);
         }
         match &job.plan {
             None => {
@@ -1578,6 +1583,19 @@ impl Plain {
 /// window dragged, a video in a window) also where they cost about the same: each is with the viewer
 /// sooner than a whole picture, and they keep up with the frame rate where whole pictures don't
 /// (tried sooner then).
+///
+/// In a drag or a scroll what they cost decides nothing, only how many pictures each brings. Whole
+/// pictures fall behind there (a 4K one takes the encoder over 10 ms) and cost as much: their rate
+/// control takes seconds to follow a large motion. A fast 4K 4:4:4 scroll at a session rate of 80
+/// Mbit/s: region updates 93–140 Mbit/s at 103–133 fps (every capture); whole pictures 260–350 Mbit/s
+/// in their first second, 105–157 on average, at 88–94 fps. Nor is the session's rate what the link
+/// carries (a guess at first, and turned down with the frame rate where whole pictures are slow), and
+/// over a slow link whole pictures do worse still: what they overshoot waits to be sent (100 Mbit/s:
+/// region updates 83–103 fps, 34–40 ms; whole pictures 44–88 fps, 24–45 ms; 4:2:0 105–132 fps and
+/// 16 ms against 72 and 33). Region updates keep to the link by themselves: the encoder holds the next capture until
+/// what waits has gone. So in a drag they give way only where they are no faster (most of them
+/// encode more than half the screen) or bring fewer than half as many pictures as whole pictures did
+/// (a link far too slow for them).
 struct Chooser {
     mode: Mode,
     win: Option<Window>,
@@ -1614,10 +1632,6 @@ struct Chooser {
     last_switch: Option<u64>,
     /// What region updates saved in this turn (kbit/s × µs; less than 0: cost more).
     credit: i64,
-    /// What they sent over the session's rate in a drag (the same).
-    debt: u64,
-    /// When the last picture was counted.
-    counted: u64,
     /// What region updates cost over the estimate for the same pictures (‰, >= 1000): what was sent
     /// again sharp. At rest, and in a drag.
     k: [u64; 2],
@@ -1649,11 +1663,15 @@ struct Window {
     shadow: u64,
     whole: u32,
     local: u32,
+    /// Region updates, and those of them that encode more than half the screen: no faster than a
+    /// whole picture.
+    updates: u32,
+    wide: u32,
 }
 
 impl Window {
     fn at(start: u64) -> Self {
-        Window { start, last_us: start, bytes: 0, frames: 0, offered: 0, still: 0, estimated: 0, shadow: 0, whole: 0, local: 0 }
+        Window { start, last_us: start, bytes: 0, frames: 0, offered: 0, still: 0, estimated: 0, shadow: 0, whole: 0, local: 0, updates: 0, wide: 0 }
     }
 
     /// What region updates would have sent (bytes) for the pictures counted.
@@ -1710,8 +1728,6 @@ impl Chooser {
             backoff: BACKOFF_US,
             last_switch: None,
             credit: 0,
-            debt: 0,
-            counted: 0,
             k: [1000; 2],
             atlas_cost: ATLAS_COST_START,
             learned: (ATLAS_COST_START as f64 * LEARN_START / 65536.0, LEARN_START),
@@ -1743,7 +1759,7 @@ impl Chooser {
         }
         self.interacting = interacting;
         if self.mode == Mode::Regions {
-            (self.win, self.rate, self.credit, self.debt) = (None, None, 0, 0);
+            (self.win, self.rate, self.credit) = (None, None, 0);
             // At rest at once at what plain pictures would cost for what still changes: from the
             // drag's larger allowance and an empty account, every short scroll would begin with
             // whole pictures.
@@ -1788,11 +1804,6 @@ impl Chooser {
     }
 
     fn count(&mut self, bytes: u64, idr: bool, now: u64) {
-        let brought = self.session() * now.saturating_sub(std::mem::replace(&mut self.counted, now));
-        self.debt = match self.interacting {
-            true => (self.debt + bytes * 8_000).saturating_sub(brought),
-            false => 0,
-        };
         if idr {
             self.catching_up = now + CATCH_UP_US;
         }
@@ -1810,10 +1821,12 @@ impl Chooser {
         }
     }
 
-    /// A region update was estimated at `bytes`.
-    fn expected(&mut self, bytes: u64) {
+    /// A region update was estimated at `bytes`; `wide`: it encoded more than half the screen.
+    fn expected(&mut self, bytes: u64, wide: bool) {
         if let Some(w) = &mut self.win {
             w.shadow += bytes;
+            w.updates += 1;
+            w.wide += wide as u32;
         }
     }
 
@@ -1903,15 +1916,24 @@ impl Chooser {
         };
         let dt = now.saturating_sub(w.start);
         let sharpening = self.mode == Mode::Plain && !self.sharp && w.frames as u64 * SPARSE_US < dt;
-        // Region updates' account is overdrawn. In a drag only by what keeps taking more than the
-        // session's rate: whole pictures cost a lot then, too.
+        // Region updates' account is overdrawn. Not in a drag: there they give way only where they are
+        // no faster (most encode more than half the screen) or bring fewer than half as many pictures as
+        // whole pictures did ([`Plain::every`]: a link far too slow for them).
         let (bar, credit) = self.account(now).unzip();
         let credit = credit.unwrap_or(0);
+        let fewer = || {
+            let demanded = w.demanded(dt, self.target_fps);
+            let got = (w.frames + w.still) as u64;
+            dt >= WINDOW_US / 2
+                && demanded >= WINDOW_MIN_FRAMES as u64
+                && self.plain.is_some_and(|p| got * p.every * 2 < demanded * 1000)
+        };
         let over = w.frames >= WINDOW_MIN_FRAMES / 2
-            && bar.is_some_and(|bar| match self.interacting {
-                true => self.debt > self.session() * WINDOW_US,
-                false => credit < -((bar * self.span) as i64),
-            });
+            && self.mode == Mode::Regions
+            && match self.interacting {
+                true => w.wide * 4 > w.updates * 3 || fewer(),
+                false => bar.is_some_and(|bar| credit < -((bar * self.span) as i64)),
+            };
         // Region updates among plain pictures.
         let drag = self.dragged();
 
@@ -1957,7 +1979,7 @@ impl Chooser {
                     *old = if self.left.is_some() { k } else { (*old * 3 + k) / 4 };
                 }
                 if over {
-                    // Not again in this drag before their wait: they took more than the session's rate.
+                    // Not again in this drag before their wait: they were no faster.
                     if self.interacting {
                         self.put_off(Mode::Regions, false, now);
                     }
@@ -2008,9 +2030,9 @@ impl Chooser {
                 let every = w.demanded(dt, self.target_fps) * 1000 / (w.frames + w.still).max(1) as u64;
                 let more = if fps_need > 0 { every.clamp(1000, 2000) } else { 1000 };
                 let least = self.least() * 1000 / ALLOWANCE;
-                // In a drag they are tried as long as the session's rate should do: how much it uncovers
-                // doesn't grow with the pictures, as guessed here, and their account sees to the rest.
-                let trial = if drag && local_updates { self.kbps } else { 0 };
+                // In a drag they are tried whatever they cost: whole pictures fall behind there and
+                // cost a lot, too.
+                let trial = drag && local_updates;
                 // Whether region updates that would have cost `raw` (`k` times that, with what they send
                 // again) stay within what they may where plain pictures cost `rate`, with some room;
                 // or are tried even so: they cost less as they are, or in a drag.
@@ -2022,7 +2044,7 @@ impl Chooser {
                         return false;
                     }
                     let all = guess * every / 1000;
-                    all * 100 <= rate.max(least) * ALLOWANCE / 1000 * 85 || cheaper || all < trial
+                    all * 100 <= rate.max(least) * ALLOWANCE / 1000 * 85 || cheaper || trial
                 };
                 let raw = w.guess().map(|bytes| bytes * 8_000 / dt.max(1));
                 let k = self.k[drag as usize];
@@ -2108,7 +2130,7 @@ impl Chooser {
         self.mode = to;
         self.left = left;
         self.rate = None;
-        (self.credit, self.debt) = (0, 0);
+        self.credit = 0;
         self.win = Some(Window::at(now));
         self.skip = to == Mode::Plain;
         self.catching_up = if to == Mode::Plain { now + CATCH_UP_US } else { 0 };

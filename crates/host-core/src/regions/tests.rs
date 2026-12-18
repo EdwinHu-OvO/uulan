@@ -1323,25 +1323,22 @@ fn plain_pictures_in_time_give_way_to_region_updates_of_about_the_same_cost() {
 }
 
 #[test]
-fn drag_can_leave_a_throttled_full_encoder_within_its_share_of_the_rate() {
+fn a_drag_leaves_a_throttled_full_encoder_whatever_region_updates_cost() {
     // The controller already throttled captures to 90 fps: none are missed
-    // now, but each whole picture still costs about 11 ms to encode.
+    // now, but each whole picture still costs about 11 ms to encode. What region updates cost
+    // against the session's rate doesn't matter in a drag (432 Mbit/s of 80).
     for (motion, local, cost, expected) in [
         (true, true, 60_000, Mode::Regions),
         (false, true, 60_000, Mode::Plain),
         (true, false, 60_000, Mode::Plain),
-        (true, true, 120_000, Mode::Plain),
-        (true, true, 600_000, Mode::Plain),
+        (true, true, 600_000, Mode::Regions),
     ] {
         let mut c = Chooser { target_fps: 90, interacting: motion, motion: Some((0, NOTCH_US)), kbps: 80_000, ..Chooser::new() };
         for i in 0..60 {
             let now = i * 11_111;
             c.tick(now, true);
             if c.mode == Mode::Regions {
-                // As long as the session's rate should do.
                 assert!(now < 200_000);
-                let rate = cost * 90 * 8 / 1000;
-                assert!(rate <= c.kbps, "{rate} kbit/s");
                 break;
             }
             c.note_offered(1);
@@ -1353,14 +1350,15 @@ fn drag_can_leave_a_throttled_full_encoder_within_its_share_of_the_rate() {
 }
 
 #[test]
-fn defer_a_full_size_probe_during_drag_but_still_act_on_overspending() {
+fn defer_a_full_size_probe_during_drag_but_give_way_where_region_updates_are_no_faster() {
     // Far less changes than when plain pictures were measured: at rest that is worth a look.
-    for (motion, bytes, expected) in [
-        (false, 16_000, Mode::Plain),
-        (true, 16_000, Mode::Regions),
-        // Whole pictures only instead of far more than the session's rate.
-        (true, 100_000, Mode::Regions),
-        (true, 250_000, Mode::Plain),
+    for (motion, bytes, wide, expected) in [
+        (false, 16_000, false, Mode::Plain),
+        (true, 16_000, false, Mode::Regions),
+        // Five times the session's rate: whole pictures would fall behind, and cost a lot too.
+        (true, 400_000, false, Mode::Regions),
+        // Whole pictures where region updates are no faster.
+        (true, 100_000, true, Mode::Plain),
     ] {
         let mut c = Chooser {
             mode: Mode::Regions, target_fps: 144, interacting: motion, kbps: 80_000,
@@ -1372,9 +1370,9 @@ fn defer_a_full_size_probe_during_drag_but_still_act_on_overspending() {
             c.tick(now, true);
             if c.mode == Mode::Plain { break }
             c.count(bytes, false, now);
-            c.expected(bytes);
+            c.expected(bytes, wide);
         }
-        assert_eq!(c.mode, expected, "motion {motion}, bytes {bytes}");
+        assert_eq!(c.mode, expected, "motion {motion}, bytes {bytes}, wide {wide}");
     }
 }
 
@@ -1393,7 +1391,7 @@ fn a_drag_is_not_held_to_what_slow_whole_pictures_cost() {
             c.tick(now, true);
             if c.mode == Mode::Regions {
                 c.count(bytes, false, now);
-                c.expected(bytes);
+                c.expected(bytes, false);
             }
         };
         for i in 0..300 {
@@ -1434,16 +1432,38 @@ fn what_lost_at_rest_is_tried_in_a_drag() {
 /// remote input while `moving`. How often the mode changed, and what was sent in the
 /// last second (kbit/s).
 fn session(c: &mut RegionCoder, kbps: u32, until: u64, moving: impl Fn(u64) -> bool, change: impl Fn(u64) -> Option<(u64, u64)>) -> (u32, u64) {
+    session_on(c, kbps, None, until, moving, change)
+}
+
+/// [`session`] over a link that carries `link` kbit/s, if any (otherwise one that carries
+/// everything): the encoder holds captures while more than 25 ms waits to be sent, as the platform's
+/// does, and the next picture brings them all.
+fn session_on(
+    c: &mut RegionCoder,
+    kbps: u32,
+    link: Option<u64>,
+    until: u64,
+    moving: impl Fn(u64) -> bool,
+    change: impl Fn(u64) -> Option<(u64, u64)>,
+) -> (u32, u64) {
     (c.base, c.full_key) = (Some(1), false);
     let (mut switches, mut sent) = (0, 0);
+    let (mut queued, mut at, mut held) = (0u64, 0u64, 0u32);
     for now in (0..until).step_by(8_333) {
         let Some((region, plain)) = change(now) else { continue };
         let mode = c.mode();
-        c.begin_paced(true, false, kbps, 120, 1, moving(now), now, false);
+        if let Some(link) = link {
+            queued = queued.saturating_sub(link * now.saturating_sub(std::mem::replace(&mut at, now)) / 8_000);
+            if queued * 8_000 / link > 25_000 {
+                held += 1;
+                continue;
+            }
+        }
+        c.begin_paced(true, false, kbps, 120, std::mem::take(&mut held) + 1, moving(now), now, false);
         switches += (c.mode() != mode) as u32;
         let bytes = match c.mode() {
             Mode::Regions => {
-                c.count_update(region as usize, region as usize, now);
+                c.count_update(region as usize, region as usize, 0, now);
                 region
             }
             Mode::Plain => {
@@ -1452,6 +1472,7 @@ fn session(c: &mut RegionCoder, kbps: u32, until: u64, moving: impl Fn(u64) -> b
                 plain
             }
         };
+        queued += bytes;
         sent += if now + 1_000_000 >= until { bytes * 8 / 1000 } else { 0 };
     }
     (switches, sent)
@@ -1484,7 +1505,7 @@ fn a_drag_gets_region_updates_again_each_time() {
         let region = if drag(now) { 40_000 } else { 20_000 };
         c.begin_paced(true, false, 80_000, 120, 1, drag(now), now, false);
         match c.mode() {
-            Mode::Regions => c.count_update(region, region, now),
+            Mode::Regions => c.count_update(region, region, 0, now),
             Mode::Plain => {
                 late += (drag(now) && now % 4_000_000 > 400_000) as u32;
                 c.count(8_000, false, now);
@@ -1496,14 +1517,29 @@ fn a_drag_gets_region_updates_again_each_time() {
 }
 
 #[test]
-fn a_drag_does_not_go_on_over_the_rate() {
-    // (Within the session's rate: 20 KB a picture at most.)
-    for (region, mode) in [(15_000, Mode::Regions), (60_000, Mode::Plain), (240_000, Mode::Plain)] {
+fn a_fast_scroll_keeps_region_updates_whatever_they_cost() {
+    // A 4K page flung with the wheel while region updates run: what it uncovers, sharp, costs 1.8 to 7
+    // times the session's rate. Whole pictures would cost as much and fall behind.
+    for region in [150_000, 250_000, 600_000] {
         let mut c = RegionCoder::new(3840, 2160, true);
-        // It gets that expensive within 6 s.
-        let (_, rate) = session(&mut c, 20_000, 20_000_000, |_| true, |now| Some((region * (now + 1_000_000).min(6_000_000) / 6_000_000, 20_000)));
-        assert_eq!(c.mode(), mode, "{region} bytes a picture");
-        assert!(rate <= 21_000, "{region} bytes a picture: {rate} kbit/s");
+        c.chooser.measured(40_000, Some(40_000), 1000);
+        c.chooser.start(40_000, 0);
+        let (switches, _) = session(&mut c, 80_000, 5_000_000, |_| true, |_| Some((region, 80_000)));
+        assert_eq!(c.mode(), Mode::Regions, "{region} bytes a picture");
+        assert_eq!(switches, 0, "{region} bytes a picture");
+    }
+}
+
+#[test]
+fn a_drag_gives_way_where_a_slow_link_holds_region_updates_back() {
+    // 150 KB a picture, held back by the link: over 100 Mbit/s still 70 % of the pictures, over 20
+    // fewer than a fifth, where whole pictures of 20 KB keep up.
+    for (link, mode) in [(150_000, Mode::Regions), (100_000, Mode::Regions), (20_000, Mode::Plain)] {
+        let mut c = RegionCoder::new(3840, 2160, true);
+        c.chooser.measured(15_000, Some(15_000), 1000);
+        c.chooser.start(15_000, 0);
+        let (_, rate) = session_on(&mut c, 80_000, Some(link), 5_000_000, |_| true, |_| Some((150_000, 20_000)));
+        assert_eq!(c.mode(), mode, "a link of {link} kbit/s: {rate} kbit/s");
     }
 }
 
@@ -2042,7 +2078,7 @@ fn far_cheaper_region_updates_are_not_checked_again() {
         c.plain = Some(Plain { rate: 16_000, then: 16_000, cost: c.atlas_cost, every: 1000 });
         for i in 0..1_000 {
             c.tick(i * 10_000, true);
-            c.expected(5_000);
+            c.expected(5_000, false);
             c.count(bytes, false, i * 10_000);
         }
         c.switches
@@ -2362,36 +2398,10 @@ fn short_scrolls_over_a_video_keep_region_updates() {
 
 #[test]
 fn a_drag_over_the_rate_does_not_go_back_and_forth() {
-    // One long drag over a heavy page, its motion now fast, now slow, at a low rate.
+    // One long drag over a heavy page, its motion now fast, now slow, over a slow link.
     let mut c = RegionCoder::new(3840, 2160, true);
-    let (switches, rate) = session(&mut c, 20_000, 40_000_000, |_| true, |now| {
+    let (switches, rate) = session_on(&mut c, 20_000, Some(20_000), 40_000_000, |_| true, |now| {
         Some(if now % 1_000_000 < 500_000 { (300_000, 25_000) } else { (40_000, 25_000) })
     });
     assert!(switches <= 12, "{switches} switches, {rate} kbit/s");
-}
-
-#[test]
-fn drags_over_dear_content_stay_near_the_rate() {
-    // A second of dragging every 4 s at 20 Mbit/s, each picture of it dear.
-    let mut c = RegionCoder::new(3840, 2160, true);
-    (c.base, c.full_key) = (Some(1), false);
-    let (mut sent, until) = (0u64, 40_000_000u64);
-    for now in (0..until).step_by(8_333) {
-        let drag = now % 4_000_000 < 1_000_000;
-        let (region, plain) = if drag { (200_000u64, 25_000) } else { (3_000, 25_000) };
-        c.begin_paced(true, false, 20_000, 120, 1, drag, now, false);
-        sent += match c.mode() {
-            Mode::Regions => {
-                c.count_update(region as usize, region as usize, now);
-                region
-            }
-            Mode::Plain => {
-                c.count(plain as usize, false, now);
-                c.chooser.estimated(region, false, true);
-                plain
-            }
-        };
-    }
-    let rate = sent * 8_000 / until;
-    assert!(rate <= 20_000, "{rate} kbit/s");
 }
