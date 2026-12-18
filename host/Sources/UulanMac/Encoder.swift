@@ -71,6 +71,7 @@ final class VideoEncoder: FrameEncoder {
     var sendBacklogUs: (() -> UInt64)?
     /// Hold new frames while more than this is waiting to go out (a slow link): the freshest
     /// capture is encoded once it drains instead of stacking up latency. Wired links never get here.
+    /// Same as `BACKLOG_HOLD_US` in host-core (adaptation counts region updates' wait up to it as theirs).
     static let backlogLimitUs: UInt64 = 25_000
 
     /// Frame id of the next encoded frame (ids continue across encoders when the size changes).

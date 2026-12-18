@@ -99,6 +99,11 @@ impl RegionRates {
         was && !self.active
     }
 
+    /// Region updates were what went out in the last tick (few whole pictures among them).
+    pub fn active(&self) -> bool {
+        self.active
+    }
+
     /// The controller changed the rates.
     pub fn changed(&mut self, c: &RateChange) {
         match c.reason {

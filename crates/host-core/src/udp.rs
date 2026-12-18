@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 const VIDEO_HEADER: usize = 24;
 const HISTORY: usize = 32;
 pub const DEFAULT_PACE_MBPS: u64 = 750;
+/// The Mac encoders hold new captures while more than this waits to be sent ([`Udp::backlog_us`];
+/// `VideoEncoder.backlogLimitUs` in Swift): a slow link gets the freshest capture once it drains.
+pub const BACKLOG_HOLD_US: u64 = 25_000;
 
 /// Per-session callbacks for input that arrives over UDP.
 pub struct Handlers {
@@ -277,7 +280,8 @@ impl Udp {
         self.pace_mbps.store(mbps.clamp(20, 2000), Relaxed);
     }
 
-    /// How long the video bytes still waiting to be sent take at the current pacing rate.
+    /// How long the video bytes still waiting to be sent take at the current pacing rate. The Mac
+    /// encoders hold new captures while it is over [`BACKLOG_HOLD_US`].
     pub fn backlog_us(&self) -> u64 {
         let b = self.backlog.load(Relaxed).max(0) as u64;
         b * 8 / self.pace_mbps.load(Relaxed).max(20)

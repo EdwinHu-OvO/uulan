@@ -10,6 +10,7 @@ pub use pace::PaceController;
 
 use crate::stats::StageSummary;
 use crate::telemetry::TelemetryDelta;
+use crate::udp::BACKLOG_HOLD_US;
 
 /// Resolution steps on a link that stays congested although the bitrate was already cut.
 pub const CONGEST_SCALES: [f64; 3] = [1.0, 0.75, 0.5];
@@ -24,6 +25,8 @@ pub struct HostInterval {
     pub encode: StageSummary,
     pub send_queue: StageSummary,
     pub send_errors: u32,
+    /// Region updates were what went out (`stream::RegionRates::active`).
+    pub regions: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -123,7 +126,12 @@ impl Adaptation {
         a.enc_queue_p95_us = a.enc_queue_p95_us.max(h.enc_queue.p95_us);
         self.enc_sum_us = self.enc_sum_us.wrapping_add(h.encode.sum_us);
         a.encode_p95_us = a.encode_p95_us.max(h.encode.p95_us);
-        a.send_queue_p95_us = a.send_queue_p95_us.max(h.send_queue.p95_us);
+        // Region updates go on while up to BACKLOG_HOLD_US waits to be sent and hold new captures
+        // beyond: waiting that long is how they keep to a slow link (fewer pictures), and a lower
+        // bitrate does nothing for them (their pictures are encoded at a fixed quality). Only a
+        // wait beyond it is congestion. Whole pictures do get smaller: every wait counts for them.
+        let queue = if h.regions { h.send_queue.p95_us.saturating_sub(BACKLOG_HOLD_US) } else { h.send_queue.p95_us };
+        a.send_queue_p95_us = a.send_queue_p95_us.max(queue);
         a.send_errors += h.send_errors;
         self.client_reports += deltas.len();
         for d in deltas {
@@ -219,6 +227,36 @@ mod tests {
         let (level, kbps) = congest.expect("resolution step");
         assert_eq!(level, 1);
         assert!(kbps <= 60_000);
+    }
+
+    #[test]
+    fn region_updates_waiting_for_a_slow_link_are_no_congestion() {
+        // 4K at 144 fps over a link that carries less than it asks for: region updates go on while up
+        // to BACKLOG_HOLD_US waits (20 ms here), whole pictures make that wait too. Only theirs
+        // turns the bitrate down; region updates' only beyond the hold.
+        let run = |regions: bool, wait_us: u64| {
+            let ctrl = AdaptiveController::new(3840, 2160, 144, 144, 179_159, 0);
+            let mut a = Adaptation::new(ctrl, PaceController::default(), true);
+            let host = HostInterval {
+                cap_frames: 60,
+                enc_frames: 60,
+                send_queue: StageSummary { count: 60, p95_us: wait_us, max_us: wait_us, ..Default::default() },
+                regions,
+                ..Default::default()
+            };
+            let mut acts = Vec::new();
+            let mut t = 0;
+            for _ in 0..60 {
+                t += 500_000;
+                acts.extend(a.tick(&host, &[delta(2_000)], t, false, t));
+            }
+            (acts.len(), a.ctrl.kbps(), a.congest_level())
+        };
+        assert_eq!(run(true, 20_000), (0, 179_159, 0));
+        let (changes, kbps, _) = run(false, 20_000);
+        assert!(changes > 0 && kbps < 120_000, "{changes} {kbps}");
+        let (changes, kbps, _) = run(true, 40_000);
+        assert!(changes > 0 && kbps < 120_000, "{changes} {kbps}");
     }
 
     /// A 4K@144 session asking for `ask` over a link that carries `link` kbit/s, busy for 3 minutes:

@@ -1184,6 +1184,7 @@ impl Control {
             encode: v.encode,
             send_queue: u.send_queue,
             send_errors: u.send_errors as u32,
+            regions: self.regions.active(),
         };
         if other_rate {
             (host.cap_frames, host.enc_superseded, host.enc_queue) = (v.encoded, 0, Default::default());
