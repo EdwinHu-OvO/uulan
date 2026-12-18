@@ -2,6 +2,7 @@ import CoreMedia
 import CoreVideo
 import CUulan
 import Foundation
+import H2X
 import UulanAppleCore
 import VideoToolbox
 
@@ -22,6 +23,7 @@ final class RegionEncoder: FrameEncoder {
     let width: Int
     let height: Int
     let chroma444 = false
+    let h2xLayout: H2XLayout?
     var sendBacklogUs: (() -> UInt64)?
 
     private let id: UInt64
@@ -119,7 +121,7 @@ final class RegionEncoder: FrameEncoder {
     private var pipelineSampler = StageSampler(capacity: 512)
 
     // The encode thread's:
-    private var full: Track?
+    private var full: FullTrack?
     private var pools: [UInt32: CVPixelBufferPool] = [:]
     /// When each atlas encoder was last used (Clock µs).
     private var atlasUse: [UInt32: UInt64] = [:]
@@ -136,7 +138,12 @@ final class RegionEncoder: FrameEncoder {
         return nextFrameId
     }
 
+    private var fullPixels: Int {
+        h2xLayout != nil ? width * (height / 2) : width * height
+    }
+
     init(id: UInt64, width: Int, height: Int, fps: Int, bitrateKbps: Int, firstFrameId: UInt32 = 1,
+         h2xLayout: H2XLayout? = nil,
          engineUs: @escaping (UInt64) -> UInt64) throws {
         guard width > 0, height > 0, width <= 8192, height <= 8192, width % 2 == 0, height % 2 == 0 else {
             throw HostError.encoder("HEVC regions: unsupported size \(width)x\(height)")
@@ -148,9 +155,23 @@ final class RegionEncoder: FrameEncoder {
         self.kbps = bitrateKbps
         self.nextFrameId = max(1, firstFrameId)
         self.engineUs = engineUs
-        // Fail now (the session falls back) rather than on the first picture.
-        full = try Track(width: width, height: height, fps: fps, kbps: bitrateKbps, atlas: false)
-        log("encoder: HEVC regions \(width)x\(height)@\(fps) \(bitrateKbps)kbps")
+        if let layout = h2xLayout, H2XCapabilities.isValidDimensions(width: width, height: height) {
+            if let h2xSession = try? H2XSession(config: H2XConfig(
+                width: width, height: height, fps: fps, bitrateKbps: bitrateKbps,
+                layout: layout, enableWorkgroupBoost: false
+            )) {
+                self.h2xLayout = layout
+                full = .h2x(h2xSession)
+            } else {
+                self.h2xLayout = nil
+                full = .standard(try Track(width: width, height: height, fps: fps, kbps: bitrateKbps, atlas: false))
+            }
+        } else {
+            self.h2xLayout = nil
+            full = .standard(try Track(width: width, height: height, fps: fps, kbps: bitrateKbps, atlas: false))
+        }
+        let modeSuffix = self.h2xLayout.map { " + H2X (\($0))" } ?? ""
+        log("encoder: HEVC regions\(modeSuffix) \(width)x\(height)@\(fps) \(bitrateKbps)kbps")
         let t = Thread { [weak self] in self?.run() }
         t.name = "uulan.regions"
         t.qualityOfService = .userInteractive
@@ -283,7 +304,7 @@ final class RegionEncoder: FrameEncoder {
                 // bandwidth model), never queued behind it inside VideoToolbox.
                 var admission = AtlasPacer.Admission.now
                 if !forceKey, let first = flight.first, !first.readyPacket {
-                    let px = first.atlas ? first.atlasPixels : width * height
+                    let px = first.atlas ? first.atlasPixels : fullPixels
                     admission = pacer.admission(inFlightPixels: px, inFlightPictures: first.dual ? 2 : 1,
                                                 submitUs: first.submitUs, nextRegion: lastPlanRegion,
                                                 nowUs: admitUs, fps: self.fps, backlogUs: backlogUs)
@@ -558,11 +579,19 @@ final class RegionEncoder: FrameEncoder {
         }
         // VideoToolbox reads the pictures itself.
         unlock()
+        var fullTrack: FullTrack?
         if track == nil {
             if full == nil {
-                full = try? Track(width: width, height: height, fps: fps, kbps: kbps, atlas: false)
+                if let layout = h2xLayout {
+                    full = (try? H2XSession(config: H2XConfig(
+                        width: width, height: height, fps: fps, bitrateKbps: kbps,
+                        layout: layout, enableWorkgroupBoost: false
+                    ))).map { .h2x($0) }
+                } else {
+                    full = (try? Track(width: width, height: height, fps: fps, kbps: kbps, atlas: false)).map { .standard($0) }
+                }
             }
-            track = full
+            fullTrack = full
         }
         let submitUs = Clock.nowUs()
         let pixels = atlasSize == 0 ? 0 : Int(plan[0] * plan[1] + plan[10] * plan[11])
@@ -585,9 +614,17 @@ final class RegionEncoder: FrameEncoder {
         }
         flight.append(ticket)
         outputLock.unlock()
-        guard let track else { completed(ticket, nil); return }
-        track.submit(picture, pts: pts, key: key, fps: fps, kbps: rate, qp: qp) { [weak self] au in
-            self?.completed(ticket, au)
+        if let track {
+            track.submit(picture, pts: pts, key: key, fps: fps, kbps: rate, qp: qp) { [weak self] au in
+                self?.completed(ticket, au)
+            }
+        } else if let fullTrack {
+            fullTrack.submit(picture, pts: pts, key: key, fps: fps, kbps: rate, qp: qp) { [weak self] au in
+                self?.completed(ticket, au)
+            }
+        } else {
+            completed(ticket, nil)
+            return
         }
         if let (t2, a2) = extra {
             t2.submit(a2, pts: pts, key: plan[13] != 0, fps: fps, kbps: Int(plan[12]), qp: qp) { [weak self] au in
@@ -666,16 +703,17 @@ final class RegionEncoder: FrameEncoder {
             guard let au = result.au, !first.dual || first.secondResult?.au != nil else { broken = true; return }
             let extra: AccessUnit = first.secondResult?.au ?? ([], false)
             let doneUs = max(result.doneUs, first.secondResult?.doneUs ?? 0)
+            let fullSize = !first.atlas && !first.readyPacket
+            let isH2X = fullSize && h2xLayout != nil
             let ok = au.bytes.withUnsafeBufferPointer { b in
                 extra.bytes.withUnsafeBufferPointer { other in
                     uulan_hs_region_finish(id, b.baseAddress, b.count, au.key, other.baseAddress, other.count, extra.key,
-                                           engineUs(first.captureUs), engineUs(doneUs), nextId)
+                                           isH2X, engineUs(first.captureUs), engineUs(doneUs), nextId)
                 }
             }
             guard ok else { broken = true; return }
             flight.removeFirst()
             waitForBase = false
-            let fullSize = !first.atlas && !first.readyPacket
             // The hardware's own time (not the wait behind an earlier picture in VT): what the
             // throughput model learns from and what the adaptive controller sees as encode time.
             var busyUs: UInt64?
@@ -683,7 +721,7 @@ final class RegionEncoder: FrameEncoder {
                 lock.lock()
                 let target = fps
                 lock.unlock()
-                busyUs = pacer.observe(pixels: first.atlas ? first.atlasPixels : width * height,
+                busyUs = pacer.observe(pixels: first.atlas ? first.atlasPixels : fullPixels,
                                        pictures: first.dual ? 2 : 1, prepareUs: first.prepareUs,
                                        submitUs: first.submitUs, doneUs: doneUs, key: au.key || extra.key,
                                        region: first.atlas && !first.refine, fps: target)
@@ -870,6 +908,35 @@ final class RegionEncoder: FrameEncoder {
     }
 
     // MARK: one stream
+
+    /// Full-frame track: either standard 4:2:0 `Track` or standalone `H2XSession`.
+    private enum FullTrack {
+        case standard(Track)
+        case h2x(H2XSession)
+
+        func submit(_ pb: CVPixelBuffer, pts: CMTime, key: Bool, fps: Int, kbps: Int, qp: Int,
+                    done: @escaping (AccessUnit?) -> Void) {
+            switch self {
+            case let .standard(track):
+                track.submit(pb, pts: pts, key: key, fps: fps, kbps: kbps, qp: qp, done: done)
+            case let .h2x(session):
+                session.updateRate(fps: fps, bitrateKbps: kbps)
+                let submitted = session.encode(pb, pts: pts, key: key) { result, _, _ in
+                    done(result)
+                }
+                if submitted == nil {
+                    done(nil)
+                }
+            }
+        }
+
+        func close() {
+            switch self {
+            case let .standard(track): track.close()
+            case let .h2x(session): session.close()
+            }
+        }
+    }
 
     /// One HEVC 4:2:0 session encoding a picture at a time.
     private final class Track {

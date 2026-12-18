@@ -300,7 +300,9 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         self.restoredFrame = placement?.rect
         self.startZoomed = placement?.zoomed ?? false
 
-        renderer = VideoRenderer(hevc: info.hevc, chroma444: info.chroma444) { [weak session] in session?.requestKeyframeThrottled() }
+        renderer = VideoRenderer(hevc: info.hevc, chroma444: info.chroma444, h2xLayout: info.h2xLayout) { [weak session] in
+            session?.requestKeyframeThrottled()
+        }
         view = ViewerView(videoLayer: renderer.layer)
         let sw = CGFloat(max(info.width, 16)), sh = CGFloat(max(info.height, 9))
         view.streamSize = CGSize(width: sw, height: sh)
@@ -769,7 +771,9 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private func attachNewSession(_ next: ViewerSession) {
         session = next
         let info = next.info
-        renderer.reset(hevc: info.hevc, chroma444: info.chroma444) { [weak next] in next?.requestKeyframeThrottled() }
+        renderer.reset(hevc: info.hevc, chroma444: info.chroma444, h2xLayout: info.h2xLayout) { [weak next] in
+            next?.requestKeyframeThrottled()
+        }
         let sw = CGFloat(max(info.width, 16)), sh = CGFloat(max(info.height, 9))
         view.streamSize = CGSize(width: sw, height: sh)
         if !isFullscreen {

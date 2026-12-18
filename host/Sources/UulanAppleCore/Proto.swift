@@ -7,9 +7,16 @@ public enum P {
     public static let maxPayload = 1376
     /// Video bytes per fragment once the viewer asked for small packets (smallPackets).
     public static let smallPayload = 1176
-    /// Video packet flags: keyframe; fragments of smallPayload bytes.
+    /// Video packet flags: keyframe; fragments of smallPayload bytes; region packet; H2X.
     public static let videoFlagKey: UInt8 = 1 << 0
     public static let videoFlagSmall: UInt8 = 1 << 1
+    public static let videoFlagRegion: UInt8 = 1 << 2
+    public static let videoFlagH2X: UInt8 = 1 << 3
+
+    /// Hello / HelloAck stream-extension bits for H2X (Half-height 2x).
+    public static let streamCapH2XHaar: UInt32 = 1 << 6
+    public static let streamCapH2XInterleaved: UInt32 = 1 << 7
+    public static let streamCapH2XMask: UInt32 = streamCapH2XHaar | streamCapH2XInterleaved
     public static let udpHeader = 8
     public static let videoHeader = 24
 
@@ -59,6 +66,8 @@ public enum P {
     public static let capSuperScreen: UInt32 = 1 << 2
     public static let capPrivacyImage: UInt32 = 1 << 3
     public static let capFilePull: UInt32 = 1 << 6
+    public static let capHevcRegions: UInt32 = 1 << 10
+    public static let capH2X: UInt32 = 1 << 11
     /// Client -> host: send the files on your clipboard over the file connection.
     public static let filePull: UInt8 = 0x21
     /// Host -> client right before the host ends a session because of a problem on its side:

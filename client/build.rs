@@ -49,6 +49,7 @@ fn main() {
     println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
     for f in [
         "AppKit",
+        "AudioToolbox",
         "AVFoundation",
         "CoreMedia",
         "CoreVideo",

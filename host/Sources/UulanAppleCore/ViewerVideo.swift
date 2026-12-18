@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreMedia
 import Foundation
+import H2X
 import VideoToolbox
 
 /// A 128x128 HEVC Main 4:4:4 keyframe (flat grey, made with x265) to try the decoder on.
@@ -224,14 +225,18 @@ public final class VideoRenderer {
     public let layer = AVSampleBufferDisplayLayer()
     private let queue = DispatchQueue(label: "uulan.viewer.video", qos: .userInteractive)
     private var builder: SampleBuilder
+    private var h2xLayout: H2XLayout?
+    private var h2xDecoder: H2XDecoder?
     private var needKey = false
     private var requestKeyframe: () -> Void
     private let lock = NSLock()
     private var shown = 0
     private var failures = 0
 
-    public init(hevc: Bool, chroma444: Bool = false, requestKeyframe: @escaping () -> Void) {
+    public init(hevc: Bool, chroma444: Bool = false, h2xLayout: H2XLayout? = nil,
+                requestKeyframe: @escaping () -> Void) {
         builder = SampleBuilder(hevc: hevc, chroma444: chroma444)
+        self.h2xLayout = h2xLayout
         self.requestKeyframe = requestKeyframe
         layer.videoGravity = .resizeAspect
         layer.backgroundColor = CGColor(gray: 0, alpha: 1)
@@ -249,9 +254,10 @@ public final class VideoRenderer {
     }
 
     /// Resets decoder state and keyframe callback for an in-place reconnect (codec/resolution change).
-    public func reset(hevc: Bool, chroma444: Bool = false, requestKeyframe: @escaping () -> Void) {
+    public func reset(hevc: Bool, chroma444: Bool = false, h2xLayout: H2XLayout? = nil,
+                      requestKeyframe: @escaping () -> Void) {
         queue.sync {
-            let removeImage = builder.hevc != hevc || builder.chroma444 != chroma444
+            let removeImage = builder.hevc != hevc || builder.chroma444 != chroma444 || self.h2xLayout != h2xLayout
             if #available(macOS 14.0, iOS 17.0, *) {
                 layer.sampleBufferRenderer.flush(
                     removingDisplayedImage: removeImage,
@@ -264,6 +270,9 @@ public final class VideoRenderer {
                 }
             }
             builder = SampleBuilder(hevc: hevc, chroma444: chroma444)
+            self.h2xLayout = h2xLayout
+            h2xDecoder?.invalidate()
+            h2xDecoder = nil
             self.requestKeyframe = requestKeyframe
             needKey = false
             lock.lock()
@@ -273,21 +282,52 @@ public final class VideoRenderer {
         }
     }
 
+    private func buildSampleBuffer(_ f: VideoFrame) -> CMSampleBuffer? {
+        if f.h2x {
+            let layout = h2xLayout ?? .haar
+            let dec: H2XDecoder
+            if let existing = h2xDecoder, existing.layout == layout {
+                dec = existing
+            } else {
+                h2xDecoder?.invalidate()
+                dec = H2XDecoder(layout: layout)
+                h2xDecoder = dec
+            }
+            do {
+                guard let pb = try dec.decode(annexB: f.data, isKeyFrame: f.key) else {
+                    if !dec.ready { needKey = true; requestKeyframe() }
+                    return nil
+                }
+                return H2XDecoder.makeDisplaySampleBuffer(from: pb)
+            } catch {
+                log("viewer: H2X decode failed (\(error)), requesting keyframe")
+                dec.reset()
+                needKey = true
+                lock.lock(); failures += 1; lock.unlock()
+                requestKeyframe()
+                return nil
+            }
+        }
+        guard let sb = builder.build(f) else {
+            if builder.format == nil { needKey = true; requestKeyframe() }
+            return nil
+        }
+        return sb
+    }
+
     private func enqueue(_ f: VideoFrame) {
         if #available(macOS 14.0, iOS 17.0, *) {
             let r = layer.sampleBufferRenderer
             if r.status == .failed {
                 log("viewer: decoder failed (\(r.error.map { "\($0)" } ?? "?")), flushing")
                 r.flush()
+                h2xDecoder?.reset()
                 needKey = true
                 lock.lock(); failures += 1; lock.unlock()
                 requestKeyframe()
             }
             if needKey && !f.key { return }
-            guard let sb = builder.build(f) else {
-                if builder.format == nil { needKey = true; requestKeyframe() }
-                return
-            }
+            guard let sb = buildSampleBuffer(f) else { return }
             needKey = false
             r.enqueue(sb)
             lock.lock(); shown += 1; lock.unlock()
@@ -295,15 +335,13 @@ public final class VideoRenderer {
             if layer.status == .failed {
                 log("viewer: decoder failed (\(layer.error.map { "\($0)" } ?? "?")), flushing")
                 layer.flush()
+                h2xDecoder?.reset()
                 needKey = true
                 lock.lock(); failures += 1; lock.unlock()
                 requestKeyframe()
             }
             if needKey && !f.key { return }
-            guard let sb = builder.build(f) else {
-                if builder.format == nil { needKey = true; requestKeyframe() }
-                return
-            }
+            guard let sb = buildSampleBuffer(f) else { return }
             needKey = false
             layer.enqueue(sb)
             lock.lock(); shown += 1; lock.unlock()

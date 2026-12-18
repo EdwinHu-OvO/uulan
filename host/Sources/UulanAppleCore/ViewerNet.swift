@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import H2X
 #if os(macOS)
 import CUulan
 #endif
@@ -156,8 +157,16 @@ public struct ViewerInfo: Equatable, Sendable {
     public var hostOS: UInt8 = P.osMac
     /// What the host can do (CAP_* bits in crates/core/src/proto.rs; older hosts: by OS).
     public var caps: UInt32 = 0
+    /// Negotiated H2X layout (`P.streamCapH2X*`; 0 = off).
+    public var h2x: UInt32 = 0
     /// The host's IPv4 address as connected to (the file connection goes there too).
     public var peerIP = ""
+
+    public var h2xLayout: H2XLayout? {
+        if (h2x & P.streamCapH2XHaar) != 0 { return .haar }
+        if (h2x & P.streamCapH2XInterleaved) != 0 { return .interleaved }
+        return nil
+    }
 
     public var osName: String { hostOS == P.osWindows ? "Windows" : "Mac" }
 
@@ -167,11 +176,13 @@ public struct ViewerInfo: Equatable, Sendable {
 public struct VideoFrame: Sendable {
     public let id: UInt32
     public let key: Bool
+    public let h2x: Bool
     public let data: [UInt8]
 
-    public init(id: UInt32, key: Bool, data: [UInt8]) {
+    public init(id: UInt32, key: Bool, h2x: Bool = false, data: [UInt8]) {
         self.id = id
         self.key = key
+        self.h2x = h2x
         self.data = data
     }
 }
@@ -219,12 +230,14 @@ public struct ViewerStats: Sendable {
 /// `UulanMobileFFI` on iOS without duplicating `ViewerSession` logic.
 public struct UulanViewerFFI {
     public typealias FrameCallback = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, Int, UInt32, Bool) -> Void
+    public typealias FrameExCallback = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, Int, UInt32, UInt8) -> Void
     public typealias EventCallback = @convention(c) (UnsafeMutableRawPointer?, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UnsafePointer<UInt8>?, Int) -> Void
     public typealias ReleaseCallback = @convention(c) (UnsafeMutableRawPointer?) -> Void
 
     public var connect: (_ paramsJson: String) -> Result<OpaquePointer, ViewerError>
     public var info: (_ handle: OpaquePointer) -> String?
     public var start: (_ handle: OpaquePointer, _ ctx: UnsafeMutableRawPointer, _ onFrame: @escaping FrameCallback, _ onEvent: @escaping EventCallback, _ onRelease: @escaping ReleaseCallback) -> Void
+    public var startEx: ((_ handle: OpaquePointer, _ ctx: UnsafeMutableRawPointer, _ onFrame: @escaping FrameExCallback, _ onEvent: @escaping EventCallback, _ onRelease: @escaping ReleaseCallback) -> Void)?
     public var close: (_ handle: OpaquePointer) -> Void
     public var freeHandle: (_ handle: OpaquePointer) -> Void
 
@@ -425,6 +438,9 @@ public struct UulanViewerFFI {
                 takeCString(uulan_host_files_list(token, clip))
             }
         )
+        ffi.startEx = { h, ctx, onFrame, onEvent, onRelease in
+            uulan_net_start_ex(h, ctx, onFrame, onEvent, onRelease)
+        }
         ffi.superScreenPick = { h, index in
             takeCString(uulan_net_super_screen_pick(h, UInt32(max(index, 0)))) ?? ""
         }
@@ -562,10 +578,17 @@ public final class ViewerSession {
 
     /// Blocking: TCP connect + Hello/HelloAck + UDP socket. Call `start()` after setting the callbacks.
     public static func connect(_ p: ViewerParams, ffi: UulanViewerFFI = UulanViewerFFI.shared) throws -> ViewerSession {
+        let want444 = p.hevc && p.chroma444 && hevc444Supported()
+        #if os(macOS)
+        let canH2X = p.hevc && !want444 && H2XCapabilities.isHardwareDecodeSupported()
+        #else
+        let canH2X = false
+        #endif
         var req: [String: Any] = [
             "host": p.host, "port": Int(p.port), "password": p.password,
             "width": p.width, "height": p.height, "fps": p.fps, "kbps": p.kbps, "hevc": p.hevc,
-            "audio": p.audio, "clipboard": p.clipboard, "chroma_444": p.hevc && p.chroma444 && hevc444Supported(),
+            "audio": p.audio, "clipboard": p.clipboard, "chroma_444": want444,
+            "h2x": canH2X,
             "display_id": Int(p.displayId), "cursor_in_video": p.cursorInVideo,
         ]
         if let v = p.viewport, v.width > 0, v.height > 0 {
@@ -621,6 +644,7 @@ public final class ViewerSession {
         info.hostName = o["host_name"] as? String ?? ""
         info.hostOS = UInt8(truncatingIfNeeded: int("host_os"))
         info.caps = UInt32(truncatingIfNeeded: int("caps"))
+        info.h2x = UInt32(truncatingIfNeeded: int("h2x"))
         info.peerIP = o["peer_ip"] as? String ?? ""
         return ViewerSession(params: p, info: info, handle: handle, tcpFd: Int32(truncatingIfNeeded: int("tcp_fd")), ffi: ffi)
     }
@@ -647,7 +671,11 @@ public final class ViewerSession {
 
         // The two callback threads keep this object alive until both have ended.
         let ctx = Unmanaged.passRetained(self).toOpaque()
-        ffi.start(h, ctx, viewerFrameCallback, viewerEventCallback, viewerReleaseCallback)
+        if let startEx = ffi.startEx {
+            startEx(h, ctx, viewerFrameExCallback, viewerEventCallback, viewerReleaseCallback)
+        } else {
+            ffi.start(h, ctx, viewerFrameCallback, viewerEventCallback, viewerReleaseCallback)
+        }
     }
 
     /// Ends the session: the host sees the TCP connection close at once. No `.closed` event follows.
@@ -841,7 +869,17 @@ private func viewerFrameCallback(_ ctx: UnsafeMutableRawPointer?, _ data: Unsafe
     guard let ctx, let data else { return }
     let s = Unmanaged<ViewerSession>.fromOpaque(ctx).takeUnretainedValue()
     guard let cb = s.onFrame else { return }
-    cb(VideoFrame(id: id, key: key, data: Array(UnsafeBufferPointer(start: data, count: len))))
+    cb(VideoFrame(id: id, key: key, h2x: false, data: Array(UnsafeBufferPointer(start: data, count: len))))
+}
+
+private func viewerFrameExCallback(_ ctx: UnsafeMutableRawPointer?, _ data: UnsafePointer<UInt8>?, _ len: Int,
+                                   _ id: UInt32, _ flags: UInt8) {
+    guard let ctx, let data else { return }
+    let s = Unmanaged<ViewerSession>.fromOpaque(ctx).takeUnretainedValue()
+    guard let cb = s.onFrame else { return }
+    let key = (flags & P.videoFlagKey) != 0
+    let h2x = (flags & P.videoFlagH2X) != 0
+    cb(VideoFrame(id: id, key: key, h2x: h2x, data: Array(UnsafeBufferPointer(start: data, count: len))))
 }
 
 private func viewerEventCallback(_ ctx: UnsafeMutableRawPointer?, _ kind: UInt32, _ a: UInt32, _ b: UInt32,

@@ -87,6 +87,8 @@ final class HostSessionAdapter {
     private var hevc = false
     /// HEVC region updates (RegionEncoder) instead of plain video.
     private var regions = false
+    /// Negotiated H2X capability bits (`P.streamCapH2X*`; 0 = off).
+    private var h2xCaps: UInt32 = 0
     private var chroma444 = false
     private var cursorInVideo = false
     private var nativeW = 0, nativeH = 0, widthPts = 0
@@ -183,7 +185,8 @@ final class HostSessionAdapter {
 
     /// Capture at the session size (`base`), encode at the stream size; for 4:2:0 the sink
     /// area-averages the picture down (crisp, ~+4 ms), otherwise WindowServer scales it.
-    func startVideo(hevc: Bool, chroma444 want444: Bool, cursorInVideo: Bool, audio: Bool, regions: UInt32) throws -> [String: Any] {
+    func startVideo(hevc: Bool, chroma444 want444: Bool, cursorInVideo: Bool, audio: Bool, regions: UInt32,
+                    h2x: UInt32) throws -> [String: Any] {
         // Right after a wake ScreenCaptureKit can take a moment to list the display again.
         var displays = try ScreenCapture.shareableDisplays()
         for _ in 0..<15 where !displays.contains(where: { $0.displayID == displayID }) {
@@ -210,10 +213,12 @@ final class HostSessionAdapter {
                 uulan_hs_frame(id, b.baseAddress, b.count, key, conv(cap), conv(encDone), fid)
             }
         }
+        let negotiatedH2X: UInt32 = (hevc && !want444 && H2XPolicy.resolveLayout(negotiated: h2x) != nil) ? h2x : 0
         let enc = try makeEncoder(width: w, height: h, fps: fps, kbps: kbps, hevc: hevc, chroma444: hevc && want444,
-                                  regions: hevc && regions != 0, firstFrameId: 1, output: output)
+                                  regions: hevc && regions != 0, h2x: negotiatedH2X, firstFrameId: 1, output: output)
         let actual444 = enc.chroma444
         let regionsOn = enc is RegionEncoder
+        let grantedH2X: UInt32 = actual444 ? 0 : negotiatedH2X
         sink.set(enc)
         let inj = InputInjector(displayID: display.displayID, scrollScale: 0.4)
 
@@ -261,6 +266,7 @@ final class HostSessionAdapter {
             self.hevc = hevc
             self.chroma444 = actual444
             self.regions = regionsOn
+            self.h2xCaps = grantedH2X
             self.cursorInVideo = cursorInVideo
             self.hasDownscaler = scaler != nil
             nativeW = pw; nativeH = ph; widthPts = display.width
@@ -276,26 +282,53 @@ final class HostSessionAdapter {
         if (w, h) != (baseW, baseH) && sckScales(cap) {
             cap.updateSize(width: w, height: h)
         }
-        let codec = hevc ? (regionsOn ? "HEVC regions" : actual444 ? "HEVC 4:4:4" : "HEVC") : "H.264"
+        let codec: String
+        if !hevc {
+            codec = "H.264"
+        } else if let re = enc as? RegionEncoder {
+            codec = re.h2xLayout.map { "HEVC regions+H2X(\($0))" } ?? "HEVC regions"
+        } else if let he = enc as? H2XFrameEncoder {
+            codec = "HEVC H2X(\(he.layout))"
+        } else {
+            codec = actual444 ? "HEVC 4:4:4" : "HEVC"
+        }
         return [
             "native": [pw, ph], "base": [baseW, baseH], "size": [w, h],
-            "hevc": hevc, "chroma_444": actual444, "regions": regionsOn,
+            "hevc": hevc, "chroma_444": actual444, "regions": regionsOn, "h2x": Int(grantedH2X),
             "encoder": "VideoToolbox \(codec)", "adapter": displayName,
         ]
     }
 
-    /// The encoder for the stream; region updates fall back to plain video (the viewer takes both).
+    /// The encoder for the stream; region updates and H2X fall back cleanly to plain video.
     private func makeEncoder(width w: Int, height h: Int, fps: Int, kbps: Int, hevc: Bool, chroma444: Bool, regions: Bool,
-                             firstFrameId: UInt32, output: @escaping VideoEncoder.Output) throws -> FrameEncoder {
+                             h2x: UInt32, firstFrameId: UInt32, output: @escaping VideoEncoder.Output) throws -> FrameEncoder {
         let id = self.id
         let offset = clockOffset
+        let h2xLayout = (hevc && !chroma444) ? H2XPolicy.resolveLayout(negotiated: h2x) : nil
+        let useH2X = H2XPolicy.shouldActivate(width: w, height: h, fps: fps, layout: h2xLayout)
         var enc: FrameEncoder?
         if regions {
             do {
                 enc = try RegionEncoder(id: id, width: w, height: h, fps: fps, bitrateKbps: kbps, firstFrameId: firstFrameId,
+                                        h2xLayout: useH2X ? h2xLayout : nil,
                                         engineUs: { $0 > offset ? $0 - offset : 0 })
             } catch {
                 log("HEVC regions unavailable (\(error)), plain HEVC instead")
+            }
+        }
+        if enc == nil, useH2X, let layout = h2xLayout {
+            let conv = { (us: UInt64) -> UInt64 in us > offset ? us - offset : 0 }
+            let h2xOutput: VideoEncoder.Output = { data, key, cap, encDone, fid in
+                let flags: UInt8 = (key ? P.videoFlagKey : 0) | P.videoFlagH2X
+                data.withUnsafeBufferPointer { b in
+                    uulan_hs_frame_ex(id, b.baseAddress, b.count, flags, conv(cap), conv(encDone), fid)
+                }
+            }
+            do {
+                enc = try H2XFrameEncoder(width: w, height: h, fps: fps, bitrateKbps: kbps, layout: layout,
+                                          firstFrameId: firstFrameId, output: h2xOutput)
+            } catch {
+                log("H2X unavailable (\(error)), plain HEVC instead")
             }
         }
         let e = try enc ?? VideoEncoder(width: w, height: h, fps: fps, bitrateKbps: kbps, hevc: hevc, chroma444: chroma444,
@@ -333,7 +366,7 @@ final class HostSessionAdapter {
     func resize(width w: Int, height h: Int, fps: Int, kbps: Int) throws {
         lock.lock()
         let old = self.encoder, cap = self.capture, output = self.output, hevc = self.hevc, want444 = self.chroma444
-        let regions = self.regions
+        let regions = self.regions, h2x = self.h2xCaps
         lock.unlock()
         guard let old, let cap, let output else { return }
         // Stop feeding the old encoder, let it finish, and continue its frame ids.
@@ -342,7 +375,7 @@ final class HostSessionAdapter {
         let firstId = old.nextId
         // On failure the engine ends the session.
         let enc = try makeEncoder(width: w, height: h, fps: fps, kbps: kbps, hevc: hevc, chroma444: want444,
-                                  regions: regions, firstFrameId: firstId, output: output)
+                                  regions: regions, h2x: h2x, firstFrameId: firstId, output: output)
         let id = self.id
         lock.lock()
         if stopped { lock.unlock(); enc.invalidate(); return }
@@ -777,15 +810,20 @@ public func ls_hs_close(_ id: UInt64) {
     s?.close()
 }
 
-/// Capture + encode. JSON {native, base, size: [w, h], hevc, chroma_444, encoder, adapter} or
+@_cdecl("ls_hs_h2x_supported")
+public func ls_hs_h2x_supported() -> Bool {
+    H2XPolicy.hostSupported
+}
+
+/// Capture + encode. JSON {native, base, size: [w, h], hevc, chroma_444, regions, h2x, encoder, adapter} or
 /// {error, viewer}.
 @_cdecl("ls_hs_video_start")
 public func ls_hs_video_start(_ id: UInt64, _ hevc: Bool, _ chroma444: Bool, _ cursorInVideo: Bool, _ audio: Bool,
-                              _ regions: UInt32) -> UnsafeMutablePointer<CChar>? {
+                              _ regions: UInt32, _ h2x: UInt32) -> UnsafeMutablePointer<CChar>? {
     guard let s = session(id) else { return jsonCString(["error": "session stopped during startup", "viewer": ViewerReason.replaced]) }
     do {
         return jsonCString(try s.startVideo(hevc: hevc, chroma444: chroma444, cursorInVideo: cursorInVideo, audio: audio,
-                                            regions: regions))
+                                            regions: regions, h2x: h2x))
     } catch {
         log("failed to start: \(error)")
         return errorJSON(error, when: "开始推流时")

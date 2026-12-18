@@ -4,6 +4,7 @@ import CoreMedia
 import CUulan
 import Darwin
 import Foundation
+import H2X
 import UulanAppleCore
 import VideoToolbox
 
@@ -195,7 +196,7 @@ private final class SelfTest {
             check(i.width > 0 && i.height > 0 && !i.displays.isEmpty && i.peerIP == "127.0.0.1" && i.hostOS == P.osMac,
                   "连接", "\(ms(since: t0)) ms，\(i.width)×\(i.height) @\(i.fps) \(i.hevc ? "HEVC" : "H.264") " +
                   "\(i.kbps / 1000) Mbit/s，显示器 \(i.displays.count) 个，被控端「\(i.hostName)」")
-            let pa = Probe(hevc: i.hevc)
+            let pa = Probe(hevc: i.hevc, h2xLayout: i.h2xLayout)
             pa.attach(sa)
             t0 = Clock.nowUs()
             sa.start()
@@ -276,7 +277,7 @@ private final class SelfTest {
             } catch {
                 check(false, "第二个控制端连接", "\(error)")
             }
-            let pb = Probe(hevc: hevc)
+            let pb = Probe(hevc: hevc, h2xLayout: b?.info.h2xLayout)
             if let sb = b {
                 pb.attach(sb)
                 sb.start()
@@ -302,7 +303,7 @@ private final class SelfTest {
             check(false, "第三个控制端连接", "\(error)")
         }
         if let sc = c {
-            let pc = Probe(hevc: hevc)
+            let pc = Probe(hevc: hevc, h2xLayout: sc.info.h2xLayout)
             pc.attach(sc)
             sc.start()
             wait(5) { pc.read { $0.firstFrameUs != 0 } && self.hostHasSession == true }
@@ -327,6 +328,9 @@ private final class SelfTest {
 
         // Session E: HEVC 4:4:4 end-to-end hardware encode & decode loopback.
         runHevc444Test(hevc: hevc)
+
+        // Session F: H2X (0% GPU NEON Haar) loopback.
+        runH2XTest(hevc: hevc)
 
         TestHost.stop()   // writes out the telemetry log
         latency(telemetryLog)
@@ -363,6 +367,46 @@ private final class SelfTest {
         check(gotFrame && decoded && snap.errors == 0 && snap.w == i.width && snap.h == i.height && fmt444,
               "HEVC 4:4:4 硬编硬解出帧",
               "\(snap.w)×\(snap.h)，解码 \(snap.decoded) 帧，失败 \(snap.errors) 次，4:4:4=\(fmt444)")
+    }
+
+    private func runH2XTest(hevc: Bool) {
+        guard hevc && H2XCapabilities.isHardwareEncodeSupported() && H2XCapabilities.isHardwareDecodeSupported() else {
+            note("H2X：本机硬件不支持 HEVC 4:4:4，跳过")
+            return
+        }
+        let prevEnv = getenv("UULAN_H2X").map { String(cString: $0) }
+        setenv("UULAN_H2X", "haar", 1)
+        defer {
+            if let prevEnv { setenv("UULAN_H2X", prevEnv, 1) } else { unsetenv("UULAN_H2X") }
+        }
+        var p = params(hevc: true, chroma444: false)
+        p.fps = 144
+        var f: ViewerSession?
+        do {
+            f = try ViewerSession.connect(p)
+        } catch {
+            check(false, "H2X 会话连接", "\(error)")
+            return
+        }
+        guard let sf = f else { return }
+        let i = sf.info
+        check(i.hevc && !i.chroma444 && i.h2xLayout == .haar, "H2X 协商",
+              "hevc=\(i.hevc) chroma444=\(i.chroma444) h2x=\(i.h2xLayout.map { "\($0)" } ?? "none")")
+
+        let pf = Probe(hevc: true, chroma444: false, h2xLayout: i.h2xLayout)
+        pf.attach(sf)
+        sf.start()
+        defer {
+            sf.close()
+            _ = wait(3) { self.hostHasSession == false }
+        }
+        let gotFrame = wait(5) { pf.read { $0.h2xFrames } > 0 }
+        let decoded = wait(3) { pf.decoder.snapshot().decoded > 0 }
+        let snap = pf.decoder.snapshot()
+        let fmt420 = snap.pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        check(gotFrame && decoded && snap.errors == 0 && snap.w == i.width && snap.h == i.height && fmt420,
+              "H2X 端到端编解还原",
+              "\(snap.w)×\(snap.h)，H2X 帧 \(pf.read { $0.h2xFrames })，解码 \(snap.decoded) 帧，失败 \(snap.errors) 次，NV12=\(fmt420)")
     }
 
     private func runBidirFileClipTest(hevc: Bool) {
@@ -665,6 +709,7 @@ private enum TestHost {
 private final class Probe {
     private let lock = NSLock()
     var frames = 0
+    var h2xFrames = 0
     var keyframes = 0
     var bytes = 0
     var firstFrameUs: UInt64 = 0
@@ -676,8 +721,8 @@ private final class Probe {
     var closed: [String] = []
     let decoder: SelfTestDecoder
 
-    init(hevc: Bool, chroma444: Bool = false) {
-        decoder = SelfTestDecoder(hevc: hevc, chroma444: chroma444)
+    init(hevc: Bool, chroma444: Bool = false, h2xLayout: H2XLayout? = nil) {
+        decoder = SelfTestDecoder(hevc: hevc, chroma444: chroma444, h2xLayout: h2xLayout)
     }
 
     func read<T>(_ f: (Probe) -> T) -> T {
@@ -690,6 +735,7 @@ private final class Probe {
             let now = Clock.nowUs()
             lock.lock()
             frames += 1
+            if f.h2x { h2xFrames += 1 }
             bytes += f.data.count
             if firstFrameUs == 0 {
                 firstFrameUs = now
@@ -723,13 +769,16 @@ private final class SelfTestDecoder {
     private var format: CMVideoFormatDescription?
     private let lock = NSLock()
     private let chroma444: Bool
+    private let h2xLayout: H2XLayout?
+    private var h2xDecoder: H2XDecoder?
     private var decoded = 0
     private var errors = 0
     private var size = (0, 0)
     private var pixelFormat: OSType = 0
 
-    init(hevc: Bool, chroma444: Bool = false) {
+    init(hevc: Bool, chroma444: Bool = false, h2xLayout: H2XLayout? = nil) {
         self.chroma444 = chroma444
+        self.h2xLayout = h2xLayout
         builder = SampleBuilder(hevc: hevc, chroma444: chroma444)
     }
 
@@ -749,6 +798,25 @@ private final class SelfTestDecoder {
     }
 
     private func decodeNow(_ f: VideoFrame) {
+        if f.h2x {
+            let dec = h2xDecoder ?? {
+                let d = H2XDecoder(layout: h2xLayout ?? .haar)
+                h2xDecoder = d
+                return d
+            }()
+            do {
+                if let image = try dec.decode(annexB: f.data, isKeyFrame: f.key) {
+                    lock.lock()
+                    decoded += 1
+                    size = (CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image))
+                    pixelFormat = CVPixelBufferGetPixelFormatType(image)
+                    lock.unlock()
+                }
+            } catch {
+                failed()
+            }
+            return
+        }
         guard let sb = builder.build(f), let fmt = builder.format else { return }
         if session == nil || format.map({ !CMFormatDescriptionEqual($0, otherFormatDescription: fmt) }) ?? true {
             if let s = session { VTDecompressionSessionInvalidate(s) }
@@ -782,6 +850,7 @@ private final class SelfTestDecoder {
     }
 
     deinit {
+        h2xDecoder?.invalidate()
         if let s = session { VTDecompressionSessionInvalidate(s) }
     }
 }

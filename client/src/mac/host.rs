@@ -28,8 +28,11 @@ extern "C" {
     fn ls_hs_displays() -> *mut c_char;
     fn ls_hs_open(id: u64, token: u32, fd: i32, peer: *const c_char, display_id: u32, req_w: u32, req_h: u32, fps: u32, sw: u16, sh: u16, sc: u16) -> *mut c_char;
     fn ls_hs_close(id: u64);
-    /// `regions`: the region updates granted (VideoSpec::regions; 0: plain video).
-    fn ls_hs_video_start(id: u64, hevc: bool, chroma_444: bool, cursor_in_video: bool, audio: bool, regions: u32) -> *mut c_char;
+    /// Whether this Mac supports hardware H2X encoding.
+    fn ls_hs_h2x_supported() -> bool;
+    /// `regions`: region updates granted (VideoSpec::regions; 0: plain video).
+    /// `h2x`: negotiated H2X layout (`STREAM_CAP_H2X_*`; 0: off).
+    fn ls_hs_video_start(id: u64, hevc: bool, chroma_444: bool, cursor_in_video: bool, audio: bool, regions: u32, h2x: u32) -> *mut c_char;
     fn ls_hs_video_rate(id: u64, fps: u32, kbps: u32);
     fn ls_hs_video_resize(id: u64, w: u32, h: u32, fps: u32, kbps: u32) -> *mut c_char;
     fn ls_hs_video_keyframe(id: u64);
@@ -173,7 +176,11 @@ impl Host for MacPlatform {
     }
 
     fn caps(&self) -> u32 {
-        proto::legacy_caps(proto::OS_MAC) | proto::CAP_HEVC_REGIONS
+        let mut caps = proto::legacy_caps(proto::OS_MAC) | proto::CAP_HEVC_REGIONS;
+        if unsafe { ls_hs_h2x_supported() } {
+            caps |= proto::CAP_H2X;
+        }
+        caps
     }
 
     fn name(&self) -> String {
@@ -244,7 +251,7 @@ impl HostSession for MacSession {
             *c.regions.lock().unwrap() = Some(Regions { tiered, dual, coder: None, jobs: VecDeque::new(), ready: false, logged_us: 0 });
         }
         let v = json_of(unsafe {
-            ls_hs_video_start(self.id, spec.hevc, spec.chroma_444, spec.cursor_in_video, spec.audio, spec.regions)
+            ls_hs_video_start(self.id, spec.hevc, spec.chroma_444, spec.cursor_in_video, spec.audio, spec.regions, spec.h2x)
         });
         if let Some(e) = swift_error(&v) {
             return Err(e);
@@ -259,6 +266,7 @@ impl HostSession for MacSession {
             hevc: v["hevc"].as_bool().unwrap_or(spec.hevc),
             chroma_444: v["chroma_444"].as_bool().unwrap_or(false),
             regions: v["regions"].as_bool().unwrap_or(false),
+            h2x: v["h2x"].as_u64().unwrap_or(0) as u32,
             encoder: v["encoder"].as_str().unwrap_or("VideoToolbox").to_string(),
             adapter: v["adapter"].as_str().unwrap_or("").to_string(),
         };
@@ -606,6 +614,15 @@ pub unsafe extern "C" fn uulan_hs_frame(id: u64, data: *const u8, len: usize, ke
     }
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn uulan_hs_frame_ex(id: u64, data: *const u8, len: usize, flags: u8, capture_us: u64, encode_done_us: u64, frame_id: u32) {
+    let Some(c) = ctx(id) else { return };
+    let out = c.video.lock().unwrap().clone();
+    if let Some(out) = out {
+        out.send_frame_flags(bytes_arg(data, len).to_vec(), flags, capture_us, encode_done_us, frame_id);
+    }
+}
+
 // ---- HEVC region updates (RegionEncoder.swift) ----
 
 /// An NV12 picture's planes (a locked CVPixelBuffer).
@@ -896,6 +913,7 @@ pub unsafe extern "C" fn uulan_hs_region_finish(
     au2: *const u8,
     len2: usize,
     key2: bool,
+    h2x: bool,
     capture_us: u64,
     encode_done_us: u64,
     frame_id: u32,
@@ -915,11 +933,13 @@ pub unsafe extern "C" fn uulan_hs_region_finish(
     // an immediate move/inline packet once it sees an empty job queue.
     let out = c.video.lock().unwrap().clone();
     if let Some(out) = out {
+        let h2x_flag = if h2x { proto::VIDEO_F_H2X } else { 0 };
         if p.region {
-            out.send_region(p.data, capture_us, encode_done_us, frame_id);
+            out.send_region_flags(p.data, h2x_flag, capture_us, encode_done_us, frame_id);
             coder.sent();
         } else {
-            out.send_frame(p.data, p.key, capture_us, encode_done_us, frame_id);
+            let flags = (if p.key { proto::VIDEO_F_KEY } else { 0 }) | h2x_flag;
+            out.send_frame_flags(p.data, flags, capture_us, encode_done_us, frame_id);
         }
     }
     true
