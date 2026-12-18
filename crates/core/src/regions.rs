@@ -1118,7 +1118,12 @@ fn joined(blocks: impl Iterator<Item = Rect>) -> Vec<Rect> {
 /// A place in the atlases of the sizes `slots` for every rectangle, largest first, cut only where it
 /// fits none whole: neighbours on the screen stay neighbours for the encoder, which predicts them
 /// from each other and smooths over where they meet. The atlas (by index) and the copy from it.
-fn place(mut pending: Vec<Rect>, slots: &[(u16, u16)]) -> Option<Vec<(usize, Move)>> {
+fn place(pending: Vec<Rect>, slots: &[(u16, u16)]) -> Option<Vec<(usize, Move)>> {
+    place_in(pending, slots.iter().enumerate().map(|(i, &(w, h))| (i, Rect { x: 0, y: 0, w, h })).collect())
+}
+
+/// [`place`] in the `free` places of the atlases (by index): disjoint, each in one atlas.
+fn place_in(mut pending: Vec<Rect>, mut free: Vec<(usize, Rect)>) -> Option<Vec<(usize, Move)>> {
     // Take a top-left rectangle out of a source or a free slot. Keep the full width below it.
     // Only canvas right/bottom edges may have a partial 8 px block.
     fn remainder(r: Rect, cut: Rect, mut push: impl FnMut(Rect)) {
@@ -1134,7 +1139,6 @@ fn place(mut pending: Vec<Rect>, slots: &[(u16, u16)]) -> Option<Vec<(usize, Mov
     }
     let area = |r: &Rect| r.w as u32 * r.h as u32;
     pending.sort_by_key(area);
-    let mut free: Vec<(usize, Rect)> = slots.iter().enumerate().map(|(i, &(w, h))| (i, Rect { x: 0, y: 0, w, h })).collect();
     let mut out = Vec::with_capacity(pending.len());
     while let Some(r) = pending.pop() {
         // The smallest free place it fits whole, or the one that takes the most of it.
@@ -1460,6 +1464,137 @@ pub fn paired_atlases(plan: &Plan, w: u16, h: u16) -> Option<[Plan; 2]> {
     }
     pair[0].moves.clone_from(&plan.moves);
     Some(pair)
+}
+
+/// [`stick`] keeps a place only for this many 8 px cells in one piece (of one copy before and one
+/// rectangle now) at least: fewer go with the rest, or the atlas fills up with shards, each a copy
+/// for the viewer (the bytes saved are in the large pieces).
+const STICK_LEAST: usize = 32;
+/// ... and gives up where its copies would be more than this many times as many as fresh ones (64
+/// more at least): the next picture starts from the fresh ones.
+const STICK_PIECES: usize = 3;
+
+/// Puts the copies of `parts` (one atlas picture, or the two of a paired update) where the same
+/// places of the canvas were in the picture before of each one's size (`last`: its copies), as far
+/// as they still are in one, and the rest around them ([`place`]). Each atlas size is a stream of
+/// its own: what is where it was is predicted from the picture before, and what changes every
+/// picture but little (translucent material over scrolling text, an animation, a video in a window)
+/// costs what changed, not a picture of its own. False (the parts as they were): little of them was
+/// in the pictures before, or the rest doesn't fit around it.
+pub fn stick(parts: &mut [&mut Plan], last: &[&[Move]], w: u16, h: u16) -> bool {
+    const CELL: usize = 8;
+    // (UHR1 keeps to a 16 px grid.)
+    if parts.len() != last.len() || parts.iter().any(|p| p.route != Route::Atlas || p.tier.is_none()) {
+        return false;
+    }
+    let Some(rooms) = parts.iter().map(|p| Some(room(p.dimensions(w, h)?, p.packed_444))).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    let (w, h) = (w as usize, h as usize);
+    let (cols, rows) = (w.div_ceil(CELL), h.div_ceil(CELL));
+    let cells = |r: Rect| {
+        let (x0, y0) = (r.x as usize / CELL, r.y as usize / CELL);
+        let (x1, y1) = ((r.x as usize + r.w as usize).div_ceil(CELL).min(cols), (r.y as usize + r.h as usize).div_ceil(CELL).min(rows));
+        (y0..y1).flat_map(move |y| (x0..x1).map(move |x| (x, y)))
+    };
+    let cell = |x: usize, y: usize| Rect { x: (x * CELL) as u16, y: (y * CELL) as u16, w: CELL.min(w - x * CELL) as u16, h: CELL.min(h - y * CELL) as u16 };
+    let slot = |part: usize, ax: usize, ay: usize| ay / CELL * (rooms[part].0 as usize / CELL) + ax / CELL;
+    // The canvas' 8 px cells to send: the rectangle each is in, or neither.
+    const NONE: u32 = u32::MAX;
+    const KEPT: u32 = u32::MAX - 1;
+    let fresh: usize = parts.iter().map(|p| p.copies.len()).sum();
+    let mut dst: Vec<Rect> = parts.iter().flat_map(|p| p.copies.iter().map(|m| m.dst)).collect();
+    if dst.iter().any(|r| r.x as usize % CELL != 0 || r.y as usize % CELL != 0 || !r.valid(w as u16, h as u16)) {
+        return false;
+    }
+    dst.sort_unstable_by_key(|r| (r.y, r.x));
+    let mut want = vec![NONE; cols * rows];
+    let now = joined(dst.into_iter());
+    for (i, &r) in now.iter().enumerate() {
+        for (x, y) in cells(r) {
+            want[y * cols + x] = i as u32;
+        }
+    }
+    // Where they were, if that place is in this picture, one copy before at a time: the cells of each
+    // rectangle now it has enough of keep their place there (`at`: part and atlas cell).
+    let mut used: Vec<Vec<bool>> = rooms.iter().map(|&(aw, ah)| vec![false; aw as usize / CELL * (ah as usize / CELL)]).collect();
+    let mut at = vec![NONE; cols * rows];
+    let (mut stuck, mut count) = (0, Vec::<(u32, usize)>::new());
+    for (part, before) in last.iter().enumerate() {
+        let (aw, ah) = (rooms[part].0 as usize, rooms[part].1 as usize);
+        for m in before.iter() {
+            if [m.dst.x, m.dst.y, m.src_x, m.src_y].iter().any(|&v| v as usize % CELL != 0) {
+                continue;
+            }
+            // (Each place of a copy is in no other of its picture: only the other part took any.)
+            let free = |want: &[u32], x: usize, y: usize| {
+                let (ax, ay) = (x * CELL + m.src_x as usize - m.dst.x as usize, y * CELL + m.src_y as usize - m.dst.y as usize);
+                let i = y * cols + x;
+                (want[i] < KEPT && ax + CELL <= aw && ay + CELL <= ah).then_some((i, slot(part, ax, ay)))
+            };
+            count.clear();
+            for (x, y) in cells(m.dst) {
+                if let Some((i, _)) = free(&want, x, y) {
+                    match count.iter_mut().find(|c| c.0 == want[i]) {
+                        Some(c) => c.1 += 1,
+                        None => count.push((want[i], 1)),
+                    }
+                }
+            }
+            if count.iter().all(|c| c.1 < STICK_LEAST) {
+                continue;
+            }
+            for (x, y) in cells(m.dst) {
+                let Some((i, a)) = free(&want, x, y) else { continue };
+                if count.iter().any(|c| c.0 == want[i] && c.1 >= STICK_LEAST) {
+                    (want[i], at[i], used[part][a]) = (KEPT, (part << 24 | a) as u32, true);
+                    stuck += 1;
+                }
+            }
+        }
+    }
+    if stuck == 0 {
+        return false;
+    }
+    // The rest, around them.
+    // (Cell by cell along each rectangle now: none is in two.)
+    let rest = now.iter().flat_map(|&r| cells(r)).filter(|&(x, y)| want[y * cols + x] < KEPT);
+    let rest = joined(rest.map(|(x, y)| cell(x, y)));
+    let mut free = Vec::new();
+    for (part, used) in used.iter().enumerate() {
+        let acols = rooms[part].0 as usize / CELL;
+        let open = (0..used.len()).filter(|&a| !used[a]);
+        let open = open.map(|a| Rect { x: (a % acols * CELL) as u16, y: (a / acols * CELL) as u16, w: CELL as u16, h: CELL as u16 });
+        free.extend(joined(open).into_iter().map(|r| (part, r)));
+    }
+    let Some(placed) = (if rest.is_empty() { Some(Vec::new()) } else { place_in(rest, free) }) else { return false };
+    let mut copies: Vec<Vec<Move>> = vec![Vec::new(); parts.len()];
+    for (x, y) in now.iter().flat_map(|&r| cells(r)) {
+        let a = at[y * cols + x];
+        if a == NONE {
+            continue;
+        }
+        let (part, a) = (a as usize >> 24, a as usize & 0xff_ffff);
+        let acols = rooms[part].0 as usize / CELL;
+        let (ax, ay) = (a % acols * CELL, a / acols * CELL);
+        merge(&mut copies[part], Move { src_x: ax as u16, src_y: ay as u16, dst: cell(x, y) });
+    }
+    for list in &mut copies {
+        vertical(list);
+    }
+    for (part, m) in placed {
+        copies[part].push(m);
+    }
+    let total: usize = copies.iter().map(Vec::len).sum();
+    let moves: usize = parts.iter().map(|p| p.moves.len()).sum();
+    // (Each of a pair is a picture to encode: none goes without copies.)
+    if total > (fresh * STICK_PIECES).max(fresh + 64) || total + moves > MAX_RUNS || copies.iter().any(Vec::is_empty) {
+        return false;
+    }
+    for (p, list) in parts.iter_mut().zip(copies) {
+        p.copies = list;
+    }
+    true
 }
 
 /// The planes of an NV12 picture to be encoded, and their strides.

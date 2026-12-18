@@ -44,7 +44,7 @@
 //! A move can carry the previous picture's compression error or a different dithering pattern
 //! ([`regions::analyze_near`]).
 
-use uulan_core::regions::{self, BiPlanar, Plan, Rect, Route};
+use uulan_core::regions::{self, BiPlanar, Move, Plan, Rect, Route};
 
 /// Atlas encoders open at once (the viewer keeps as many decoders).
 pub const MAX_ATLAS: usize = 3;
@@ -305,6 +305,8 @@ struct Track {
     /// Its tier (1..=7, see `Plan::tier`).
     tier: u8,
     key: bool,
+    /// Where the picture before put what ([`regions::stick`]).
+    last: Vec<Move>,
 }
 
 pub struct RegionCoder {
@@ -748,7 +750,7 @@ impl RegionCoder {
             if self.tracks.len() >= MAX_ATLAS {
                 close.push(self.tracks.remove(0).size);
             }
-            self.tracks.push(Track { size, tier, key: true });
+            self.tracks.push(Track { size, tier, key: true, last: Vec::new() });
             true
         }
     }
@@ -820,10 +822,12 @@ impl RegionCoder {
     fn job(&mut self, mut plan: Plan, base: u32, kbps: u32, now_us: u64, refine: bool) -> Step {
         self.retry.retain(|&(_, until)| until > now_us);
         if self.dual && !refine {
-            if let Some([a, b]) = regions::paired_atlases(&plan, self.w, self.h) {
+            if let Some([mut a, mut b]) = regions::paired_atlases(&plan, self.w, self.h) {
                 let first = a.dimensions(self.w, self.h).unwrap();
                 let second = b.dimensions(self.w, self.h).unwrap();
                 if !self.retry.iter().any(|&(s, _)| s == first || s == second) {
+                    let (la, lb) = (self.before(first), self.before(second));
+                    regions::stick(&mut [&mut a, &mut b], &[&la, &lb], self.w, self.h);
                     let header = a.paired_header(&b, base, self.w, self.h);
                     let mut job = Job::new(kbps, false, now_us, Some(PlanBytes { header, near: plan.near }));
                     let canvas = (self.w, self.h);
@@ -837,6 +841,8 @@ impl RegionCoder {
                         kbps: atlas_kbps(kbps, second, canvas),
                         key: self.touch(second, b.tier.unwrap(), &mut job.close),
                     });
+                    self.placed(first, &a.copies);
+                    self.placed(second, &b.copies);
                     return Step::Encode(job);
                 }
             }
@@ -844,19 +850,25 @@ impl RegionCoder {
         if plan.route == Route::Atlas {
             self.reuse(&mut plan);
         }
-        let header = plan.header(base, self.w, self.h);
         let atlas = if plan.route == Route::Atlas { plan.dimensions(self.w, self.h) } else { None };
+        let atlas = atlas.filter(|&size| !self.retry.iter().any(|&(s, _)| s == size));
+        if let Some(size) = atlas {
+            let last = self.before(size);
+            regions::stick(&mut [&mut plan], &[&last], self.w, self.h);
+        }
+        let header = plan.header(base, self.w, self.h);
         let mut job = Job::new(kbps, self.full_key, now_us, Some(PlanBytes { header, near: plan.near }));
         job.refine = refine;
         match atlas {
-            Some(size) if !self.retry.iter().any(|&(s, _)| s == size) => {
+            Some(size) => {
                 job.atlas = Some(size);
                 job.kbps = atlas_kbps(kbps, size, (self.w, self.h));
                 job.qp = if refine { REFINE_QP } else { ATLAS_QP };
                 job.pixels = pixels(&plan);
                 job.key = self.touch(size, plan.tier.unwrap_or(0), &mut job.close);
+                self.placed(size, &plan.copies);
             }
-            _ if refine => return Step::Still,
+            None if refine => return Step::Still,
             _ => masked(&mut job),
         }
         Step::Encode(job)
@@ -924,6 +936,19 @@ impl RegionCoder {
     /// whole picture): refinement gives way to captures less long ([`pace::Refiner`]).
     pub fn refine_rough(&self) -> bool {
         self.canvas.large()
+    }
+
+    /// Where the last picture of the atlas size `size` put what (none if the next starts over).
+    fn before(&mut self, size: (u16, u16)) -> Vec<Move> {
+        self.tracks.iter_mut().find(|t| t.size == size && !t.key).map_or_else(Vec::new, |t| std::mem::take(&mut t.last))
+    }
+
+    /// The next picture of the atlas size `size` puts `copies` where they are (a new encoder of
+    /// that size starts with an IDR: nothing to remember).
+    fn placed(&mut self, size: (u16, u16), copies: &[Move]) {
+        if let Some(t) = self.tracks.iter_mut().find(|t| t.size == size) {
+            t.last = copies.to_vec();
+        }
     }
 
     /// No encoder of the size needed, but one of the next size up: the picture goes there (its

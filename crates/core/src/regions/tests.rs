@@ -967,3 +967,96 @@ fn uhd_444_benchmark() {
         }
     }
 }
+
+/// Where `parts` put each 8 px cell of the canvas: (part, atlas x, atlas y). Each cell once, inside
+/// its atlas, and no two over the same atlas pixels.
+fn cells_placed(parts: &[&Plan], w: u16, h: u16) -> HashMap<(u16, u16), (usize, u16, u16)> {
+    let mut at = HashMap::new();
+    for (part, p) in parts.iter().enumerate() {
+        let (aw, ah) = room(p.dimensions(w, h).unwrap(), p.packed_444);
+        let mut taken = vec![false; aw as usize / 8 * (ah as usize / 8)];
+        for m in &p.copies {
+            assert!(m.dst.valid(w, h) && Rect { x: m.src_x, y: m.src_y, ..m.dst }.valid(aw, ah), "{m:?}");
+            for dy in (0..m.dst.h).step_by(8) {
+                for dx in (0..m.dst.w).step_by(8) {
+                    let (ax, ay) = (m.src_x + dx, m.src_y + dy);
+                    let cell = &mut taken[ay as usize / 8 * (aw as usize / 8) + ax as usize / 8];
+                    assert!(!*cell, "atlas {part} {ax},{ay} twice");
+                    *cell = true;
+                    assert!(at.insert((m.dst.x + dx, m.dst.y + dy), (part, ax, ay)).is_none(), "canvas cell twice");
+                }
+            }
+        }
+    }
+    at
+}
+
+#[test]
+fn what_changes_again_in_place_goes_where_it_was_in_the_atlas() {
+    // A translucent panel whose pixels change every picture over scrolling text, and new lines
+    // coming in elsewhere each time.
+    let (w, h) = (1920, 1080);
+    let prev = Image::new(w, h, 24);
+    let mut first = Image::new(w, h, 24);
+    first.window(1104, 200, 480, 320, 1);
+    first.window(96, 904, 1600, 96, 2);
+    let mut second = Image::new(w, h, 24);
+    second.y.clone_from(&first.y);
+    second.window(1104, 200, 480, 320, 3);
+    second.window(96, 104, 1600, 96, 4);
+    let before = analyze_tiered(prev.view(), first.view()).unwrap();
+    let mut plan = analyze_tiered(first.view(), second.view()).unwrap();
+    assert_eq!((before.route, plan.route), (Route::Atlas, Route::Atlas));
+    assert_eq!(before.tier, plan.tier);
+    let (w, h) = (w as u16, h as u16);
+    let then = cells_placed(&[&before], w, h);
+    let fresh = cells_placed(&[&plan], w, h);
+    let panel = |&(x, y): &(u16, u16)| (1104..1584).contains(&x) && (200..520).contains(&y);
+    // Placed afresh, the panel moves in the atlas (the new lines are as large and go first).
+    assert!(fresh.iter().filter(|(c, _)| panel(c)).any(|(c, at)| then[c] != *at));
+    assert!(stick(&mut [&mut plan], &[&before.copies], w, h));
+    let now = cells_placed(&[&plan], w, h);
+    assert_eq!(now.len(), fresh.len());
+    let cells: Vec<_> = now.keys().filter(|c| panel(c)).collect();
+    assert_eq!(cells.len(), 60 * 40);
+    for c in cells {
+        assert_eq!(now[c], then[c], "{c:?}");
+    }
+    check_plan(&first, &second, Route::Atlas, plan);
+    // UHR1 (a 16 px grid): as it was.
+    let mut legacy = analyze(first.view(), second.view()).unwrap();
+    let copies = legacy.copies.clone();
+    assert!(!stick(&mut [&mut legacy], &[&before.copies], w, h));
+    assert_eq!(legacy.copies, copies);
+    // Nothing of it was there before: as it was.
+    let mut plan = analyze_tiered(first.view(), second.view()).unwrap();
+    let far = [Move { src_x: 0, src_y: 0, dst: Rect { x: 0, y: 0, w: 64, h: 64 } }];
+    assert!(!stick(&mut [&mut plan], &[&far], w, h));
+    // Nor where only a shard of it was (fewer than STICK_LEAST cells in one piece).
+    let shard = [Move { src_x: 0, src_y: 0, dst: Rect { x: 1104, y: 200, w: 32, h: 32 } }];
+    assert!(!stick(&mut [&mut plan], &[&shard], w, h));
+    assert_eq!(cells_placed(&[&plan], w, h), fresh);
+}
+
+#[test]
+fn both_atlases_of_a_pair_keep_what_was_in_them() {
+    let (w, h) = (3840, 2160);
+    let prev = Image::new(w, h, 0);
+    let mut first = Image::new(w, h, 0);
+    first.window(64, 64, 2000, 1000, 5);
+    let mut second = Image::new(w, h, 0);
+    second.y.clone_from(&first.y);
+    second.window(64, 64, 2000, 1000, 6);
+    second.window(64, 1600, 1024, 64, 7);
+    let (w, h) = (w as u16, h as u16);
+    let [a, b] = paired_atlases(&analyze_tiered(prev.view(), first.view()).unwrap(), w, h).unwrap();
+    let [mut c, mut d] = paired_atlases(&analyze_tiered(first.view(), second.view()).unwrap(), w, h).unwrap();
+    assert_eq!((a.tier, b.tier), (c.tier, d.tier));
+    let then = cells_placed(&[&a, &b], w, h);
+    assert!(stick(&mut [&mut c, &mut d], &[&a.copies, &b.copies], w, h));
+    let now = cells_placed(&[&c, &d], w, h);
+    let kept = now.iter().filter(|(cell, at)| then.get(cell) == Some(at)).count();
+    assert_eq!(kept, then.len());
+    assert_eq!(now.len(), then.len() + 128 * 8);
+    assert!(!c.copies.is_empty() && !d.copies.is_empty());
+}
